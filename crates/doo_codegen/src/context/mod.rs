@@ -240,6 +240,8 @@ pub struct CodegenContext<'ctx> {
     /// Used to detect assignments to statics (→ __static_set_X) and reads
     /// from statics (→ __static_get_X).
     pub static_globals: FxHashMap<String, TypeId>,
+
+    pub codegen_errors: Vec<String>,
 }
 
 impl<'ctx> CodegenContext<'ctx> {
@@ -303,6 +305,7 @@ impl<'ctx> CodegenContext<'ctx> {
             has_async: false,
             enum_inheritance: FxHashMap::default(),
             static_globals: FxHashMap::default(),
+            codegen_errors: Vec::new(),
         }
     }
 

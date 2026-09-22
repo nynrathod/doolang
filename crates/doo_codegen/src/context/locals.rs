@@ -385,4 +385,11 @@ impl<'ctx> CodegenContext<'ctx> {
     pub fn get_variable_type(&self, var_name: &str) -> Option<TypeId> {
         self.variable_types.get(var_name).copied()
     }
+
+    /// Record a fatal codegen gap. Emission continues so ALL gaps report in
+    /// one pass (Part VII: report all errors at once). Driver fails the
+    /// build if non-empty.
+    pub fn record_codegen_error(&mut self, msg: String) {
+        self.codegen_errors.push(msg);
+    }
 }

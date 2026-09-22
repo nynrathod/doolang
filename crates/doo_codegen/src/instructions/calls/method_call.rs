@@ -55,6 +55,14 @@ impl<'ctx> InstructionHandler<'ctx> for MethodCallHandler {
                     (Some(TypeKind::Array { .. }), "len") => {
                         emit_array_len(ctx, receiver_val, dest)
                     }
+                    // === Array.isEmpty() ===
+                    (Some(TypeKind::Array { .. }), "isEmpty") => {
+                        emit_array_is_empty(ctx, receiver_val, dest)
+                    }
+                    (Some(TypeKind::Str), "isEmpty") => emit_str_is_empty(ctx, receiver_val, dest),
+                    (Some(TypeKind::Map { .. }), "isEmpty") => {
+                        emit_map_is_empty(ctx, receiver_val, dest)
+                    }
                     (Some(TypeKind::Array { element }), "push") => {
                         let result = emit_array_push(ctx, receiver_val, *element, args, dest);
 
@@ -141,7 +149,22 @@ impl<'ctx> InstructionHandler<'ctx> for MethodCallHandler {
                     }
                     (Some(TypeKind::Str), "len") => emit_str_len(ctx, receiver_val, dest),
                     (Some(TypeKind::Map { .. }), "len") => emit_map_len(ctx, receiver_val, dest),
-                    _ => None,
+                    _ => {
+                        // Unknown builtin method reaching codegen. This is a
+                        // COMPILER GAP, never a void method — every known
+                        // void method returns from its own arm above.
+                        // Silence here = miscompile (Rule 4).
+                        let type_name = resolved_kind
+                            .as_ref()
+                            .map(|k| k.kind_name())
+                            .unwrap_or("<unknown>");
+                        doo_core::doo_fatal!(
+                            "codegen gap: no emission path for method '{}' on type {}",
+                            method_name,
+                            type_name
+                        );
+                        None
+                    }
                 };
 
                 result
@@ -168,6 +191,65 @@ fn emit_array_len<'ctx>(
         ctx.set_temp(&resolve(*dest_name), result);
     }
     Some(result)
+}
+
+// ===========================================================================
+// isEmpty — Array / Str / Map
+// ===========================================================================
+
+/// Core of `isEmpty`: compare an already-computed length against zero.
+/// One implementation shared by every container — each type reuses its
+/// own `len` emitter, no duplicated header logic.
+fn emit_len_is_zero<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    len: BasicValueEnum<'ctx>,
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    let is_zero = ctx
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            len.into_int_value(),
+            ctx.context.i64_type().const_zero(),
+            "is_empty",
+        )
+        .ok()?;
+    let result: BasicValueEnum = is_zero.into();
+    if let Some(dest_name) = dest {
+        ctx.set_temp(&resolve(*dest_name), result);
+    }
+    Some(result)
+}
+
+/// Array.isEmpty() — len == 0. Empty/null arrays are covered by the
+/// null-safe length path (returns 0 → true).
+fn emit_array_is_empty<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    receiver: BasicValueEnum<'ctx>,
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    let len = emit_array_len(ctx, receiver, &None)?;
+    emit_len_is_zero(ctx, len, dest)
+}
+
+/// Str.isEmpty() — strlen == 0.
+fn emit_str_is_empty<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    receiver: BasicValueEnum<'ctx>,
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    let len = emit_str_len(ctx, receiver, &None)?;
+    emit_len_is_zero(ctx, len, dest)
+}
+
+/// Map.isEmpty() — len == 0.
+fn emit_map_is_empty<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    receiver: BasicValueEnum<'ctx>,
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    let len = emit_map_len(ctx, receiver, &None)?;
+    emit_len_is_zero(ctx, len, dest)
 }
 
 fn emit_array_push<'ctx>(
