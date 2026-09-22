@@ -9,6 +9,10 @@ use doo_core::{
 use doo_hir::{HirBinOp, HirExpr, HirExprKind, HirMatchPattern};
 use doo_thir::{ThirExpr, ThirExprKind};
 
+fn method_result_is_new_container(method: &str) -> bool {
+    matches!(method, "push")
+}
+
 /// Build an expression with an expected type hint.
 /// This is used for return statements where we know the expected return type.
 pub fn build_expr_with_expected_type(
@@ -919,16 +923,29 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                 );
             }
 
-            // For mutating methods called on field receivers (e.g., self.Tasks.push(item)),
-            // we need to write back the result to the original field since push/pop/etc
-            // may reallocate the array and return a new pointer.
-            // This is the SINGLE SOURCE OF TRUTH for field write-back on mutating operations.
-                       // For mutating methods that may reallocate (push, pop, etc),
-            // write the result back to the original variable/field.
-            // This is the SINGLE SOURCE OF TRUTH for write-back on mutating operations.
-            if matches!(method.as_str(), "push" | "pop" | "clear" | "reverse" | "sort") {
+            // Container write-back — SINGLE SOURCE OF TRUTH
+            //
+            // Write the method result back to the receiver's storage ONLY
+            // when the result IS the (possibly reallocated) container.
+            //
+            // `push` may move the backing allocation (doo_realloc), so its
+            // dest temp holds the NEW data pointer. It MUST be stored back,
+            // or the local keeps the freed old pointer → use-after-free.
+            //
+            // In-place mutators (`pop`, `clear`, `reverse`, `sort`, `swap`,
+            // `fill`, ...) mutate THROUGH the receiver's own pointer; their
+            // result is an element (pop) or void — never the container.
+            // Writing that back replaces the container pointer with a
+            // non-pointer value, which segfaults the next receiver use.
+            // Excluded by construction.
+            //
+            // Extend ONLY with methods whose dest temp carries the new
+            // container pointer (see codegen `emit_array_push`).
+            // ------------------------------------------------------------------
+            if method_result_is_new_container(method) {
                 if let HirExprKind::Local { name } = &receiver.kind {
-                    // Local variable: write back new pointer (push may reallocate)
+                    // Local receiver: store the new container pointer
+                    // (push may reallocate; the old buffer is gone).
                     builder.emit(
                         MirInstrKind::Assign {
                             dest: sym(name),
@@ -937,10 +954,9 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         span,
                     );
                 } else if let HirExprKind::Field { object, field } = &receiver.kind {
-                    // The method result (in dest) needs to be written back to object.field
-                    // CRITICAL: Use the original object reference directly, NOT build_expr(object)!
-                    // build_expr may emit Clone instructions which would create a copy.
-                    // FieldSet must target the ORIGINAL struct to update its field correctly.
+                    // Field receiver (e.g. self.Tasks.push(item)): same rule.
+                    // CRITICAL: use the original object reference directly,
+                    // NOT build_expr(object) — build_expr may emit Clone.
                     let obj_operand = match &object.kind {
                         HirExprKind::Local { name } => MirOperand::Local(sym(name)),
                         _ => builder.build_expr(object),
