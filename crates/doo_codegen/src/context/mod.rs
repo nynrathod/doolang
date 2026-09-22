@@ -241,6 +241,7 @@ pub struct CodegenContext<'ctx> {
     /// from statics (→ __static_get_X).
     pub static_globals: FxHashMap<String, TypeId>,
 
+    /// Fatal codegen gaps — non-empty ⇒ the build fails (Rule 4).
     pub codegen_errors: Vec<String>,
 }
 
