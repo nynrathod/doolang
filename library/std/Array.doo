@@ -1,70 +1,308 @@
+import std::Ptr
+import std::Mem
+
+// Array — dynamic array type. Pure Doolang std, like Rust's Vec<T>.
+// The compiler knows NOTHING about this file. It sees only the six
+// generic memory intrinsics (the core::intrinsics equivalent) and the
+// alloc ABI. Every method below is ordinary Doo source.
+
+
+
 struct Array<T> {
-    data: Int
-    len: Int
-    cap: Int
+    data: Int,    // heap address of the element buffer
+    len: Int,     // live element count
+    cap: Int,     // allocated capacity, in elements
 }
-
-@extern("doo_core", "doo_alloc")
-fn dooArrayAlloc(size: Int) -> Int
-
-@extern("doo_core", "doo_free")
-fn dooArrayFree(ptr: Int) -> Void
-
-@extern("c", "memcpy")
-fn dooArrayCopy(dst: Int, src: Int, n: Int) -> Void
 
 impl Array<T> {
-    fn len(self) -> Int {
-        return self.len
+
+    // === Construction ===
+
+    fn new() -> Array<T> {
+        return Array { data: 0, len: 0, cap: 0 };
     }
 
-    fn isEmpty(self) -> Bool {
-        return self.len == 0
+    fn withCapacity(n: Int) -> Array<T> {
+        let result = Array { data: 0, len: 0, cap: 0 };
+        if n > 0 {
+            result.data = Mem.Grow(0, 0, n);
+            result.cap = n;
+        };
+        return result;
     }
 
-    fn capacity(self) -> Int {
-        return self.cap
+    // === Queries ===
+
+    fn len(mut self) -> Int {
+        return self.len;
     }
 
-    fn push(self, val: T) -> Void {
+    fn isEmpty(mut self) -> Bool {
+        return self.len == 0;
+    }
+
+    fn capacity(mut self) -> Int {
+        return self.cap;
+    }
+
+    fn first(mut self) -> T? {
+        if self.len == 0 { return None; };
+        return Some(Ptr.Read(self.data, 0));
+    }
+
+    fn last(mut self) -> T? {
+        if self.len == 0 { return None; };
+        return Some(Ptr.Read(self.data, self.len - 1));
+    }
+
+    fn get(mut self, index: Int) -> T? {
+        if index < 0 || index >= self.len { return None; };
+        return Some(Ptr.Read(self.data, index));
+    }
+
+    fn contains(mut self, val: T) -> Bool {
+        for i in 0..self.len {
+            if Ptr.Read(self.data, i) == val { return true; };
+        };
+        return false;
+    }
+
+    fn indexOf(mut self, val: T) -> Int {
+        for i in 0..self.len {
+            if Ptr.Read(self.data, i) == val { return i; };
+        };
+        return -1;
+    }
+
+    fn count(mut self, val: T) -> Int {
+        let result = 0;
+        for i in 0..self.len {
+            if Ptr.Read(self.data, i) == val {
+                result = result + 1;
+            };
+        };
+        return result;
+    }
+
+    // === Mutation ===
+    fn push(mut self, val: T) -> Void {
         if self.len == self.cap {
-            self.grow()
-        }
-        self.storeAt(self.len, val)
-        self.len = self.len + 1
+            self.grow(Ptr.SizeOf(val));
+        };
+        Ptr.Write(self.data, self.len, val);
+        self.len = self.len + 1;
     }
 
-    fn pop(self) -> T {
-        if self.len == 0 {
-            panic("pop from empty array")
-        }
-        self.len = self.len - 1
-        return self.loadAt(self.len)
+    fn pop(mut self) -> T? {
+        if self.len == 0 { return None; };
+        self.len = self.len - 1;
+        return Some(Ptr.Read(self.data, self.len));
     }
 
-    fn grow(self) -> Void {
-        let newCap = if self.cap == 0 { 4 } else { self.cap * 2 }
-        let newSize = newCap * 8
-        let newData = dooArrayAlloc(newSize)
+    fn insert(mut self, index: Int, val: T) -> Void {
+        if index < 0 || index > self.len { return; };
+        if self.len == self.cap {
+            self.grow(Ptr.SizeOf(val));
+        };
+        let mut s = self.len - index;
+        for k in 0..s {
+            let from = self.len - 1 - k;
+            Ptr.Write(self.data, from + 1, Ptr.Read(self.data, from));
+        };
+        Ptr.Write(self.data, index, val);
+        self.len = self.len + 1;
+    }
+
+    fn removeAt(mut self, index: Int) -> T? {
+        if index < 0 || index >= self.len { return None; };
+        let val = Ptr.Read(self.data, index);
+        for i in index..(self.len - 1) {
+            Ptr.Write(self.data, i, Ptr.Read(self.data, i + 1));
+        };
+        self.len = self.len - 1;
+        return Some(val);
+    }
+
+    fn remove(mut self, val: T) -> T? {
+        let idx = self.indexOf(val);
+        if idx < 0 { return None; };
+        return self.removeAt(idx);
+    }
+
+    fn clear(mut self) -> Void {
+        self.len = 0;
+    }
+
+    fn truncate(mut self, n: Int) -> Void {
+        if n < 0 { return; };
+        if n < self.len {
+            self.len = n;
+        };
+    }
+
+    fn swap(mut self, i: Int, j: Int) -> Void {
+        if i < 0 || i >= self.len || j < 0 || j >= self.len { return; };
+        let temp = Ptr.Read(self.data, i);
+        Ptr.Write(self.data, i, Ptr.Read(self.data, j));
+        Ptr.Write(self.data, j, temp);
+    }
+
+    fn reverse(mut self) -> Void {
+        let half = self.len / 2;
+        for i in 0..half {
+            self.swap(i, self.len - 1 - i);
+        };
+    }
+
+    fn set(mut self, index: Int, val: T) -> Void {
+        if index < 0 || index >= self.len { return; };
+        Ptr.Write(self.data, index, val);
+    }
+
+    fn fill(mut self, val: T) -> Void {
+        for i in 0..self.len {
+            Ptr.Write(self.data, i, val);
+        };
+    }
+
+    fn sortWith(mut self, f: (T, T) -> Bool) -> Void {
+        // Selection sort: in place, no allocation, no while.
+        for i in 0..self.len {
+            let mut best = i;
+            for j in (i + 1)..self.len {
+                if f(Ptr.Read(self.data, j), Ptr.Read(self.data, best)) {
+                    best = j;
+                };
+            };
+            if best != i {
+                self.swap(i, best);
+            };
+        };
+    }
+
+    // === Copies ===
+
+    fn clone(mut self) -> Array<T> {
+        return self.slice(0, self.len);
+    }
+
+    fn slice(mut self, start: Int, end: Int) -> Array<T> {
+        let s = if start < 0 { 0 } else { start };
+        let e = if end > self.len { self.len } else { end };
+        let result = Array { data: 0, len: 0, cap: 0 };
+        if s < e {
+            let count = e - s;
+            let witness = Ptr.Read(self.data, s);
+            let elemSize = Ptr.SizeOf(witness);
+            result.data = Mem.Grow(0, 0, count, elemSize);
+            Ptr.CopyBytes(self.data + s * elemSize, result.data, count * elemSize);
+            result.cap = count;
+            result.len = count;
+        };
+        return result;
+    }
+
+    fn concat(mut self, other: Array<T>) -> Array<T> {
+        let result = self.clone();
+        result.extend(other);
+        return result;
+    }
+
+    fn extend(mut self, other: Array<T>) -> Void {
+        for i in 0..other.len {
+            self.push(Ptr.Read(other.data, i));
+        };
+    }
+
+    // === Iteration ===
+
+    fn forEach(mut self, f: (T) -> Void) -> Void {
+        for i in 0..self.len {
+            f(Ptr.Read(self.data, i));
+        };
+    }
+
+    fn map<U>(mut self, f: (T) -> U) -> Array<U> {
+        let result = Array { data: 0, len: 0, cap: 0 };
+        for i in 0..self.len {
+            result.push(f(Ptr.Read(self.data, i)));
+        };
+        return result;
+    }
+
+    fn filter(mut self, f: (T) -> Bool) -> Array<T> {
+        let result = Array { data: 0, len: 0, cap: 0 };
+        for i in 0..self.len {
+            let val = Ptr.Read(self.data, i);
+            if f(val) {
+                result.push(val);
+            };
+        };
+        return result;
+    }
+
+    fn reduce<U>(mut self, f: (U, T) -> U, init: U) -> U {
+        let acc = init;
+        for i in 0..self.len {
+            acc = f(acc, Ptr.Read(self.data, i));
+        };
+        return acc;
+    }
+
+    fn find(mut self, f: (T) -> Bool) -> T? {
+        for i in 0..self.len {
+            let val = Ptr.Read(self.data, i);
+            if f(val) { return Some(val); };
+        };
+        return None;
+    }
+
+    fn every(mut self, f: (T) -> Bool) -> Bool {
+        for i in 0..self.len {
+            if !f(Ptr.Read(self.data, i)) { return false; };
+        };
+        return true;
+    }
+
+    fn some(mut self, f: (T) -> Bool) -> Bool {
+        for i in 0..self.len {
+            if f(Ptr.Read(self.data, i)) { return true; };
+        };
+        return false;
+    }
+
+    fn join(mut self, sep: Str) -> Str {
+        let result = "";
+        for i in 0..self.len {
+            if i > 0 {
+                result = result + sep;
+            };
+            result = result + Ptr.Read(self.data, i);
+        };
+        return result;
+    }
+
+    // === Ownership ===
+
+    fn drop(mut self) -> Void {
         if self.len > 0 {
-            dooArrayCopy(newData, self.data, self.len * 8)
-        }
-        if self.cap > 0 {
-            dooArrayFree(self.data)
-        }
-        self.data = newData
-        self.cap = newCap
+            let witness = Ptr.Read(self.data, 0);
+            Ptr.DropRange(self.data, 0, self.len);
+        };
+        Mem.Free(self.data);
+        self.data = 0;
+        self.len = 0;
+        self.cap = 0;
     }
 
-    @extern("doo_array", "doo_array_store")
-    fn storeAt(self, index: Int, val: T) -> Void
+    // === Internal ===
 
-    @extern("doo_array", "doo_array_load")
-    fn loadAt(self, index: Int) -> T
-
-    @extern("doo_array", "doo_array_get")
-    fn get(self, index: Int) -> T
-
-    @extern("doo_array", "doo_array_clone")
-    fn clone(self) -> Array<T>
-}
+		    fn grow(mut self, elemSize: Int) -> Void {
+        let mut newCap = self.cap * 2;
+        if self.cap == 0 {
+            newCap = 4;
+        };
+        self.data = Mem.Grow(self.data, self.cap, newCap, elemSize);
+        self.cap = newCap;
+    }
+	}
