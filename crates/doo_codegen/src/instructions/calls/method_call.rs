@@ -34,10 +34,29 @@ impl<'ctx> InstructionHandler<'ctx> for MethodCallHandler {
                 receiver_type,
                 method,
                 args,
-                arg_types: _,
+                arg_types,
                 return_type,
             } => {
                 let method_name = resolve(*method);
+
+                // Intrinsics first: the generic memory operations std
+                // builds on (Ptr./Mem.), recognized by module + method
+                // name — the same mechanism rustc uses for
+                // core::intrinsics. Checked before builtin-container
+                // dispatch: intrinsics are module-level calls with no
+                // receiver value.
+                if let Some(result) = super::intrinsics::try_emit_intrinsic(
+                    ctx,
+                    receiver,
+                    &method_name,
+                    args,
+                    arg_types,
+                    *return_type,
+                    dest,
+                ) {
+                    return Some(result);
+                }
+
                 let receiver_val = operand_to_value(ctx, receiver)?;
                 let type_kind = ctx.get_type_kind(*receiver_type);
 
@@ -65,26 +84,7 @@ impl<'ctx> InstructionHandler<'ctx> for MethodCallHandler {
                     }
                     (Some(TypeKind::Array { element }), "push") => {
                         let result = emit_array_push(ctx, receiver_val, *element, args, dest);
-
-                        // Write back new array pointer to original local variable.
-                        // Only for push — it may reallocate, so the new pointer
-                        // must be stored back. Like Rust's &mut self.
-                        if let MirOperand::Temp(recv_name) = receiver {
-                            let recv_str = resolve(*recv_name);
-                            if let Some(origin) = ctx.get_borrow_origin(&recv_str) {
-                                if let Some(local_ptr) = ctx.get_local(origin) {
-                                    if let Some(dest_sym) = dest {
-                                        let dest_str = resolve(*dest_sym);
-                                        if let Some(new_val) = ctx.get_temp(&dest_str) {
-                                            if new_val.is_pointer_value() {
-                                                let _ = ctx.builder.build_store(local_ptr, new_val);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
+                        write_back_new_ptr(ctx, receiver, dest);
                         result
                     }
                     (Some(TypeKind::Array { element }), "clone") => {
@@ -149,6 +149,34 @@ impl<'ctx> InstructionHandler<'ctx> for MethodCallHandler {
                     }
                     (Some(TypeKind::Str), "len") => emit_str_len(ctx, receiver_val, dest),
                     (Some(TypeKind::Map { .. }), "len") => emit_map_len(ctx, receiver_val, dest),
+                    // === Array.get(index) — bounds-checked ===
+                    (Some(TypeKind::Array { element }), "get") => {
+                        emit_array_get_method(ctx, receiver_val, *element, args, dest)
+                    }
+
+                    // === Array.insert(index, val) — may realloc ===
+                    (Some(TypeKind::Array { element }), "insert") => {
+                        let result = emit_array_insert(ctx, receiver_val, *element, args, dest);
+                        write_back_new_ptr(ctx, receiver, dest);
+                        result
+                    }
+
+                    // === Array.removeAt(index) — in place ===
+                    (Some(TypeKind::Array { element }), "removeAt") => {
+                        emit_array_remove_at(ctx, receiver_val, *element, args, dest)
+                    }
+
+                    // === Array.slice(start, end) — fresh array ===
+                    (Some(TypeKind::Array { element }), "slice") => {
+                        emit_array_slice_method(ctx, receiver_val, *element, args, dest)
+                    }
+
+                    // === Array.extend(other) — may realloc ===
+                    (Some(TypeKind::Array { element }), "extend") => {
+                        let result = emit_array_extend(ctx, receiver_val, *element, args, dest);
+                        write_back_new_ptr(ctx, receiver, dest);
+                        result
+                    }
                     _ => {
                         // Unknown builtin method reaching codegen. This is a
                         // COMPILER GAP, never a void method — every known
@@ -539,6 +567,578 @@ fn emit_array_contains<'ctx>(
     Some(res)
 }
 
+/// Array.get(index) — loads the element if 0 <= index < len,
+/// otherwise returns the type's default value.
+/// Interim semantics: the std's `-> T?` (Option) is the real target;
+/// until Option wiring exists, out-of-range yields the zero value.
+fn emit_array_get_method<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    receiver: BasicValueEnum<'ctx>,
+    element_type: doo_core::types::TypeId,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    use crate::layout::get_array_length_from_data;
+
+    let arr_ptr = value_to_ptr(ctx, receiver)?;
+    let idx_val = args.first().and_then(|a| operand_to_value(ctx, a))?;
+    if !idx_val.is_int_value() {
+        return None;
+    }
+    let idx = idx_val.into_int_value();
+
+    let len_i64 = get_array_length_from_data(ctx, arr_ptr)?;
+    let i64_type = ctx.context.i64_type();
+
+    let in_range = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLT, idx, len_i64, "get_in_range")
+        .ok()?;
+    let nonneg = ctx
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGE,
+            idx,
+            i64_type.const_zero(),
+            "get_nonneg",
+        )
+        .ok()?;
+    let in_bounds = ctx.builder.build_and(in_range, nonneg, "get_bounds").ok()?;
+
+    let elem_llvm_ty = ctx.get_llvm_type(element_type);
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let ok_bb = ctx.context.append_basic_block(current_fn, "get_ok");
+    let oob_bb = ctx.context.append_basic_block(current_fn, "get_oob");
+    let done_bb = ctx.context.append_basic_block(current_fn, "get_done");
+    ctx.builder
+        .build_conditional_branch(in_bounds, ok_bb, oob_bb)
+        .ok()?;
+
+    ctx.builder.position_at_end(ok_bb);
+    let elem_ptr_ty = ctx.ptr_type();
+    let base = ctx
+        .builder
+        .build_pointer_cast(arr_ptr, elem_ptr_ty, "get_base")
+        .ok()?;
+    let elem_ptr = unsafe {
+        ctx.builder
+            .build_gep(elem_llvm_ty, base, &[idx], "get_elem")
+    }
+    .ok()?;
+    let val = ctx
+        .builder
+        .build_load(elem_llvm_ty, elem_ptr, "get_val")
+        .ok()?;
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    ctx.builder.position_at_end(oob_bb);
+    let default_val = crate::utils::default_for_type(&*ctx, elem_llvm_ty);
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    ctx.builder.position_at_end(done_bb);
+    let phi = ctx.builder.build_phi(elem_llvm_ty, "get_result").ok()?;
+    phi.add_incoming(&[(&val, ok_bb), (&default_val, oob_bb)]);
+    let result = phi.as_basic_value();
+    if let Some(dest_name) = dest {
+        ctx.set_temp(&resolve(*dest_name), result);
+    }
+    Some(result)
+}
+
+/// Array.insert(index, val) — shift right, may reallocate.
+/// Valid positions: 0..=len (len = append). Out of range: no-op.
+/// Dest temp carries the NEW data pointer (push contract).
+fn emit_array_insert<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    receiver: BasicValueEnum<'ctx>,
+    element_type: doo_core::types::TypeId,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    use crate::layout::{get_array_length_from_data, realloc_array_capacity};
+
+    let arr_ptr = value_to_ptr(ctx, receiver)?;
+    let idx_val = args.first().and_then(|a| operand_to_value(ctx, a))?;
+    let val = args.get(1).and_then(|a| operand_to_value(ctx, a))?;
+    if !idx_val.is_int_value() {
+        return None;
+    }
+    let idx = idx_val.into_int_value();
+
+    let len_i64 = get_array_length_from_data(ctx, arr_ptr)?;
+    let i64_type = ctx.context.i64_type();
+    let one = i64_type.const_int(1, false);
+
+    let nonneg = ctx
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGE,
+            idx,
+            i64_type.const_zero(),
+            "ins_nonneg",
+        )
+        .ok()?;
+    let le_len = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLE, idx, len_i64, "ins_le_len")
+        .ok()?;
+    let valid = ctx.builder.build_and(nonneg, le_len, "ins_valid").ok()?;
+
+    let elem_llvm_ty = ctx.get_llvm_type(element_type);
+    let elem_size = elem_llvm_ty.size_of()?;
+
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let do_bb = ctx.context.append_basic_block(current_fn, "ins_do");
+    let skip_bb = ctx.context.append_basic_block(current_fn, "ins_skip");
+    let done_bb = ctx.context.append_basic_block(current_fn, "ins_done");
+    ctx.builder
+        .build_conditional_branch(valid, do_bb, skip_bb)
+        .ok()?;
+
+    // ---- do path ----
+    ctx.builder.position_at_end(do_bb);
+
+    // Grow if needed. realloc_array_capacity reallocates only when
+    // new_len > capacity, and sets header len = new_len (len + 1).
+    let new_len = ctx
+        .builder
+        .build_int_add(len_i64, one, "ins_new_len")
+        .ok()?;
+    let new_data = realloc_array_capacity(ctx, arr_ptr, new_len, elem_size)?;
+
+    // Shift right: for s in 0..(len - idx):
+    //   to = len - s; from = len - 1 - s; storeAt(to, loadAt(from))
+    let shift_count = ctx
+        .builder
+        .build_int_sub(len_i64, idx, "ins_shift_count")
+        .ok()?;
+    let elem_ptr_ty = ctx.ptr_type();
+    let base = ctx
+        .builder
+        .build_pointer_cast(new_data, elem_ptr_ty, "ins_base")
+        .ok()?;
+
+    let shift_loop = ctx.context.append_basic_block(current_fn, "ins_shift_loop");
+    let shift_body = ctx.context.append_basic_block(current_fn, "ins_shift_body");
+    let shift_inc = ctx.context.append_basic_block(current_fn, "ins_shift_inc");
+    let shift_after = ctx
+        .context
+        .append_basic_block(current_fn, "ins_shift_after");
+
+    let s_alloca = ctx.alloca_in_entry_block(i64_type, "ins_s")?;
+    ctx.builder
+        .build_store(s_alloca, i64_type.const_zero())
+        .ok()?;
+    ctx.builder.build_unconditional_branch(shift_loop).ok()?;
+
+    ctx.builder.position_at_end(shift_loop);
+    let s = ctx
+        .builder
+        .build_load(i64_type, s_alloca, "ins_s_load")
+        .ok()?
+        .into_int_value();
+    let s_cond = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::ULT, s, shift_count, "ins_s_cond")
+        .ok()?;
+    ctx.builder
+        .build_conditional_branch(s_cond, shift_body, shift_after)
+        .ok()?;
+
+    ctx.builder.position_at_end(shift_body);
+    let from = ctx
+        .builder
+        .build_int_sub(
+            ctx.builder.build_int_sub(len_i64, one, "ins_from_a").ok()?,
+            s,
+            "ins_from",
+        )
+        .ok()?;
+    let to = ctx.builder.build_int_sub(len_i64, s, "ins_to").ok()?;
+    let ptr_from = unsafe { ctx.builder.build_gep(elem_llvm_ty, base, &[from], "ins_pf") }.ok()?;
+    let v = ctx
+        .builder
+        .build_load(elem_llvm_ty, ptr_from, "ins_v")
+        .ok()?;
+    let ptr_to = unsafe { ctx.builder.build_gep(elem_llvm_ty, base, &[to], "ins_pt") }.ok()?;
+    ctx.builder.build_store(ptr_to, v).ok()?;
+    ctx.builder.build_unconditional_branch(shift_inc).ok()?;
+
+    ctx.builder.position_at_end(shift_inc);
+    let next_s = ctx.builder.build_int_add(s, one, "ins_next_s").ok()?;
+    ctx.builder.build_store(s_alloca, next_s).ok()?;
+    ctx.builder.build_unconditional_branch(shift_loop).ok()?;
+
+    // Store the new element at idx
+    ctx.builder.position_at_end(shift_after);
+    let ptr_idx = unsafe {
+        ctx.builder
+            .build_gep(elem_llvm_ty, base, &[idx], "ins_new_elem")
+    }
+    .ok()?;
+    ctx.builder.build_store(ptr_idx, val).ok()?;
+
+    if let Some(dest_name) = dest {
+        ctx.set_temp(&resolve(*dest_name), new_data.into());
+    }
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    // ---- skip path (out of range): no-op ----
+    ctx.builder.position_at_end(skip_bb);
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    ctx.builder.position_at_end(done_bb);
+    None // insert returns void
+}
+
+/// Array.removeAt(index) — shift left, returns the removed element.
+/// Out of range: returns the type default, array unchanged.
+fn emit_array_remove_at<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    receiver: BasicValueEnum<'ctx>,
+    element_type: doo_core::types::TypeId,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    use crate::layout::{get_array_length_from_data, set_array_length_from_data};
+
+    let arr_ptr = value_to_ptr(ctx, receiver)?;
+    let idx_val = args.first().and_then(|a| operand_to_value(ctx, a))?;
+    if !idx_val.is_int_value() {
+        return None;
+    }
+    let idx = idx_val.into_int_value();
+
+    let len_i64 = get_array_length_from_data(ctx, arr_ptr)?;
+    let i64_type = ctx.context.i64_type();
+    let one = i64_type.const_int(1, false);
+
+    let nonneg = ctx
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGE,
+            idx,
+            i64_type.const_zero(),
+            "rm_nonneg",
+        )
+        .ok()?;
+    let lt_len = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLT, idx, len_i64, "rm_lt_len")
+        .ok()?;
+    let valid = ctx.builder.build_and(nonneg, lt_len, "rm_valid").ok()?;
+
+    let elem_llvm_ty = ctx.get_llvm_type(element_type);
+    let elem_ptr_ty = ctx.ptr_type();
+    let base = ctx
+        .builder
+        .build_pointer_cast(arr_ptr, elem_ptr_ty, "rm_base")
+        .ok()?;
+
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let ok_bb = ctx.context.append_basic_block(current_fn, "rm_ok");
+    let oob_bb = ctx.context.append_basic_block(current_fn, "rm_oob");
+    let done_bb = ctx.context.append_basic_block(current_fn, "rm_done");
+    ctx.builder
+        .build_conditional_branch(valid, ok_bb, oob_bb)
+        .ok()?;
+
+    ctx.builder.position_at_end(ok_bb);
+    let val_ptr = unsafe {
+        ctx.builder
+            .build_gep(elem_llvm_ty, base, &[idx], "rm_val_ptr")
+    }
+    .ok()?;
+    let val = ctx
+        .builder
+        .build_load(elem_llvm_ty, val_ptr, "rm_val")
+        .ok()?;
+
+    // Shift left: for i in idx..(len-1): storeAt(i, loadAt(i+1))
+    let last = ctx.builder.build_int_sub(len_i64, one, "rm_last").ok()?;
+    let shift_loop = ctx.context.append_basic_block(current_fn, "rm_loop");
+    let shift_body = ctx.context.append_basic_block(current_fn, "rm_body");
+    let shift_inc = ctx.context.append_basic_block(current_fn, "rm_inc");
+    let shift_after = ctx.context.append_basic_block(current_fn, "rm_after");
+
+    let i_alloca = ctx.alloca_in_entry_block(i64_type, "rm_i")?;
+    ctx.builder.build_store(i_alloca, idx).ok()?;
+    ctx.builder.build_unconditional_branch(shift_loop).ok()?;
+
+    ctx.builder.position_at_end(shift_loop);
+    let i = ctx
+        .builder
+        .build_load(i64_type, i_alloca, "rm_i_load")
+        .ok()?
+        .into_int_value();
+    let i_cond = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLT, i, last, "rm_i_cond")
+        .ok()?;
+    ctx.builder
+        .build_conditional_branch(i_cond, shift_body, shift_after)
+        .ok()?;
+
+    ctx.builder.position_at_end(shift_body);
+    let i_plus = ctx.builder.build_int_add(i, one, "rm_i_plus").ok()?;
+    let ptr_dst = unsafe { ctx.builder.build_gep(elem_llvm_ty, base, &[i], "rm_pd") }.ok()?;
+    let ptr_src = unsafe {
+        ctx.builder
+            .build_gep(elem_llvm_ty, base, &[i_plus], "rm_ps")
+    }
+    .ok()?;
+    let v = ctx
+        .builder
+        .build_load(elem_llvm_ty, ptr_src, "rm_sv")
+        .ok()?;
+    ctx.builder.build_store(ptr_dst, v).ok()?;
+    ctx.builder.build_unconditional_branch(shift_inc).ok()?;
+
+    ctx.builder.position_at_end(shift_inc);
+    let next_i = ctx.builder.build_int_add(i, one, "rm_next_i").ok()?;
+    ctx.builder.build_store(i_alloca, next_i).ok()?;
+    ctx.builder.build_unconditional_branch(shift_loop).ok()?;
+
+    ctx.builder.position_at_end(shift_after);
+    let new_len = ctx.builder.build_int_sub(len_i64, one, "rm_new_len").ok()?;
+    set_array_length_from_data(ctx, arr_ptr, new_len)?;
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    ctx.builder.position_at_end(oob_bb);
+    let default_val = crate::utils::default_for_type(&*ctx, elem_llvm_ty);
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    ctx.builder.position_at_end(done_bb);
+    let phi = ctx.builder.build_phi(elem_llvm_ty, "rm_result").ok()?;
+    phi.add_incoming(&[(&val, ok_bb), (&default_val, oob_bb)]);
+    let result = phi.as_basic_value();
+    if let Some(dest_name) = dest {
+        ctx.set_temp(&resolve(*dest_name), result);
+    }
+    Some(result)
+}
+
+/// Array.slice(start, end) — fresh array with clamped range [max(0,start), min(end,len)).
+fn emit_array_slice_method<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    receiver: BasicValueEnum<'ctx>,
+    element_type: doo_core::types::TypeId,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    use crate::layout::{alloc_with_header, get_array_length_from_data};
+
+    let arr_ptr = value_to_ptr(ctx, receiver)?;
+    let start_val = args.first().and_then(|a| operand_to_value(ctx, a))?;
+    let end_val = args.get(1).and_then(|a| operand_to_value(ctx, a))?;
+    if !start_val.is_int_value() || !end_val.is_int_value() {
+        return None;
+    }
+    let start = start_val.into_int_value();
+    let end = end_val.into_int_value();
+
+    let len_i64 = get_array_length_from_data(ctx, arr_ptr)?;
+    let i64_type = ctx.context.i64_type();
+    let zero = i64_type.const_zero();
+
+    // Clamp: s = max(start, 0), e = min(end, len)
+    let start_neg = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLT, start, zero, "sl_start_neg")
+        .ok()?;
+    let s = ctx
+        .builder
+        .build_select(start_neg, zero, start, "sl_s")
+        .ok()?
+        .into_int_value();
+    let end_over = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SGT, end, len_i64, "sl_end_over")
+        .ok()?;
+    let e = ctx
+        .builder
+        .build_select(end_over, len_i64, end, "sl_e")
+        .ok()?
+        .into_int_value();
+
+    // count = max(0, e - s)
+    let raw_count = ctx.builder.build_int_sub(e, s, "sl_raw_count").ok()?;
+    let raw_neg = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLT, raw_count, zero, "sl_raw_neg")
+        .ok()?;
+    let count = ctx
+        .builder
+        .build_select(raw_neg, zero, raw_count, "sl_count")
+        .ok()?
+        .into_int_value();
+
+    let elem_llvm_ty = ctx.get_llvm_type(element_type);
+    let result = alloc_with_header(ctx, count, elem_llvm_ty, "slice_result")?;
+
+    // Copy: for i in 0..count: result[i] = arr[s + i]
+    let elem_ptr_ty = ctx.ptr_type();
+    let src_base = ctx
+        .builder
+        .build_pointer_cast(arr_ptr, elem_ptr_ty, "sl_src")
+        .ok()?;
+    let dst_base = ctx
+        .builder
+        .build_pointer_cast(result, elem_ptr_ty, "sl_dst")
+        .ok()?;
+
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let loop_bb = ctx.context.append_basic_block(current_fn, "sl_loop");
+    let body_bb = ctx.context.append_basic_block(current_fn, "sl_body");
+    let inc_bb = ctx.context.append_basic_block(current_fn, "sl_inc");
+    let end_bb = ctx.context.append_basic_block(current_fn, "sl_end");
+
+    let i_alloca = ctx.alloca_in_entry_block(i64_type, "sl_i")?;
+    ctx.builder.build_store(i_alloca, zero).ok()?;
+    ctx.builder.build_unconditional_branch(loop_bb).ok()?;
+
+    ctx.builder.position_at_end(loop_bb);
+    let i = ctx
+        .builder
+        .build_load(i64_type, i_alloca, "sl_i_load")
+        .ok()?
+        .into_int_value();
+    let cond = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::ULT, i, count, "sl_cond")
+        .ok()?;
+    ctx.builder
+        .build_conditional_branch(cond, body_bb, end_bb)
+        .ok()?;
+
+    ctx.builder.position_at_end(body_bb);
+    let src_idx = ctx.builder.build_int_add(s, i, "sl_src_idx").ok()?;
+    let ptr_src = unsafe {
+        ctx.builder
+            .build_gep(elem_llvm_ty, src_base, &[src_idx], "sl_ps")
+    }
+    .ok()?;
+    let v = ctx.builder.build_load(elem_llvm_ty, ptr_src, "sl_v").ok()?;
+    let ptr_dst = unsafe { ctx.builder.build_gep(elem_llvm_ty, dst_base, &[i], "sl_pd") }.ok()?;
+    ctx.builder.build_store(ptr_dst, v).ok()?;
+    ctx.builder.build_unconditional_branch(inc_bb).ok()?;
+
+    ctx.builder.position_at_end(inc_bb);
+    let next_i = ctx
+        .builder
+        .build_int_add(i, i64_type.const_int(1, false), "sl_next")
+        .ok()?;
+    ctx.builder.build_store(i_alloca, next_i).ok()?;
+    ctx.builder.build_unconditional_branch(loop_bb).ok()?;
+
+    ctx.builder.position_at_end(end_bb);
+    let result: BasicValueEnum = result.into();
+    if let Some(dest_name) = dest {
+        ctx.set_temp(&resolve(*dest_name), result);
+    }
+    Some(result)
+}
+
+/// Array.extend(other) — append all elements, may reallocate.
+/// Dest temp carries the NEW data pointer (push contract).
+fn emit_array_extend<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    receiver: BasicValueEnum<'ctx>,
+    element_type: doo_core::types::TypeId,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    use crate::layout::{get_array_length_from_data, realloc_array_capacity};
+
+    let arr_ptr = value_to_ptr(ctx, receiver)?;
+    let other_val = args.first().and_then(|a| operand_to_value(ctx, a))?;
+    let other_ptr = value_to_ptr(ctx, other_val)?;
+
+    let my_len = get_array_length_from_data(ctx, arr_ptr)?;
+    let other_len = get_array_length_from_data(ctx, other_ptr)?;
+    let i64_type = ctx.context.i64_type();
+
+    let total = ctx
+        .builder
+        .build_int_add(my_len, other_len, "ext_total")
+        .ok()?;
+    let elem_llvm_ty = ctx.get_llvm_type(element_type);
+    let elem_size = elem_llvm_ty.size_of()?;
+
+    // Grow if needed; header len is set to total by the helper.
+    let new_data = realloc_array_capacity(ctx, arr_ptr, total, elem_size)?;
+
+    // Copy: for i in 0..other_len: new_data[my_len + i] = other[i]
+    let elem_ptr_ty = ctx.ptr_type();
+    let dst_base = ctx
+        .builder
+        .build_pointer_cast(new_data, elem_ptr_ty, "ext_dst")
+        .ok()?;
+    let src_base = ctx
+        .builder
+        .build_pointer_cast(other_ptr, elem_ptr_ty, "ext_src")
+        .ok()?;
+
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let loop_bb = ctx.context.append_basic_block(current_fn, "ext_loop");
+    let body_bb = ctx.context.append_basic_block(current_fn, "ext_body");
+    let inc_bb = ctx.context.append_basic_block(current_fn, "ext_inc");
+    let end_bb = ctx.context.append_basic_block(current_fn, "ext_end");
+
+    let i_alloca = ctx.alloca_in_entry_block(i64_type, "ext_i")?;
+    ctx.builder
+        .build_store(i_alloca, i64_type.const_zero())
+        .ok()?;
+    ctx.builder.build_unconditional_branch(loop_bb).ok()?;
+
+    ctx.builder.position_at_end(loop_bb);
+    let i = ctx
+        .builder
+        .build_load(i64_type, i_alloca, "ext_i_load")
+        .ok()?
+        .into_int_value();
+    let cond = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::ULT, i, other_len, "ext_cond")
+        .ok()?;
+    ctx.builder
+        .build_conditional_branch(cond, body_bb, end_bb)
+        .ok()?;
+
+    ctx.builder.position_at_end(body_bb);
+    let dst_idx = ctx.builder.build_int_add(my_len, i, "ext_dst_idx").ok()?;
+    let ptr_src = unsafe {
+        ctx.builder
+            .build_gep(elem_llvm_ty, src_base, &[i], "ext_ps")
+    }
+    .ok()?;
+    let v = ctx
+        .builder
+        .build_load(elem_llvm_ty, ptr_src, "ext_v")
+        .ok()?;
+    let ptr_dst = unsafe {
+        ctx.builder
+            .build_gep(elem_llvm_ty, dst_base, &[dst_idx], "ext_pd")
+    }
+    .ok()?;
+    ctx.builder.build_store(ptr_dst, v).ok()?;
+    ctx.builder.build_unconditional_branch(inc_bb).ok()?;
+
+    ctx.builder.position_at_end(inc_bb);
+    let next_i = ctx
+        .builder
+        .build_int_add(i, i64_type.const_int(1, false), "ext_next")
+        .ok()?;
+    ctx.builder.build_store(i_alloca, next_i).ok()?;
+    ctx.builder.build_unconditional_branch(loop_bb).ok()?;
+
+    ctx.builder.position_at_end(end_bb);
+    if let Some(dest_name) = dest {
+        ctx.set_temp(&resolve(*dest_name), new_data.into());
+    }
+    None // extend returns void
+}
+
 // ===========================================================================
 // Str methods
 // ===========================================================================
@@ -613,6 +1213,61 @@ fn value_to_ptr<'ctx>(
     }
 }
 
+/// After a reallocating method (push/insert/extend), the dest temp holds the
+/// NEW data pointer. Store it back to the receiver's original local slot so
+/// every alias sees the new allocation. Mirrors `&mut self`.
+fn write_back_new_ptr<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    receiver: &MirOperand,
+    dest: &Option<Sym>,
+) {
+    if let MirOperand::Temp(recv_name) = receiver {
+        let recv_str = resolve(*recv_name);
+        if let Some(origin) = ctx.get_borrow_origin(&recv_str) {
+            if let Some(local_ptr) = ctx.get_local(origin) {
+                if let Some(dest_sym) = dest {
+                    let dest_str = resolve(*dest_sym);
+                    if let Some(new_val) = ctx.get_temp(&dest_str) {
+                        if new_val.is_pointer_value() {
+                            let _ = ctx.builder.build_store(local_ptr, new_val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract a char* from a Str value that may arrive as pointer,
+/// fat-string struct, or i64-encoded pointer.
+fn str_value_to_char_ptr<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    val: BasicValueEnum<'ctx>,
+) -> Option<inkwell::values::PointerValue<'ctx>> {
+    let ptr_type = ctx.context.i8_type().ptr_type(AddressSpace::default());
+    if val.is_pointer_value() {
+        Some(val.into_pointer_value())
+    } else if val.is_struct_value() {
+        match ctx
+            .builder
+            .build_extract_value(val.into_struct_value(), 0, "str_ep")
+        {
+            Ok(v) if v.is_pointer_value() => Some(v.into_pointer_value()),
+            Ok(v) if v.is_int_value() => ctx
+                .builder
+                .build_int_to_ptr(v.into_int_value(), ptr_type, "str_i2p")
+                .ok(),
+            _ => Some(ptr_type.const_null()),
+        }
+    } else if val.is_int_value() {
+        ctx.builder
+            .build_int_to_ptr(val.into_int_value(), ptr_type, "str_i2p")
+            .ok()
+    } else {
+        Some(ptr_type.const_null())
+    }
+}
+
 fn emit_array_len_direct<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     arr_ptr: inkwell::values::PointerValue<'ctx>,
@@ -669,12 +1324,41 @@ fn emit_array_pop<'ctx>(
     element_type: doo_core::types::TypeId,
     dest: &Option<Sym>,
 ) -> Option<BasicValueEnum<'ctx>> {
-    let arr_ptr = value_to_ptr(ctx, receiver)?;
+    use crate::layout::get_array_length_from_data;
 
-    // CRITICAL: Prevent LLVM optimizer from tracking pointer provenance
-    // through the header write. Without this, O3 sees the store to
-    // header_ptr and makes incorrect aliasing assumptions that crash
-    // the next len() call.
+    let arr_ptr = value_to_ptr(ctx, receiver)?;
+    let i64_type = ctx.context.i64_type();
+    let elem_llvm_ty = ctx.get_llvm_type(element_type);
+
+    // ---- Guard: empty array → default value, array unchanged ----
+    let len_i64 = get_array_length_from_data(ctx, arr_ptr)?;
+    let is_empty = ctx
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            len_i64,
+            i64_type.const_zero(),
+            "pop_empty",
+        )
+        .ok()?;
+
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let empty_bb = ctx.context.append_basic_block(current_fn, "pop_empty_bb");
+    let ok_bb = ctx.context.append_basic_block(current_fn, "pop_ok");
+    let done_bb = ctx.context.append_basic_block(current_fn, "pop_done");
+    ctx.builder
+        .build_conditional_branch(is_empty, empty_bb, ok_bb)
+        .ok()?;
+
+    ctx.builder.position_at_end(empty_bb);
+    let default_val = crate::utils::default_for_type(&*ctx, elem_llvm_ty);
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    // ---- ok path: original pop body ----
+    ctx.builder.position_at_end(ok_bb);
+
+    // Prevent LLVM O3 from tracking pointer provenance through the
+    // header write (see original comment).
     let opaque_fn = ctx.get_or_create_doo_opaque_ptr();
     let arr_ptr = ctx
         .builder
@@ -684,8 +1368,6 @@ fn emit_array_pop<'ctx>(
         .basic()?
         .into_pointer_value();
 
-    // Inline header access — NO extra basic blocks
-    let i64_type = ctx.context.i64_type();
     let offset = i64_type.const_int(-16i64 as u64, true);
     let header_ptr = unsafe {
         ctx.builder
@@ -705,15 +1387,11 @@ fn emit_array_pop<'ctx>(
         .build_load(i64_type, len_ptr, "pop_len")
         .ok()?
         .into_int_value();
-
-    // New length = len - 1
     let new_len = ctx
         .builder
         .build_int_sub(len_i64, i64_type.const_int(1, false), "pop_new_len")
         .ok()?;
 
-    // Load element at new_len position
-    let elem_llvm_ty = ctx.get_llvm_type(element_type);
     let elem_ptr_ty = ctx.ptr_type();
     let base = ctx
         .builder
@@ -728,32 +1406,63 @@ fn emit_array_pop<'ctx>(
         .builder
         .build_load(elem_llvm_ty, elem_ptr, "pop_val")
         .ok()?;
-
-    // Write new length to header
     ctx.builder.build_store(len_ptr, new_len).ok()?;
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
 
+    // ---- merge ----
+    ctx.builder.position_at_end(done_bb);
+    let phi = ctx.builder.build_phi(elem_llvm_ty, "pop_result").ok()?;
+    phi.add_incoming(&[(&default_val, empty_bb), (&val, ok_bb)]);
+    let result = phi.as_basic_value();
     if let Some(dest_name) = dest {
-        ctx.set_temp(&resolve(*dest_name), val);
+        ctx.set_temp(&resolve(*dest_name), result);
     }
-
-    Some(val)
+    Some(result)
 }
 
-/// Array.first() — return first element.
+/// Array.first() — first element, or the type default when empty.
 fn emit_array_first<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     receiver: BasicValueEnum<'ctx>,
     element_type: doo_core::types::TypeId,
     dest: &Option<Sym>,
 ) -> Option<BasicValueEnum<'ctx>> {
+    use crate::layout::get_array_length_from_data;
+
     let arr_ptr = value_to_ptr(ctx, receiver)?;
+    let i64_type = ctx.context.i64_type();
     let elem_llvm_ty = ctx.get_llvm_type(element_type);
+
+    let len_i64 = get_array_length_from_data(ctx, arr_ptr)?;
+    let is_empty = ctx
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            len_i64,
+            i64_type.const_zero(),
+            "first_empty",
+        )
+        .ok()?;
+
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let empty_bb = ctx.context.append_basic_block(current_fn, "first_empty_bb");
+    let ok_bb = ctx.context.append_basic_block(current_fn, "first_ok");
+    let done_bb = ctx.context.append_basic_block(current_fn, "first_done");
+    ctx.builder
+        .build_conditional_branch(is_empty, empty_bb, ok_bb)
+        .ok()?;
+
+    ctx.builder.position_at_end(empty_bb);
+    let default_val = crate::utils::default_for_type(&*ctx, elem_llvm_ty);
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    ctx.builder.position_at_end(ok_bb);
     let elem_ptr_ty = ctx.ptr_type();
     let base = ctx
         .builder
         .build_pointer_cast(arr_ptr, elem_ptr_ty, "first_base")
         .ok()?;
-    let zero = ctx.context.i64_type().const_zero();
+    let zero = i64_type.const_zero();
     let elem_ptr = unsafe {
         ctx.builder
             .build_gep(elem_llvm_ty, base, &[zero], "first_elem")
@@ -763,13 +1472,19 @@ fn emit_array_first<'ctx>(
         .builder
         .build_load(elem_llvm_ty, elem_ptr, "first_val")
         .ok()?;
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    ctx.builder.position_at_end(done_bb);
+    let phi = ctx.builder.build_phi(elem_llvm_ty, "first_result").ok()?;
+    phi.add_incoming(&[(&default_val, empty_bb), (&val, ok_bb)]);
+    let result = phi.as_basic_value();
     if let Some(dest_name) = dest {
-        ctx.set_temp(&resolve(*dest_name), val);
+        ctx.set_temp(&resolve(*dest_name), result);
     }
-    Some(val)
+    Some(result)
 }
 
-/// Array.last() — return last element.
+/// Array.last() — last element, or the type default when empty.
 fn emit_array_last<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     receiver: BasicValueEnum<'ctx>,
@@ -779,16 +1494,37 @@ fn emit_array_last<'ctx>(
     use crate::layout::get_array_length_from_data;
 
     let arr_ptr = value_to_ptr(ctx, receiver)?;
+    let i64_type = ctx.context.i64_type();
+    let elem_llvm_ty = ctx.get_llvm_type(element_type);
+
     let len_i64 = get_array_length_from_data(ctx, arr_ptr)?;
-    let last_idx = ctx
+    let is_empty = ctx
         .builder
-        .build_int_sub(
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
             len_i64,
-            ctx.context.i64_type().const_int(1, false),
-            "last_idx",
+            i64_type.const_zero(),
+            "last_empty",
         )
         .ok()?;
-    let elem_llvm_ty = ctx.get_llvm_type(element_type);
+
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let empty_bb = ctx.context.append_basic_block(current_fn, "last_empty_bb");
+    let ok_bb = ctx.context.append_basic_block(current_fn, "last_ok");
+    let done_bb = ctx.context.append_basic_block(current_fn, "last_done");
+    ctx.builder
+        .build_conditional_branch(is_empty, empty_bb, ok_bb)
+        .ok()?;
+
+    ctx.builder.position_at_end(empty_bb);
+    let default_val = crate::utils::default_for_type(&*ctx, elem_llvm_ty);
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    ctx.builder.position_at_end(ok_bb);
+    let last_idx = ctx
+        .builder
+        .build_int_sub(len_i64, i64_type.const_int(1, false), "last_idx")
+        .ok()?;
     let elem_ptr_ty = ctx.ptr_type();
     let base = ctx
         .builder
@@ -803,10 +1539,16 @@ fn emit_array_last<'ctx>(
         .builder
         .build_load(elem_llvm_ty, elem_ptr, "last_val")
         .ok()?;
+    ctx.builder.build_unconditional_branch(done_bb).ok()?;
+
+    ctx.builder.position_at_end(done_bb);
+    let phi = ctx.builder.build_phi(elem_llvm_ty, "last_result").ok()?;
+    phi.add_incoming(&[(&default_val, empty_bb), (&val, ok_bb)]);
+    let result = phi.as_basic_value();
     if let Some(dest_name) = dest {
-        ctx.set_temp(&resolve(*dest_name), val);
+        ctx.set_temp(&resolve(*dest_name), result);
     }
-    Some(val)
+    Some(result)
 }
 
 /// Array.indexOf(value) — find index of first matching element, -1 if not found.
@@ -1338,6 +2080,8 @@ fn emit_array_count<'ctx>(
 
     // Simple int comparison
     let type_kind = ctx.get_type_kind(element_type);
+
+    let type_kind = ctx.get_type_kind(element_type);
     let is_eq = match &type_kind {
         Some(TypeKind::Int) | Some(TypeKind::Bool) => {
             if elem_val.is_int_value() && needle.is_int_value() {
@@ -1347,6 +2091,47 @@ fn emit_array_count<'ctx>(
                         elem_val.into_int_value(),
                         needle.into_int_value(),
                         "cnt_eq",
+                    )
+                    .ok()?
+            } else {
+                bool_type.const_zero()
+            }
+        }
+        Some(TypeKind::Str) => {
+            let ep = str_value_to_char_ptr(ctx, elem_val)?;
+            let np = str_value_to_char_ptr(ctx, needle)?;
+            let ptr_type = ctx.context.i8_type().ptr_type(AddressSpace::default());
+            let strcmp_fn = ctx
+                .module
+                .get_function(ffi_names::STRCMP)
+                .unwrap_or_else(|| {
+                    let fn_ty = ctx
+                        .i32_type()
+                        .fn_type(&[ptr_type.into(), ptr_type.into()], false);
+                    ctx.module.add_function(ffi_names::STRCMP, fn_ty, None)
+                });
+            let cmp_result = ctx
+                .builder
+                .build_call(strcmp_fn, &[ep.into(), np.into()], "cnt_strcmp")
+                .ok()?;
+            let cmp_int = cmp_result.try_as_basic_value().basic()?.into_int_value();
+            ctx.builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    cmp_int,
+                    ctx.i32_type().const_zero(),
+                    "cnt_str_eq",
+                )
+                .ok()?
+        }
+        Some(TypeKind::Float32 | TypeKind::Float64) => {
+            if elem_val.is_float_value() && needle.is_float_value() {
+                ctx.builder
+                    .build_float_compare(
+                        inkwell::FloatPredicate::OEQ,
+                        elem_val.into_float_value(),
+                        needle.into_float_value(),
+                        "cnt_eq_flt",
                     )
                     .ok()?
             } else {

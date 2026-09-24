@@ -151,6 +151,18 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     let input_path = resolve_input_path(&opts.input_path)?;
     timings.push(("Resolve input", t.elapsed()));
 
+    // Absolute input path — rustc resolves every driver input to an
+    // absolute path at the boundary. A relative entry point (e.g.
+    // `doo run main.doo`) yields an EMPTY parent, which breaks all
+    // project-root-based resolution (std library, local imports).
+    let input_path = if input_path.is_absolute() {
+        input_path
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(&input_path)
+    };
+
     // Phase 1: Read source
     let t = Instant::now();
     let source = fs::read_to_string(&input_path)
@@ -1422,7 +1434,7 @@ fn link_windows(
     // With /FORCE:MULTIPLE, the FIRST definition of each duplicate symbol wins.
     // Alphabetical order ensures doo_ffi_core's runtime symbols win deduplication,
     // which is correct since core provides the canonical runtime implementation.
-        // Link FFI libraries in deterministic alphabetical order.
+    // Link FFI libraries in deterministic alphabetical order.
     // With /FORCE:MULTIPLE, the FIRST definition of each duplicate symbol wins.
     // Alphabetical order ensures doo_ffi_core's runtime symbols win deduplication,
     // which is correct since core provides the canonical runtime implementation.
@@ -1438,7 +1450,7 @@ fn link_windows(
             lib_entries.push((lib, lib_dir, lib_file));
         } else {
             // Warn instead of crashing the compilation.
-            // The system linker will emit an "undefined symbol" error later 
+            // The system linker will emit an "undefined symbol" error later
             // if the program actually uses functions from this missing library.
             eprintln!("Warning: FFI library '{}' not found. Skipping.", lib);
             eprintln!("         If your program uses functions from this library, the link step will fail.");

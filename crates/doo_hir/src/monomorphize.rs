@@ -16,12 +16,11 @@
 //! This runs AFTER HIR lowering and BEFORE semantic analysis.
 
 use doo_core::types::{TypeId, TypeKind, TypeRegistry};
-use rustc_hash::FxHashMap;
 
 use crate::types::*;
 use doo_core::symbol::Symbol;
 use doo_core::types::composite::{FieldDef, FunctionSig, StructDef};
-
+use rustc_hash::{FxHashMap, FxHashSet};
 /// Monomorphization context.
 pub struct Monomorphizer<'a> {
     /// Type registry for looking up and creating types.
@@ -44,6 +43,8 @@ pub struct Monomorphizer<'a> {
     binding_types: FxHashMap<String, TypeId>,
     /// Struct specialization cache: (generic_name, concrete_types) → (mangled, new_type_id).
     struct_specializations: FxHashMap<(String, Vec<TypeId>), (String, TypeId)>,
+
+    concrete_function_names: FxHashSet<String>,
 }
 
 impl<'a> Monomorphizer<'a> {
@@ -57,6 +58,7 @@ impl<'a> Monomorphizer<'a> {
             new_structs: Vec::new(),
             binding_types: FxHashMap::default(),
             struct_specializations: FxHashMap::default(),
+            concrete_function_names: FxHashSet::default(),
         }
     }
 
@@ -136,6 +138,45 @@ impl<'a> Monomorphizer<'a> {
                     error_type: ne,
                     is_closure: sig.is_closure,
                 })
+            }
+            TypeKind::Struct { def } => {
+                // A generic struct referenced from a specialized context
+                // (e.g. the `self` parameter of _method_Array_push):
+                // substitute its type parameters through the map and
+                // resolve to the registered specialization —
+                // Array<T> with T=Int becomes Array__Int.
+                if let Some(params) = self.registry.generic_struct_params(tid) {
+                    let mut args: Vec<TypeId> = Vec::with_capacity(params.len());
+                    let mut all_bound = true;
+                    for p in &params {
+                        // The parameter's placeholder TypeId may be
+                        // registered under the plain name or the
+                        // monomorphizer's key — try both.
+                        let param_tid = self
+                            .registry
+                            .lookup(p)
+                            .or_else(|| self.registry.lookup(&format!("__typeparam_{}", p)));
+                        match param_tid.and_then(|pt| type_map.get(&pt).copied()) {
+                            Some(arg) => args.push(arg),
+                            None => {
+                                all_bound = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_bound {
+                        // Delegate to the struct-specialization machinery
+                        // so the HirItem::Struct is created and appended to
+                        // the program — MIR struct definitions and codegen
+                        // layout both need it.
+                        if let Some(gs) = self.generic_structs.get(def.name.resolve()).cloned() {
+                            let (_mangled, spec_id) =
+                                self.get_or_create_struct_specialization(&gs, &args);
+                            return spec_id;
+                        }
+                    }
+                }
+                tid
             }
             _ => tid,
         }
@@ -230,7 +271,7 @@ impl<'a> Monomorphizer<'a> {
                 .map(|i| matches!(i.kind, TypeKind::TypeParam { .. }))
                 .unwrap_or(false);
             if !is_actual_type_param && actual != doo_core::types::builtin::ANY {
-                out.insert(name.to_string(), actual);
+                out.entry(name.to_string()).or_insert(actual);
             }
             return;
         }
@@ -261,6 +302,27 @@ impl<'a> Monomorphizer<'a> {
             (TypeKind::Result { ok: o1, err: e1 }, TypeKind::Result { ok: o2, err: e2 }) => {
                 self.unify_type_param(o1, o2, out);
                 self.unify_type_param(e1, e2, out);
+            }
+            // Struct vs struct: if `actual` is a specialization of decl's
+            // generic struct, bind decl's type parameters to the recorded
+            // type arguments — push(self: Array<T>) called with
+            // self: Array__Int binds T=Int. Reads the registry — the
+            // single source of truth for generic instantiation.
+            (TypeKind::Struct { def: decl_def }, TypeKind::Struct { .. }) => {
+                if let Some((generic_name, type_args)) = self.registry.struct_type_args(actual) {
+                    if generic_name == decl_def.name.resolve() {
+                        if let Some(gs) = self.generic_structs.get(&generic_name) {
+                            // First binding wins: a receiver specialized
+                            // with ANY args must not be overwritten by a
+                            // later, differently-typed binder — genuine
+                            // conflicts surface at the type check, like
+                            // Rust.
+                            for (tp, &arg) in gs.type_params.iter().zip(type_args.iter()) {
+                                out.entry(tp.clone()).or_insert(arg);
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -330,6 +392,16 @@ impl<'a> Monomorphizer<'a> {
         };
         let new_type_id = self.registry.define_struct(struct_def);
 
+        // Register the specialization's generic origin and type arguments
+        // in the registry — the single source of truth shared with
+        // annotation-driven specialization, read by method resolution
+        // and unification.
+        self.registry.set_struct_type_args(
+            new_type_id,
+            &generic_struct.name,
+            concrete_types.to_vec(),
+        );
+
         self.struct_specializations
             .insert(key, (mangled.clone(), new_type_id));
         self.new_structs.push(specialized);
@@ -353,7 +425,12 @@ impl<'a> Monomorphizer<'a> {
                 HirItem::Struct(ref s) if !s.type_params.is_empty() => {
                     self.generic_structs.insert(s.name.clone(), s.clone());
                 }
-                other => concrete_items.push(other),
+                other => {
+                    if let HirItem::Function(f) = &other {
+                        self.concrete_function_names.insert(f.name.clone());
+                    }
+                    concrete_items.push(other);
+                }
             }
         }
         program.items = concrete_items;
@@ -505,6 +582,11 @@ impl<'a> Monomorphizer<'a> {
 
     /// Process an expression. If it's a call to a generic function, rewrite it.
     fn process_expr(&mut self, expr: &mut HirExpr) {
+        // Set by the MethodCall arm when a struct-method call should be
+        // rewritten into an ordinary function call. The rewrite is performed
+        // AFTER the match, once the pattern borrows on expr.kind are released.
+        let mut rewrite_request: Option<(String, bool)> = None;
+
         match &mut expr.kind {
             HirExprKind::Call { func, args } => {
                 // Process arguments first (they may themselves contain generic calls)
@@ -529,15 +611,18 @@ impl<'a> Monomorphizer<'a> {
                                 type_id: func.type_id,
                             });
 
-                            // Concretize the call expression's result type. Type
-                            // inference may have left it as a composite containing
-                            // TypeParams (e.g. Tuple<TypeParam(A), TypeParam(B)>);
-                            // deep-substitute it so downstream codegen sees the
-                            // real element types and lays out structs correctly.
                             let type_map = self.build_type_map(&generic_func, &concrete_types);
-                            if let Some(tid) = expr.type_id {
-                                expr.type_id = Some(self.substitute_type_id(tid, &type_map));
+                            // The specialized function's return type is the
+                            // AUTHORITY — the monomorphizer knows the exact
+                            // instantiated type. HIR's inferred type is
+                            // often a builtin fallback (e.g. [Any]) that
+                            // doesn't match the actual instantiation.
+                            // Always adopt the specialization's return
+                            // type, overriding whatever HIR inferred.
+                            if let Some(ret) = generic_func.return_type {
+                                expr.type_id = Some(self.substitute_type_id(ret, &type_map));
                             }
+
                             for arg in args.iter_mut() {
                                 if let Some(tid) = arg.type_id {
                                     arg.type_id = Some(self.substitute_type_id(tid, &type_map));
@@ -554,10 +639,32 @@ impl<'a> Monomorphizer<'a> {
             HirExprKind::UnaryOp { operand, .. } => {
                 self.process_expr(operand);
             }
-            HirExprKind::MethodCall { receiver, args, .. } => {
+            HirExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                // Process children first so receiver/arg type_ids are concretized.
                 self.process_expr(receiver);
                 for arg in args {
                     self.process_expr(arg);
+                }
+
+                // Struct method: rewrite to a plain function call of the mangled
+                // name (_method_{Type}_{method}), receiver as first argument.
+                // This is the Rust shape — method resolution yields an ordinary
+                // call; monomorphization and codegen then treat it exactly like
+                // any user function. Builtin container receivers (Array/Str/Map
+                // value types) resolve to None here and keep their existing
+                // path — dispatch is TYPE-driven, no method names.
+                if let Some((mangled, with_receiver)) = self.resolve_struct_method(receiver, method)
+                {
+                    rewrite_request = Some((mangled, with_receiver));
+                } else if method == "isEmpty"
+                    || method == "push"
+                    || method == "len"
+                    || method == "capacity"
+                {
                 }
             }
             HirExprKind::Field { object, field } => {
@@ -702,6 +809,112 @@ impl<'a> Monomorphizer<'a> {
             }
             // Literals and globals — nothing to process here.
             HirExprKind::Const(_) | HirExprKind::Global { .. } => {}
+        }
+
+        // Perform the method-call → function-call rewrite after the match,
+        // when the pattern borrows on expr.kind have been released.
+        if let Some((mangled, with_receiver)) = rewrite_request {
+            let old = std::mem::replace(
+                expr,
+                HirExpr {
+                    kind: HirExprKind::Local {
+                        name: String::new(),
+                    },
+                    span: doo_core::Span::dummy(),
+                    type_id: None,
+                },
+            );
+            let span = old.span;
+            let type_id = old.type_id;
+            if let HirExprKind::MethodCall {
+                receiver, mut args, ..
+            } = old.kind
+            {
+                let mut call_args = Vec::with_capacity(args.len() + 1);
+                if with_receiver {
+                    call_args.push(*receiver);
+                }
+                call_args.append(&mut args);
+                *expr = HirExpr {
+                    kind: HirExprKind::Call {
+                        func: Box::new(HirExpr {
+                            kind: HirExprKind::Local { name: mangled },
+                            span,
+                            type_id: None,
+                        }),
+                        args: call_args,
+                    },
+                    span,
+                    type_id,
+                };
+                // Re-dispatch: the rewritten Call now flows through the
+                // ordinary call path (generic specialization, call-site
+                // rewrite). Terminates: Call never rewrites to MethodCall.
+                return self.process_expr(expr);
+            }
+        }
+    }
+
+    /// Resolve a struct-method call to its mangled function name.
+    /// Returns (mangled, receiver_is_first_arg). None ⇒ not a struct
+    /// method (builtin container / unresolved) — left as MethodCall.
+    fn resolve_struct_method(&self, receiver: &HirExpr, method: &str) -> Option<(String, bool)> {
+        // Instance call: receiver is a value whose type is a struct.
+        if let Some(tid) = receiver.type_id {
+            if let Some(name) = self.struct_type_name_of(tid) {
+                let mangled = doo_core::constants::mangle_method(&name, method);
+                if self.generic_functions.contains_key(&mangled)
+                    || self.concrete_function_names.contains(&mangled)
+                {
+                    return Some((mangled, true));
+                }
+            }
+        }
+        // Static call: receiver IS the type (PascalCase, names a known
+        // generic struct): Array.new() — like Vec::new.
+        if let HirExprKind::Local { name } = &receiver.kind {
+            if name.chars().next().map_or(false, |c| c.is_uppercase())
+                && self.generic_structs.contains_key(name)
+            {
+                let mangled = doo_core::constants::mangle_method(name, method);
+                if self.generic_functions.contains_key(&mangled)
+                    || self.concrete_function_names.contains(&mangled)
+                {
+                    return Some((mangled, false));
+                }
+            }
+        }
+        None
+    }
+
+    /// Struct/TypeRef type name of a TypeId, resolved to its GENERIC
+    /// origin when the type is a specialization: Array__Int → "Array".
+    /// Method templates are named after the generic struct
+    /// (_method_Array_push), so calls on specialized receivers resolve
+    /// against the generic name and specialize through the ordinary
+    /// call path. Checks BOTH origin sources: the registry's recorded
+    /// type arguments AND the monomorphizer's specialization cache.
+    fn struct_type_name_of(&self, tid: TypeId) -> Option<String> {
+        let info = self.registry.get(tid)?;
+        match &info.kind {
+            TypeKind::Struct { def, .. } => {
+                // Source 1: registry-recorded type args.
+                if let Some((generic_name, _)) = self.registry.struct_type_args(tid) {
+                    return Some(generic_name);
+                }
+                // Source 2: the monomorphizer's specialization cache —
+                // the (generic_name, args) → (mangled, TypeId) entries
+                // created by get_or_create_struct_specialization.
+                for ((generic_name, _), (_, spec_tid)) in self.struct_specializations.iter() {
+                    if *spec_tid == tid {
+                        return Some(generic_name.clone());
+                    }
+                }
+                // Not a specialization — use its own name.
+                Some(def.name.resolve().to_string())
+            }
+            TypeKind::TypeRef { name } => Some(name.resolve().to_string()),
+            _ => None,
         }
     }
 

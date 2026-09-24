@@ -389,26 +389,39 @@ pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
                         span,
                     );
                 }
+
                 HirExprKind::Field { object, field } => {
                     // For field assignment like `obj.field = value`
-                    // CRITICAL: For nested field access like `a.b.c = value`, the MIR must
-                    // write back the modified nested struct to its parent. build_expr(object)
-                    // deep-clones the nested struct (for locals), so we must emit a write-back
-                    // FieldSet after modifying the clone.
-                    let obj_operand = builder.build_expr(object);
-                    builder.emit(
-                        MirInstrKind::FieldSet {
-                            object: obj_operand.clone(),
-                            field: sym(field),
-                            value: val_operand.clone(),
-                        },
-                        span,
-                    );
-                    // Write back: if the object is itself a field access, we need to write
-                    // the modified clone back to the original parent.
-                    // This recursively handles any depth of nesting.
-                    emit_nested_field_writeback(builder, &object.kind, &obj_operand, span);
+                    //
+                    // For SIMPLE field access (local.field = value), emit a
+                    // compound-name Assign ("self.data") — the codegen's
+                    // set_local resolves the struct pointer and writes through
+                    // it, so the mutation reaches the heap-allocated struct.
+                    // For NESTED field access (a.b.c = value), build the
+                    // object expression and use FieldSet + write-back.
+                    if let HirExprKind::Local { name } = &object.kind {
+                        let compound = format!("{}.{}", name, field);
+                        builder.emit(
+                            MirInstrKind::Assign {
+                                dest: sym(&compound),
+                                value: val_operand,
+                            },
+                            span,
+                        );
+                    } else {
+                        let obj_operand = builder.build_expr(object);
+                        builder.emit(
+                            MirInstrKind::FieldSet {
+                                object: obj_operand.clone(),
+                                field: sym(field),
+                                value: val_operand.clone(),
+                            },
+                            span,
+                        );
+                        emit_nested_field_writeback(builder, &object.kind, &obj_operand, span);
+                    }
                 }
+
                 HirExprKind::Index { object, index } => {
                     // For index assignment like `arr[i] = value` or `map[key] = value`
                     let array_operand = builder.build_expr(object);

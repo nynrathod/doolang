@@ -1,3 +1,5 @@
+//! Type expression parsing: `[T]`, `{K: V}`, `(T1, T2) -> Ret`, `Name<Args>`, `T?`.
+
 use super::{ParseResult, Parser};
 use crate::ast::*;
 use crate::lexer::TokenKind;
@@ -30,6 +32,47 @@ impl Parser {
             ));
         }
 
+        // Parenthesized types: function type `(T1, T2) -> Ret` and tuple
+        // type `(T1, T2)`. After the element list, `->` selects the
+        // function type; a single element is just that type.
+        if self.check(TokenKind::LParen) {
+            self.advance(); // consume (
+            let mut elements = Vec::new();
+            while !self.check(TokenKind::RParen) && !self.is_at_end() {
+                elements.push(self.parse_type_expr()?);
+                if !self.check(TokenKind::RParen) {
+                    self.expect(TokenKind::Comma)?;
+                }
+            }
+            self.expect(TokenKind::RParen)?;
+
+            // Function type: (T1, T2) -> Ret
+            if self.check(TokenKind::Arrow) {
+                self.advance();
+                let returns = Box::new(self.parse_type_expr()?);
+                let end = self.prev_span();
+                return Ok(TypeExpr::new(
+                    TypeExprKind::Function {
+                        params: elements,
+                        returns,
+                    },
+                    start.merge(end),
+                ));
+            }
+
+            // Single parenthesized element: (T) is just T
+            if elements.len() == 1 {
+                return Ok(elements.remove(0));
+            }
+
+            // Tuple type: (T1, T2)
+            let end = self.prev_span();
+            return Ok(TypeExpr::new(
+                TypeExprKind::Tuple(elements),
+                start.merge(end),
+            ));
+        }
+
         let name = self.expect_ident()?;
 
         //  Check for generic type arguments: Name<T, U>
@@ -44,14 +87,12 @@ impl Parser {
             }
             self.expect(TokenKind::Gt)?; // consume >
 
-            // Map specific generic types to their AST kinds
+            // Map specific generic types to their AST kinds.
+            // `Array<T>` is deliberately NOT mapped to the builtin array
+            // kind: with Array<T> as a std struct, `Array<Int>` must
+            // resolve to the registered specialization (Array__Int).
+            // The `[T]` shorthand keeps the builtin kind.
             match name.as_str() {
-                "Array" if args.len() == 1 => {
-                    return Ok(TypeExpr::new(
-                        TypeExprKind::Array(Box::new(args.remove(0))),
-                        start,
-                    ));
-                }
                 "Map" if args.len() == 2 => {
                     let val = args.remove(1);
                     let key = args.remove(0);
@@ -75,8 +116,10 @@ impl Parser {
                     ));
                 }
                 _ => {
-                    // Unknown generic type — discard args and return Named(name)
-                    return Ok(TypeExpr::new(TypeExprKind::Named(name), start));
+                    // Generic instantiation of a named type — std structs
+                    // (Array<T>) and user generics. The args are kept and
+                    // resolve to a registered specialization.
+                    return Ok(TypeExpr::new(TypeExprKind::Generic { name, args }, start));
                 }
             }
         }

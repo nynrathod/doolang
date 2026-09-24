@@ -73,12 +73,7 @@ impl<'ctx> InstructionDispatcher<'ctx> {
 
         for (idx, handler) in self.handlers.iter().enumerate() {
             if handler.handles(instr) {
-                eprintln!("[DISPATCH-DEBUG] handler #{} matched, calling emit()", idx);
                 let result = handler.emit(ctx, instr);
-                match &result {
-                    Some(v) => eprintln!("[DISPATCH-DEBUG] handler #{} returned Some value", idx),
-                    None => eprintln!("[DISPATCH-DEBUG] handler #{} returned None", idx),
-                }
                 return result;
             }
         }

@@ -92,12 +92,111 @@ impl<'ctx> InstructionHandler<'ctx> for MemoryHandler {
                 Some(val)
             }
             MirInstrKind::Clone { dest, src } => {
-                // Deep clone based on type
-                emit_deep_clone(ctx, &resolve(*dest), src)
+                let dest_str = resolve(*dest);
+
+                // Ownership-analysis Clone (src is a Local variable):
+                // pass the pointer through as a reference. The callee
+                // receives the same pointer — mutations reach the
+                // original struct. Part III §4: "Clone is never part
+                // of inference." The ownership analysis falling back to
+                // Clone should have been Borrow.
+                if let MirOperand::Local(_) = src {
+                    let val = operand_to_value(ctx, src)?;
+                    if val.is_pointer_value() {
+                        if let Some(src_name) = get_operand_name(src) {
+                            let struct_name =
+                                ctx.get_temp_struct_type(&src_name).cloned().or_else(|| {
+                                    ctx.get_variable_type(&src_name)
+                                        .and_then(|tid| ctx.get_struct_name_from_type_id(tid))
+                                });
+                            if let Some(name) = struct_name {
+                                ctx.set_temp_struct_type(&dest_str, &name);
+                            }
+                            if let Some(src_type) = ctx.get_variable_type(&src_name) {
+                                ctx.set_variable_type(&dest_str, src_type);
+                            }
+                        }
+                        ctx.set_local(dest_str, val);
+                        return Some(val);
+                    }
+                }
+
+                // Deep clone for field extraction / explicit clone
+                emit_deep_clone(ctx, &dest_str, src)
             }
+
             MirInstrKind::Assign { dest, value } => {
                 let val = operand_to_value(ctx, value)?;
                 let dest_str = resolve(*dest);
+
+                // Compound-name assignment: "obj.field = value" — the MIR
+                // represents field assignments as compound names. Write
+                // through the struct pointer so the mutation reaches the
+                // heap-allocated struct. This is the direct handler —
+                // no intermediate layers.
+                if dest_str.contains('.') {
+                    if let Some((obj_name, field_name)) = dest_str.split_once('.') {
+                        let obj_name = obj_name.to_string();
+                        let field_name = field_name.to_string();
+
+                        let struct_name =
+                            ctx.get_temp_struct_type(&obj_name).cloned().or_else(|| {
+                                ctx.get_variable_type(&obj_name).and_then(|tid| {
+                                    ctx.get_type_kind(tid).and_then(|kind| {
+                                        if let TypeKind::Struct { def } = kind {
+                                            Some(def.name.resolve().to_string())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                })
+                            });
+
+                        if let Some(sn) = struct_name {
+                            let field_idx = ctx
+                                .get_field_index(&sn, &field_name)
+                                .unwrap_or_else(|| field_name.parse::<u32>().unwrap_or(0));
+
+                            if let Some(st) = ctx.get_or_build_struct_type(&sn) {
+                                if let Some(obj_val) = ctx.get_value(&obj_name) {
+                                    let ptr = if obj_val.is_pointer_value() {
+                                        Some(obj_val.into_pointer_value())
+                                    } else if obj_val.is_int_value() {
+                                        ctx.builder
+                                            .build_int_to_ptr(
+                                                obj_val.into_int_value(),
+                                                ctx.ptr_type(),
+                                                "assign_field_i2p",
+                                            )
+                                            .ok()
+                                    } else {
+                                        None
+                                    };
+
+                                    if let Some(ptr) = ptr {
+                                        if let Ok(field_ptr) = unsafe {
+                                            ctx.builder.build_gep(
+                                                st,
+                                                ptr,
+                                                &[
+                                                    ctx.context.i32_type().const_zero(),
+                                                    ctx.context
+                                                        .i32_type()
+                                                        .const_int(field_idx as u64, false),
+                                                ],
+                                                "assign_field_ptr",
+                                            )
+                                        } {
+                                            ctx.builder.build_store(field_ptr, val).ok();
+                                            return Some(val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Check if assigning to a static global — directly write to OnceLock global
                 if ctx.static_globals.contains_key(&dest_str) {
                     // Direct store to the OnceLock { i1 flag, ptr value } global
@@ -1207,10 +1306,6 @@ pub(crate) fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, var_name: &str) {
     } else if val.is_int_value() && is_heap_type {
         // Array/Map/Str stored as i64 due to type coercion in set_local.
         // Convert back to pointer so we can free the memory.
-        eprintln!(
-            "[DROP-DEBUG] {} stored as i64, converting to ptr for drop",
-            var_name
-        );
         match ctx.builder.build_int_to_ptr(
             val.into_int_value(),
             ctx.context

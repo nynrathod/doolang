@@ -240,6 +240,22 @@ impl Lower {
                     .unwrap_or_else(|| registry.declare_named(name));
                 result
             }
+            // Generic instantiation: `Array<Int>`, `Map<Str, User>`.
+            // Resolve the type arguments, then produce the precise
+            // specialization (Array__Int) through the registry — the
+            // single source of truth shared with monomorphization.
+            // Falls back to the generic type when it is not a generic
+            // struct.
+            doo_frontend::ast::TypeExprKind::Generic { name, args } => {
+                let arg_tids: Vec<TypeId> = args
+                    .iter()
+                    .map(|a| self.resolve_type_expr(a, registry))
+                    .collect();
+                registry
+                    .lookup_or_specialize(name, &arg_tids)
+                    .or_else(|| registry.lookup(name))
+                    .unwrap_or(builtin::ANY)
+            }
             doo_frontend::ast::TypeExprKind::Array(inner) => {
                 let elem = self.resolve_type_expr(inner, registry);
                 registry.register_array(elem)

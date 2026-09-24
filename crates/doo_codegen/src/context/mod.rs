@@ -322,7 +322,22 @@ impl<'ctx> CodegenContext<'ctx> {
         } else if type_id == builtin::STR {
             self.context.ptr_type(AddressSpace::default()).into()
         } else {
-            self.context.i64_type().into()
+            // Structs flow as POINTERS in the ABI — the struct's data
+            // lives on the heap, the value IS the pointer. Function
+            // params, returns, and FieldGet/FieldSet all use ptr
+            // consistently; mutations through the pointer persist to
+            // the caller (mut self semantics). Every other type keeps
+            // the uniform i64 default.
+            let is_struct = self
+                .type_registry
+                .get(type_id)
+                .map(|info| matches!(info.kind, TypeKind::Struct { .. }))
+                .unwrap_or(false);
+            if is_struct {
+                self.context.ptr_type(AddressSpace::default()).into()
+            } else {
+                self.context.i64_type().into()
+            }
         }
     }
 
@@ -330,16 +345,51 @@ impl<'ctx> CodegenContext<'ctx> {
         self.context.struct_type(fields, false)
     }
 
+    /// Register a struct's LLVM type in the name-keyed layout cache —
+    /// the SINGLE SOURCE OF TRUTH for struct layouts. Built once in
+    /// declare_struct_types; every consumer (FieldGet, FieldSet,
+    /// struct-literal construction) resolves through this cache, so
+    /// construction and access can never disagree about where a field
+    /// lives.
+    pub fn register_struct_type(&mut self, name: &str, ty: StructType<'ctx>) {
+        self.struct_cache.insert(name.to_string(), ty);
+    }
+
     pub fn physical_field_index(&self, _struct_name: &str, logical_index: usize) -> usize {
         logical_index
     }
 
+    /// Look up a struct's LLVM type by name: cache first, then the
+    /// module's named structs.
     pub fn lookup_struct_type(&self, name: &str) -> Option<StructType<'ctx>> {
-        self.module.get_struct_type(name)
+        self.struct_cache
+            .get(name)
+            .copied()
+            .or_else(|| self.module.get_struct_type(name))
     }
 
+    /// Get a struct's LLVM type by name, falling back to building it
+    /// from the type registry's definition (the type-level source of
+    /// truth) when not yet cached.
     pub fn get_or_build_struct_type(&self, name: &str) -> Option<StructType<'ctx>> {
-        self.module.get_struct_type(name)
+        if let Some(existing) = self.struct_cache.get(name) {
+            return Some(*existing);
+        }
+        if let Some(module_ty) = self.module.get_struct_type(name) {
+            return Some(module_ty);
+        }
+        // Safety net: build from the registry definition.
+        let type_id = self.type_registry.lookup(name)?;
+        let info = self.type_registry.get(type_id)?;
+        if let TypeKind::Struct { def } = &info.kind {
+            let fields: Vec<BasicTypeEnum<'ctx>> = def
+                .fields
+                .iter()
+                .map(|f| self.get_llvm_type(f.type_id))
+                .collect();
+            return Some(self.context.struct_type(&fields, false));
+        }
+        None
     }
 
     /// Set the data layout on the module by temporarily creating a TargetMachine

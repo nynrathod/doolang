@@ -109,22 +109,24 @@ impl ModuleLoader {
 
     /// Resolve the stdlib path.
     ///
-    /// Search order:
-    /// 1. DOO_STDLIB_PATH environment variable
-    /// 2. Next to the executable (production: go install layout)
-    /// 3. Search up from project_root (entry point parent dir tree)
-    /// 4. Search up directory tree from cwd (development)
-    /// 5. Relative ./std (CI/testing)
+    /// Resolution is structural — no directory scanning, no hardcoded
+    /// paths (the same model rustc uses for sysroot):
     ///
-    /// IMPORTANT: A directory named "std/" is only accepted if it contains
-    /// `.doo` source files (e.g., Array.doo). This prevents accidentally
-    /// picking up a project-local std/ that has only compiled FFI artifacts.
+    /// 1. `DOO_STDLIB_PATH` environment variable — the explicit
+    ///    override (the `--sysroot` equivalent).
+    /// 2. Toolchain layout: `<compiler binary>/../lib/std` — the
+    ///    installed toolchain shape (bin/doo + lib/std, ADR-005). The
+    ///    binary locates its own std, like rustc locates libstd
+    ///    relative to itself.
+    /// 3. Repository layout: `library/std` upward from the project
+    ///    root — the source-checkout shape (rust-lang/rust's
+    ///    library/std). Development builds resolve here.
     pub fn resolve_stdlib_path(&mut self) -> Result<&Path, String> {
         if self.stdlib_path.is_some() {
             return Ok(self.stdlib_path.as_ref().unwrap());
         }
 
-        // 1. Explicit env var
+        // 1. Explicit override (the `--sysroot` equivalent).
         if let Ok(stdlib_env) = env::var("DOO_STDLIB_PATH") {
             let path = PathBuf::from(&stdlib_env);
             if path.exists() && is_valid_stdlib(&path) {
@@ -133,69 +135,49 @@ impl ModuleLoader {
             }
         }
 
-        // 2. Next to executable (production: go install copies std/ next to doo binary)
+        // 2. Toolchain layout: bin/doo + lib/std (ADR-005). Structural —
+        // the compiler binary finds its own std, wherever it is invoked
+        // from.
         if let Ok(exe_path) = env::current_exe() {
-            // 2a. Direct sibling: ~/.doo/bin/doo → ~/.doo/std/
             if let Some(exe_dir) = exe_path.parent() {
-                let stdlib_dir = exe_dir.join("std");
-                if stdlib_dir.exists() && is_valid_stdlib(&stdlib_dir) {
-                    self.stdlib_path = Some(stdlib_dir);
-                    return Ok(self.stdlib_path.as_ref().unwrap());
-                }
-            }
-            // 2b. Search up from exe (dev builds: target/release/doo.exe → project root has std/)
-            let mut exe_current = exe_path.clone();
-            for _ in 0..10 {
-                if !exe_current.pop() {
-                    break;
-                }
-                let stdlib_dir = exe_current.join("std");
-                if stdlib_dir.exists() && is_valid_stdlib(&stdlib_dir) {
-                    self.stdlib_path = Some(stdlib_dir);
-                    return Ok(self.stdlib_path.as_ref().unwrap());
+                if let Some(toolchain_root) = exe_dir.parent() {
+                    let lib_std = toolchain_root.join("lib").join("std");
+                    if lib_std.exists() && is_valid_stdlib(&lib_std) {
+                        self.stdlib_path = Some(lib_std);
+                        return Ok(self.stdlib_path.as_ref().unwrap());
+                    }
                 }
             }
         }
 
-        // 3. Search up from project_root (catches subdirectory entry points like src/main.doo)
-        if let Some(ref project_root) = self.project_root {
-            let mut current = project_root.clone();
+        // 3. Repository layout: <root>/library/std. Search upward from
+        // the entry point's directory tree so entry points in
+        // subdirectories resolve the repository root.
+        if let Some(project_root) = self.project_root.clone() {
+            // Anchor relative roots to the process cwd — a relative
+            // entry point yields an empty root and the walk would die
+            // on the first pop.
+            let mut current = if project_root.is_absolute() {
+                project_root
+            } else {
+                env::current_dir().unwrap_or(project_root)
+            };
             for _ in 0..20 {
-                let stdlib_dir = current.join("std");
-                if stdlib_dir.exists() && is_valid_stdlib(&stdlib_dir) {
-                    self.stdlib_path = Some(stdlib_dir);
+                let lib_std = current.join("library").join("std");
+                if lib_std.exists() && is_valid_stdlib(&lib_std) {
+                    self.stdlib_path = Some(lib_std);
                     return Ok(self.stdlib_path.as_ref().unwrap());
                 }
                 if !current.pop() {
                     break;
                 }
             }
-        }
-
-        // 4. Search up from cwd
-        if let Ok(current_dir) = env::current_dir() {
-            let mut current = current_dir;
-            for _ in 0..20 {
-                let stdlib_dir = current.join("std");
-                if stdlib_dir.exists() && is_valid_stdlib(&stdlib_dir) {
-                    self.stdlib_path = Some(stdlib_dir);
-                    return Ok(self.stdlib_path.as_ref().unwrap());
-                }
-                if !current.pop() {
-                    break;
-                }
-            }
-        }
-
-        // 5. Relative fallback
-        let dev_stdlib = PathBuf::from("./std");
-        if dev_stdlib.exists() && is_valid_stdlib(&dev_stdlib) {
-            self.stdlib_path = Some(dev_stdlib);
-            return Ok(self.stdlib_path.as_ref().unwrap());
         }
 
         Err(
-            "Could not find stdlib directory. Set DOO_STDLIB_PATH or run from project root."
+            "Could not find the std library. Looked for: DOO_STDLIB_PATH, \
+             lib/std relative to the compiler binary (toolchain layout), and \
+             library/std upward from the project root (repository layout)."
                 .to_string(),
         )
     }
@@ -731,8 +713,18 @@ pub fn resolve_imports(
                         result.items.push(item.clone());
                     }
                 }
-                Item::Import(_) | Item::Statement(_) | Item::Impl(_) => {
+                Item::Import(_) | Item::Statement(_) => {
                     // Don't re-export
+                }
+                Item::Impl(i) => {
+                    // Impl blocks define a type's methods — they must travel
+                    // WITH their struct into the merged program, or std types
+                    // (Array<T>) arrive as dead data with no behavior.
+                    let key = format!("impl:{}", i.struct_name);
+                    if !imported_names.contains(&key) {
+                        imported_names.insert(key);
+                        result.items.push(item.clone());
+                    }
                 }
                 Item::Interface(i) => {
                     let is_wanted = import_all || requested.contains_key(&i.name);
@@ -1144,8 +1136,18 @@ pub fn resolve_imports(
                         result.items.push(item.clone());
                     }
                 }
-                Item::Import(_) | Item::Statement(_) | Item::Impl(_) => {
+                Item::Import(_) | Item::Statement(_) => {
                     // Don't re-export
+                }
+                Item::Impl(i) => {
+                    // Impl blocks define a type's methods — they must travel
+                    // WITH their struct into the merged program, or std types
+                    // (Array<T>) arrive as dead data with no behavior.
+                    let key = format!("impl:{}", i.struct_name);
+                    if !imported_names.contains(&key) {
+                        imported_names.insert(key);
+                        result.items.push(item.clone());
+                    }
                 }
                 Item::Interface(i) => {
                     let is_wanted = import_all;
@@ -1312,7 +1314,19 @@ pub fn resolve_imports(
                             result.items.push(item.clone());
                         }
                     }
-                    Item::Import(_) | Item::Statement(_) | Item::Impl(_) => {}
+                    Item::Import(_) | Item::Statement(_) => {
+                        // Don't re-export
+                    }
+                    Item::Impl(i) => {
+                        // Impl blocks define a type's methods — they must travel
+                        // WITH their struct into the merged program, or std types
+                        // (Array<T>) arrive as dead data with no behavior.
+                        let key = format!("impl:{}", i.struct_name);
+                        if !imported_names.contains(&key) {
+                            imported_names.insert(key);
+                            result.items.push(item.clone());
+                        }
+                    }
                     Item::Interface(i) => {
                         let is_wanted = import_all || requested.contains_key(&i.name);
                         if is_wanted && !imported_names.contains(&i.name) {
@@ -1366,20 +1380,20 @@ fn find_stdlib_path() -> Option<PathBuf> {
             current = dir.parent().map(|p| p.to_path_buf());
         }
     }
-    
+
     // Fallback: check relative to CWD
     let dev_path = PathBuf::from("library/std");
     if dev_path.exists() {
         return Some(dev_path);
     }
-    
+
     None
 }
 
 /// Load all standard library .doo files into the AST.
 pub fn load_stdlib() -> Vec<doo_frontend::ast::Item> {
     let mut items = Vec::new();
-    
+
     let std_path = find_stdlib_path();
     doo_debug!("loader", "stdlib path: {:?}", std_path);
 
@@ -1416,6 +1430,6 @@ pub fn load_stdlib() -> Vec<doo_frontend::ast::Item> {
             doo_debug!("loader", "failed to read directory: {}", std_path.display());
         }
     }
-    
+
     items
 }

@@ -200,7 +200,10 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                     if let Some(kind) = ctx.get_type_kind(tid) {
                                         match kind {
                                             TypeKind::Struct { def } => {
-                                                ctx.set_temp_struct_type(&dest_str, def.name.resolve());
+                                                ctx.set_temp_struct_type(
+                                                    &dest_str,
+                                                    def.name.resolve(),
+                                                );
                                             }
                                             TypeKind::TypeRef { name: ref_name } => {
                                                 if let Some(resolved_tid) =
@@ -209,7 +212,10 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                                     if let Some(TypeKind::Struct { def }) =
                                                         ctx.get_type_kind(resolved_tid)
                                                     {
-                                                        ctx.set_temp_struct_type(&dest_str, def.name.resolve());
+                                                        ctx.set_temp_struct_type(
+                                                            &dest_str,
+                                                            def.name.resolve(),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -218,12 +224,14 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                                     match inner_kind {
                                                         TypeKind::Struct { def } => {
                                                             ctx.set_temp_struct_type(
-                                                                &dest_str, def.name.resolve(),
+                                                                &dest_str,
+                                                                def.name.resolve(),
                                                             );
                                                         }
                                                         TypeKind::TypeRef { name: ref_name } => {
-                                                            if let Some(resolved_tid) =
-                                                                ctx.type_registry.lookup(ref_name.resolve())
+                                                            if let Some(resolved_tid) = ctx
+                                                                .type_registry
+                                                                .lookup(ref_name.resolve())
                                                             {
                                                                 if let Some(TypeKind::Struct {
                                                                     def,
@@ -231,7 +239,8 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                                                     ctx.get_type_kind(resolved_tid)
                                                                 {
                                                                     ctx.set_temp_struct_type(
-                                                                        &dest_str, def.name.resolve(),
+                                                                        &dest_str,
+                                                                        def.name.resolve(),
                                                                     );
                                                                 }
                                                             }
@@ -267,24 +276,16 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                     let i64_type = ctx.context.i64_type();
 
                     // Get or declare doo_map_new, doo_map_set, doo_map_set_str_array
-                    let map_new_fn = ctx
-                        .module
-                        .get_function("doo_map_new")
-                        .unwrap_or_else(|| {
-                            let fn_ty = ptr_type.fn_type(&[], false);
-                            ctx.module.add_function("doo_map_new", fn_ty, None)
-                        });
-                    let map_set_fn = ctx
-                        .module
-                        .get_function("doo_map_set")
-                        .unwrap_or_else(|| {
-                            let void_ty = ctx.context.void_type();
-                            let fn_ty = void_ty.fn_type(
-                                &[ptr_type.into(), ptr_type.into(), ptr_type.into()],
-                                false,
-                            );
-                            ctx.module.add_function("doo_map_set", fn_ty, None)
-                        });
+                    let map_new_fn = ctx.module.get_function("doo_map_new").unwrap_or_else(|| {
+                        let fn_ty = ptr_type.fn_type(&[], false);
+                        ctx.module.add_function("doo_map_new", fn_ty, None)
+                    });
+                    let map_set_fn = ctx.module.get_function("doo_map_set").unwrap_or_else(|| {
+                        let void_ty = ctx.context.void_type();
+                        let fn_ty = void_ty
+                            .fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
+                        ctx.module.add_function("doo_map_set", fn_ty, None)
+                    });
                     let map_set_arr_fn = ctx
                         .module
                         .get_function("doo_map_set_str_array")
@@ -446,11 +447,7 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                         .get_function("doo_format_float")
                                         .unwrap_or_else(|| {
                                             let fn_ty = ptr_type.fn_type(&[f64_type.into()], false);
-                                            ctx.module.add_function(
-                                                "doo_format_float",
-                                                fn_ty,
-                                                None,
-                                            )
+                                            ctx.module.add_function("doo_format_float", fn_ty, None)
                                         });
                                     let str_ptr = ctx
                                         .builder
@@ -597,7 +594,9 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                             if let Some(type_id) = ctx.get_variable_type(&name) {
                                 if let Some(kind) = ctx.get_type_kind(type_id) {
                                     match kind {
-                                        TypeKind::Struct { def } => return Some(def.name.resolve().to_string()),
+                                        TypeKind::Struct { def } => {
+                                            return Some(def.name.resolve().to_string())
+                                        }
                                         TypeKind::TypeRef { name: ref_name } => {
                                             if let Some(resolved_tid) =
                                                 ctx.type_registry.lookup(ref_name.resolve())
@@ -637,9 +636,8 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                             if let Some(resolved_tid) =
                                                 ctx.type_registry.lookup(ref_name.resolve())
                                             {
-                                                if let Some(TypeKind::Struct {
-                                                    def,
-                                                }) = ctx.get_type_kind(resolved_tid)
+                                                if let Some(TypeKind::Struct { def }) =
+                                                    ctx.get_type_kind(resolved_tid)
                                                 {
                                                     return Some(def.name.resolve().to_string());
                                                 }
@@ -783,11 +781,19 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                                             .unwrap_or(val)
                                                         }
                                                         Some(TypeKind::Struct { def }) => {
-                                                            let struct_name = def.name.resolve().to_string();
+                                                            let struct_name =
+                                                                def.name.resolve().to_string();
                                                             let field_pairs: Vec<_> = def
                                                                 .fields
                                                                 .iter()
-                                                                .map(|f| (f.name.resolve().to_string(), f.type_id))
+                                                                .map(|f| {
+                                                                    (
+                                                                        f.name
+                                                                            .resolve()
+                                                                            .to_string(),
+                                                                        f.type_id,
+                                                                    )
+                                                                })
                                                                 .collect();
                                                             super::memory::clone_struct(
                                                                 ctx,
@@ -864,60 +870,91 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                 value,
             } => {
                 let field_str = resolve(*field);
-                if let (Some(obj_ptr), Some(val)) =
+                if let (Some(obj_val), Some(val)) =
                     (operand_to_value(ctx, object), operand_to_value(ctx, value))
                 {
-                    if obj_ptr.is_pointer_value() {
-                        let ptr = obj_ptr.into_pointer_value();
+                    // The object may arrive as a ptr (from a ptr alloca)
+                    // or as an i64 (from an i64 alloca or Borrow temp) —
+                    // both carry the same struct pointer in the pointer-world
+                    // ABI. Handle both.
+                    let ptr = if obj_val.is_pointer_value() {
+                        obj_val.into_pointer_value()
+                    } else if obj_val.is_int_value() {
+                        match ctx.builder.build_int_to_ptr(
+                            obj_val.into_int_value(),
+                            ctx.ptr_type(),
+                            "fieldset_i2p",
+                        ) {
+                            Ok(p) => p,
+                            Err(_) => return None,
+                        }
+                    } else {
+                        return None;
+                    };
 
-                        // Get struct name from the object operand
-                        let struct_name = Self::get_operand_name(object)
-                            .and_then(|var_name| ctx.get_temp_struct_type(&var_name).cloned());
-
-                        if let Some(struct_name) = struct_name {
-                            // Look up field index by name from struct metadata
-                            let field_index = ctx
-                                .get_field_index(&struct_name, &field_str)
-                                .unwrap_or_else(|| {
-                                    // Fallback: try parsing field as numeric index
-                                    field_str.parse::<u32>().unwrap_or(0)
-                                });
-
-                            // Get the struct type from cache
-                            if let Some(struct_type) = ctx.lookup_struct_type(&struct_name) {
-                                if let Ok(field_ptr) = unsafe {
-                                    ctx.builder.build_gep(
-                                        struct_type,
-                                        ptr,
-                                        &[
-                                            ctx.context.i32_type().const_zero(),
-                                            ctx.context
-                                                .i32_type()
-                                                .const_int(field_index as u64, false),
-                                        ],
-                                        "field_ptr",
-                                    )
-                                } {
-                                    ctx.builder.build_store(field_ptr, val).ok();
+                    // Resolve the struct name through ALL sources —
+                    // the SAME resolution FieldGet uses.
+                    let struct_name = Self::get_operand_name(object).and_then(|var_name| {
+                        // Source 1: temp_struct_types
+                        if let Some(st) = ctx.get_temp_struct_type(&var_name).cloned() {
+                            return Some(st);
+                        }
+                        // Source 2: variable_types → TypeKind → Struct
+                        if let Some(type_id) = ctx.get_variable_type(&var_name) {
+                            if let Some(kind) = ctx.get_type_kind(type_id) {
+                                match kind {
+                                    TypeKind::Struct { def } => {
+                                        return Some(def.name.resolve().to_string());
+                                    }
+                                    TypeKind::TypeRef { name: ref_name } => {
+                                        if let Some(resolved_tid) =
+                                            ctx.type_registry.lookup(ref_name.resolve())
+                                        {
+                                            if let Some(TypeKind::Struct { def }) =
+                                                ctx.get_type_kind(resolved_tid)
+                                            {
+                                                return Some(def.name.resolve().to_string());
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                        } else {
-                            // Fallback: numeric index with default struct type
-                            let idx = field_str.parse::<u32>().unwrap_or(0);
-                            if let Some(struct_type) = ctx.lookup_struct_type("_default") {
-                                if let Ok(field_ptr) = unsafe {
-                                    ctx.builder.build_gep(
-                                        struct_type,
-                                        ptr,
-                                        &[
-                                            ctx.context.i32_type().const_zero(),
-                                            ctx.context.i32_type().const_int(idx as u64, false),
-                                        ],
-                                        "field_ptr",
-                                    )
-                                } {
-                                    ctx.builder.build_store(field_ptr, val).ok();
+                        }
+                        // Source 3: borrow origin (for Borrow temps)
+                        if let Some(origin) = ctx.get_borrow_origin(&var_name) {
+                            if let Some(st) = ctx.get_temp_struct_type(origin).cloned() {
+                                return Some(st);
+                            }
+                            if let Some(type_id) = ctx.get_variable_type(origin) {
+                                if let Some(kind) = ctx.get_type_kind(type_id) {
+                                    if let TypeKind::Struct { def } = kind {
+                                        return Some(def.name.resolve().to_string());
+                                    }
                                 }
+                            }
+                        }
+                        None
+                    });
+
+                    if let Some(struct_name) = struct_name {
+                        let field_index = ctx
+                            .get_field_index(&struct_name, &field_str)
+                            .unwrap_or_else(|| field_str.parse::<u32>().unwrap_or(0));
+
+                        if let Some(struct_type) = ctx.get_or_build_struct_type(&struct_name) {
+                            if let Ok(field_ptr) = unsafe {
+                                ctx.builder.build_gep(
+                                    struct_type,
+                                    ptr,
+                                    &[
+                                        ctx.context.i32_type().const_zero(),
+                                        ctx.context.i32_type().const_int(field_index as u64, false),
+                                    ],
+                                    "fieldset_ptr",
+                                )
+                            } {
+                                ctx.builder.build_store(field_ptr, val).ok();
                             }
                         }
                     }

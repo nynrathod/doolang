@@ -39,7 +39,6 @@ fn value_to_array_ptr<'ctx>(
     if val.is_pointer_value() {
         Some(val.into_pointer_value())
     } else if val.is_int_value() {
-        eprintln!("[ARRAY-DEBUG] {} stored as i64, converting to ptr", name);
         ctx.builder
             .build_int_to_ptr(
                 val.into_int_value(),
@@ -48,10 +47,6 @@ fn value_to_array_ptr<'ctx>(
             )
             .ok()
     } else {
-        eprintln!(
-            "[ARRAY-DEBUG] {} is neither pointer nor int — FAILING",
-            name
-        );
         None
     }
 }

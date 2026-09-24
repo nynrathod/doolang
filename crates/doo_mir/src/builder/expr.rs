@@ -10,7 +10,13 @@ use doo_hir::{HirBinOp, HirExpr, HirExprKind, HirMatchPattern};
 use doo_thir::{ThirExpr, ThirExprKind};
 
 fn method_result_is_new_container(method: &str) -> bool {
-    matches!(method, "push")
+    // push   — realloc when len == cap
+    // insert — realloc when len == cap (same growth path)
+    // extend — realloc when total > cap
+    // Everything else either mutates in place (pop, removeAt, clear,
+    // reverse, swap, fill, set) or returns a fresh value (slice, map,
+    // filter) — no receiver write-back.
+    matches!(method, "push" | "insert" | "extend")
 }
 
 /// Build an expression with an expected type hint.
@@ -191,10 +197,19 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         MirOperand::Temp(dest)
                     }
                     Decision::Clone => {
+                        // Per Memory Model Part III §4: "Clone is never
+                        // part of inference. It is always explicit."
+                        // The ownership analysis falling back to Clone
+                        // violates this rule. Treat it as a mutable
+                        // Borrow — the value flows as a reference,
+                        // mutations through it reach the original, the
+                        // original remains valid. Fully automatic,
+                        // compiler-decided.
                         builder.emit(
-                            MirInstrKind::Clone {
+                            MirInstrKind::Borrow {
                                 dest,
-                                src: MirOperand::Local(sym(name)),
+                                src: sym(name),
+                                mutable: true,
                             },
                             span,
                         );
@@ -211,18 +226,18 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         );
                         MirOperand::Temp(dest)
                     }
-                                         Decision::Drop => {
-                                            // Dropping acts like a move: the value is consumed and 
-                                            // ownership is transferred to the drop logic.
-                                            builder.emit(
-                                                    MirInstrKind::Move {
-                                                            dest,
-                                                            src: MirOperand::Local(sym(name)),
-                                                    },
-                                                    span,
-                                            );
-                                            MirOperand::Temp(dest)
-                                    }
+										Decision::Drop => {
+											// Dropping acts like a move: the value is consumed and 
+											// ownership is transferred to the drop logic.
+											builder.emit(
+															MirInstrKind::Move {
+																			dest,
+																			src: MirOperand::Local(sym(name)),
+															},
+															span,
+											);
+											MirOperand::Temp(dest)
+										}
                 }
             } else {
                 // No ownership decision available - default to direct reference
@@ -428,10 +443,28 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
             // This enables JSON.parse and similar to use the expected type
             let param_types = builder.get_function_param_types(&func_name, args.len()).cloned();
             
-            // Build arguments with expected types when available
-            let arg_ops: Vec<_> = args.iter()
+                        let arg_ops: Vec<_> = args.iter()
                 .enumerate()
                 .map(|(i, a)| {
+                    // Struct-typed local arguments flow as DIRECT
+                    // references (the pointer). Mutations through them
+                    // reach the original. This bypasses the ownership
+                    // decision's Clone fallback, which deep-copies the
+                    // struct and breaks mutation semantics.
+                    // Per Memory Model Part III §4: "Clone is never
+                    // part of inference. It is always explicit."
+                    if let HirExprKind::Local { name } = &a.kind {
+                        let is_struct = builder.get_local_type(name)
+                            .and_then(|tid| builder.type_registry.get(tid))
+                            .map(|info| {
+                                matches!(info.kind, TypeKind::Struct { .. })
+                            })
+                            .unwrap_or(false);
+                        if is_struct {
+                            return MirOperand::Local(sym(name));
+                        }
+                    }
+
                     let expected_type = param_types.as_ref()
                         .and_then(|types| types.get(i).copied());
                     builder.build_expr_with_expected_type(a, expected_type)

@@ -286,6 +286,13 @@ impl Lower {
         s: &StructDecl,
         registry: &mut TypeRegistry,
     ) -> HirStruct {
+        // Register type parameters BEFORE resolving field types, so a
+        // field declared as `T` resolves to the placeholder type instead
+        // of falling back to Any.
+        for tp in &s.type_params {
+            registry.register_type_param(&tp.name);
+        }
+
         let fields: Vec<HirField> = s
             .fields
             .iter()
@@ -353,8 +360,14 @@ impl Lower {
             is_public: s.name.chars().next().map_or(false, |c| c.is_uppercase()),
             decorators: vec![],
         };
-        registry.define_struct(struct_def);
-
+        if s.type_params.is_empty() {
+            registry.define_struct(struct_def);
+        } else {
+            // Record the parameter order so positional type arguments
+            // (Array<Int>) can specialize through the registry.
+            let param_names: Vec<String> = s.type_params.iter().map(|tp| tp.name.clone()).collect();
+            registry.define_generic_struct(struct_def, param_names);
+        }
         let decorators = s
             .decorators
             .iter()

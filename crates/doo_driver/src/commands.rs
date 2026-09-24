@@ -106,7 +106,6 @@ pub fn clean(path: &str) -> Result<(), Vec<CompilerError>> {
             } else {
                 std::fs::remove_file(target).ok();
             }
-            eprintln!("Removed: {}", target.display());
         }
     }
 
@@ -117,7 +116,6 @@ pub fn clean(path: &str) -> Result<(), Vec<CompilerError>> {
                 if let Some(ext) = p.extension() {
                     if ext == "ll" || ext == "o" || ext == "bc" {
                         std::fs::remove_file(&p).ok();
-                        eprintln!("Removed: {}", p.display());
                     }
                 }
             }

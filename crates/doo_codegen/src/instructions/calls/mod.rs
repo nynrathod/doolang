@@ -2,6 +2,7 @@
 
 pub mod call_ffi;
 pub mod call_utils;
+pub mod intrinsics;
 pub mod method_call;
 
 pub use method_call::MethodCallHandler;
@@ -30,10 +31,8 @@ impl<'ctx> InstructionHandler<'ctx> for CallHandler {
         match &instr.kind {
             MirInstrKind::Call { dest, func, args } => {
                 let func_name = resolve(*func);
-                eprintln!("[CALL-DEBUG] func={:?} args={}", func_name, args.len());
 
                 let func_val = get_or_declare_function(ctx, &func_name, args)?;
-                eprintln!("[CALL-DEBUG] function OK");
 
                 // Get param types from the function type
                 let fn_type = func_val.get_type();
@@ -70,10 +69,7 @@ impl<'ctx> InstructionHandler<'ctx> for CallHandler {
                             }
                         }
                     }
-                    Err(e) => {
-                        eprintln!("[CALL-DEBUG] build_call FAILED: {:?}", e);
-                        None
-                    }
+                    Err(e) => None,
                 }
             }
             _ => None,
@@ -96,19 +92,9 @@ fn get_or_declare_function<'ctx>(
     let i32_type = ctx.context.i32_type();
     let void_type = ctx.context.void_type();
 
-    eprintln!("[CALL-DEBUG] declaring new function: {}", name);
-
     // Use string literals to avoid missing constant issues
     let fn_type = match name {
         // Print functions (language level)
-        "doo_print_str" => {
-            eprintln!("[CALL-DEBUG]   signature: void(i8*)");
-            void_type.fn_type(&[ptr_type.into()], false)
-        }
-        "doo_println" => {
-            eprintln!("[CALL-DEBUG]   signature: void()");
-            void_type.fn_type(&[], false)
-        }
 
         // Memory
         "malloc" | "doo_alloc" => ptr_type.fn_type(&[i64_type.into()], false),
@@ -129,17 +115,13 @@ fn get_or_declare_function<'ctx>(
 
         // Default: generic i64(i64, i64, ...)
         _ => {
-            eprintln!(
-                "[CALL-DEBUG]   generic signature: i64({} params)",
-                args.len()
-            );
             let param_types: Vec<_> = (0..args.len()).map(|_| i64_type.into()).collect();
             i64_type.fn_type(&param_types, false)
         }
     };
 
     let func = ctx.module.add_function(name, fn_type, None);
-    eprintln!("[CALL-DEBUG] declared OK");
+
     Some(func)
 }
 

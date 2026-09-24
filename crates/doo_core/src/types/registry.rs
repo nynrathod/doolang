@@ -171,6 +171,15 @@ pub struct TypeRegistry {
     types: FxHashMap<TypeId, TypeInfo>,
     name_to_id: HashMap<String, TypeId>,
     next_id: TypeId,
+    /// Specialized struct → (generic struct name, type args in declaration
+    /// order). The SINGLE SOURCE OF TRUTH for generic instantiation —
+    /// written by both annotation-driven specialization
+    /// (lookup_or_specialize) and literal-driven specialization
+    /// (monomorphization), read by method resolution and unification.
+    struct_type_args: FxHashMap<TypeId, (String, Vec<TypeId>)>,
+    /// Generic struct → declared type-parameter names in order. Needed to
+    /// map positional type arguments (`Array<Int>`) to parameter names.
+    generic_struct_params: FxHashMap<TypeId, Vec<String>>,
 }
 
 impl TypeRegistry {
@@ -179,6 +188,8 @@ impl TypeRegistry {
             types: FxHashMap::default(),
             name_to_id: HashMap::new(),
             next_id: TypeId(100), // 0-99 reserved for builtins
+            struct_type_args: FxHashMap::default(),
+            generic_struct_params: FxHashMap::default(),
         };
 
         registry.register_builtins();
@@ -361,9 +372,192 @@ impl TypeRegistry {
     }
 
     /// Register a generic type parameter `<T>`.
+    ///
+    /// The TypeId is indexed under BOTH the plain name and the
+    /// monomorphizer's lookup key — one TypeId, two keys. This is the
+    /// single source of truth that keeps generic substitution maps and
+    /// direct lookups resolving to the same parameter identity.
     pub fn register_type_param(&mut self, name: &str) -> TypeId {
         let sym = Symbol::intern(name);
-        self.register(name, TypeKind::TypeParam { name: sym })
+        let id = self.register(name, TypeKind::TypeParam { name: sym });
+        let mangled_key = format!("__typeparam_{}", name);
+        self.name_to_id.insert(mangled_key, id);
+        id
+    }
+
+    /// Define a generic struct and record its type-parameter declaration
+    /// order, so positional type arguments (`Array<Int>`) can be mapped to
+    /// parameter names during specialization.
+    pub fn define_generic_struct(&mut self, def: StructDef, type_params: Vec<String>) -> TypeId {
+        let id = self.define_struct(def);
+        self.generic_struct_params.insert(id, type_params);
+        id
+    }
+
+    /// Record the generic origin and type arguments of a specialized
+    /// struct. Every specialization created anywhere registers here —
+    /// this map is the single source of truth for generic instantiation.
+    pub fn set_struct_type_args(&mut self, id: TypeId, generic_name: &str, args: Vec<TypeId>) {
+        self.struct_type_args
+            .insert(id, (generic_name.to_string(), args));
+    }
+
+    /// The generic origin and type arguments of a specialized struct:
+    /// `Some(("Array", [Int]))` for `Array__Int`. Returns a clone so
+    /// callers never hold a borrow of the registry.
+    pub fn struct_type_args(&self, id: TypeId) -> Option<(String, Vec<TypeId>)> {
+        self.struct_type_args.get(&id).cloned()
+    }
+
+    /// Declared type-parameter names of a generic struct, in order.
+    pub fn generic_struct_params(&self, id: TypeId) -> Option<Vec<String>> {
+        self.generic_struct_params.get(&id).cloned()
+    }
+
+    /// Find or create the concrete specialization of a generic struct for
+    /// the given type arguments: `Array<Int>` → `Array__Int`.
+    ///
+    /// Substitution matches type parameters BY NAME (a parameter's TypeId
+    /// may be registered under more than one key) and recurses through
+    /// composite field types. Reuses an existing specialization registered
+    /// under the same mangled name.
+    pub fn lookup_or_specialize(
+        &mut self,
+        generic_name: &str,
+        arg_tids: &[TypeId],
+    ) -> Option<TypeId> {
+        let generic_id = self.lookup(generic_name)?;
+        let params: Vec<String> = self.generic_struct_params.get(&generic_id)?.clone();
+        if params.len() != arg_tids.len() {
+            // Arity mismatch — the caller reports a precise diagnostic;
+            // here it means no specialization is possible.
+            return None;
+        }
+
+        // Inside generic code the arguments may themselves be type
+        // parameters (e.g. `Array<T>` in Array.doo's own methods): no
+        // specialization — resolve to the generic type itself.
+        if arg_tids.iter().any(|&a| {
+            matches!(
+                self.types.get(&a).map(|i| &i.kind),
+                Some(TypeKind::TypeParam { .. })
+            )
+        }) {
+            return Some(generic_id);
+        }
+
+        let mut subst: FxHashMap<String, TypeId> = FxHashMap::default();
+        for (p, &a) in params.iter().zip(arg_tids.iter()) {
+            subst.insert(p.clone(), a);
+        }
+
+        // Same mangled-name convention as literal-driven specialization —
+        // one convention, both paths meet in the registry.
+        let type_names: Vec<String> = arg_tids.iter().map(|&t| self.display_name(t)).collect();
+        let mangled = format!("{}__{}", generic_name, type_names.join("_"));
+        if let Some(existing) = self.lookup(&mangled) {
+            return Some(existing);
+        }
+
+        // Build the specialized struct: clone the generic definition and
+        // substitute TypeParam-typed fields.
+        let generic_info = self.types.get(&generic_id)?;
+        let mut new_def = match &generic_info.kind {
+            TypeKind::Struct { def } => def.clone(),
+            _ => return None,
+        };
+        new_def.name = Symbol::intern(&mangled);
+        for field in &mut new_def.fields {
+            field.type_id = self.substitute_params_by_name(field.type_id, &subst);
+        }
+
+        let spec_id = self.define_struct(new_def);
+        self.struct_type_args
+            .insert(spec_id, (generic_name.to_string(), arg_tids.to_vec()));
+        Some(spec_id)
+    }
+
+    /// Substitute TypeParam-typed (and composite-nested) type ids by
+    /// parameter NAME. Private helper of lookup_or_specialize.
+    fn substitute_params_by_name(
+        &mut self,
+        tid: TypeId,
+        subst: &FxHashMap<String, TypeId>,
+    ) -> TypeId {
+        let kind = match self.types.get(&tid) {
+            Some(info) => info.kind.clone(),
+            None => return tid,
+        };
+        match kind {
+            TypeKind::TypeParam { name } => match subst.get(name.resolve()) {
+                Some(&replacement) => replacement,
+                None => tid,
+            },
+            TypeKind::Array { element } => {
+                let ne = self.substitute_params_by_name(element, subst);
+                if ne == element {
+                    tid
+                } else {
+                    self.register_array(ne)
+                }
+            }
+            TypeKind::Map { key, value } => {
+                let nk = self.substitute_params_by_name(key, subst);
+                let nv = self.substitute_params_by_name(value, subst);
+                if nk == key && nv == value {
+                    tid
+                } else {
+                    self.register_map(nk, nv)
+                }
+            }
+            TypeKind::Set { element } => {
+                let ne = self.substitute_params_by_name(element, subst);
+                if ne == element {
+                    tid
+                } else {
+                    self.register_set(ne)
+                }
+            }
+            TypeKind::Tuple { elements } => {
+                let new_elems: Vec<TypeId> = elements
+                    .iter()
+                    .map(|&e| self.substitute_params_by_name(e, subst))
+                    .collect();
+                if new_elems == elements {
+                    tid
+                } else {
+                    self.register_tuple(new_elems)
+                }
+            }
+            TypeKind::Optional { inner } => {
+                let ni = self.substitute_params_by_name(inner, subst);
+                if ni == inner {
+                    tid
+                } else {
+                    self.register_optional(ni)
+                }
+            }
+            TypeKind::Result { ok, err } => {
+                let no = self.substitute_params_by_name(ok, subst);
+                let ne = self.substitute_params_by_name(err, subst);
+                if no == ok && ne == err {
+                    tid
+                } else {
+                    self.register_result(no, ne)
+                }
+            }
+            TypeKind::Box { inner } => {
+                let ni = self.substitute_params_by_name(inner, subst);
+                if ni == inner {
+                    tid
+                } else {
+                    self.register_box(ni)
+                }
+            }
+            // Structs and enums own their own type parameters — not
+            // substituted from this scope.
+            _ => tid,
+        }
     }
 
     /// Get type info by ID.

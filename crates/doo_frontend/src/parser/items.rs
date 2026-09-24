@@ -286,7 +286,11 @@ impl Parser {
             (None, None)
         };
 
-        let is_extern = decorators.iter().any(|d| d.name == "extern");
+        // Bodyless declarations: @extern (FFI) and @intrinsic
+        // (compiler-lowered, like Rust's #[rustc_intrinsic]).
+        let is_extern = decorators
+            .iter()
+            .any(|d| d.name == "extern" || d.name == "intrinsic");
 
         // Body - either block or expression function
         self.fn_depth += 1;
@@ -309,18 +313,10 @@ impl Parser {
                 (Vec::new(), false)
             } else {
                 // --- DEBUG LOGGING ---
-                eprintln!("[DEBUG parser] @extern function '{}' parsed. Checking for trailing ';'. Current token: {:?}", name, self.current().kind);
+
                 if self.check(TokenKind::Semi) {
-                    eprintln!(
-                        "[DEBUG parser] Consuming trailing ';' for @extern function '{}'",
-                        name
-                    );
                     self.advance();
                 } else {
-                    eprintln!(
-                        "[DEBUG parser] WARNING: No trailing ';' found for @extern function '{}'",
-                        name
-                    );
                 }
                 // ----------------------
                 (Vec::new(), false)
@@ -623,11 +619,12 @@ impl Parser {
             struct_name = format!("{}::{}", struct_name, next);
         }
 
-        // Support generic impl: impl Array<T> { ... }
-        // Parse and discard the type parameters for now
-        if self.check(TokenKind::Lt) {
-            let _ = self.parse_type_params()?;
-        }
+        // Generic impl: impl Array<T> { ... }
+        // The impl's type parameters are in scope for EVERY method —
+        // exactly like Rust (impl<T> Vec<T>: methods see T without
+        // redeclaring it). They are merged into each method's
+        // type_params after parsing, deduplicated by name.
+        let impl_type_params = self.parse_type_params()?;
 
         self.expect(TokenKind::LBrace).map_err(|_| {
             CompilerError::new(
@@ -655,18 +652,24 @@ impl Parser {
             // Set the associated type for the method
             func.associated_type = Some(struct_name.clone());
 
-            // Verify method has 'self' as first parameter
-            if func.params.is_empty() || func.params[0].0 != "self" {
-                return Err(CompilerError::new(
-                    ErrorCode::MissingFunctionBody,
-                    format!(
-                        "method '{}' in impl {} must have 'self' as its first parameter",
-                        func.name, struct_name
-                    ),
-                    func.span,
-                )
-                .with_suggestion(format!("add `self` parameter: fn {}(self, ...)", func.name)));
+            // Merge impl-level type parameters into the method's scope.
+            // Method-declared params (fn map<U>) come after, dedup by name.
+            if !impl_type_params.is_empty() {
+                let mut merged = impl_type_params.clone();
+                for tp in func.type_params.drain(..) {
+                    if !merged.iter().any(|m| m.name == tp.name) {
+                        merged.push(tp);
+                    }
+                }
+                func.type_params = merged;
             }
+
+            // Methods MAY take `self` (instance method, called on a value)
+            // or omit it (associated function, called on the type — like
+            // Rust's Vec::new). The distinction is resolved at call sites
+            // by the receiver: lowercase value = instance, PascalCase
+            // type name = associated (Core Decision §1 makes this
+            // deterministic, never a heuristic).
 
             // Check for duplicate method names
             if !seen_methods.insert(func.name.clone()) {

@@ -124,6 +124,75 @@ impl<'ctx> CodegenContext<'ctx> {
     /// 2. THEN: Try int→ptr or ptr→int as fallback
     /// 3. LAST: Store as temp
     pub fn set_local(&mut self, name: String, value: BasicValueEnum<'ctx>) {
+        // Compound-name assignment: "obj.field" — the MIR represents
+        // field assignment targets as compound names (e.g. "self.data").
+        // Route these through the struct pointer so the mutation reaches
+        // the actual heap-allocated field. Same resolution as FieldGet —
+        // one layout, one path, reads and writes agree.
+        if name.contains('.') {
+            if let Some((obj_name, field_name)) = name.split_once('.') {
+                let obj_name = obj_name.to_string();
+                let field_name = field_name.to_string();
+
+                let struct_name: Option<String> =
+                    self.get_temp_struct_type(&obj_name).cloned().or_else(|| {
+                        self.get_variable_type(&obj_name).and_then(|tid| {
+                            self.get_type_kind(tid).and_then(|kind| {
+                                if let doo_core::types::TypeKind::Struct { def } = kind {
+                                    Some(def.name.resolve().to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    });
+
+                let struct_type = struct_name
+                    .as_ref()
+                    .and_then(|sn| self.get_or_build_struct_type(sn));
+                let field_index = struct_name
+                    .as_ref()
+                    .and_then(|sn| self.get_field_index(sn, &field_name));
+
+                if let (Some(obj_val), Some(st), Some(idx)) =
+                    (self.get_value(&obj_name), struct_type, field_index)
+                {
+                    let ptr = if obj_val.is_pointer_value() {
+                        Some(obj_val.into_pointer_value())
+                    } else if obj_val.is_int_value() {
+                        self.builder
+                            .build_int_to_ptr(
+                                obj_val.into_int_value(),
+                                self.ptr_type(),
+                                "setlocal_i2p",
+                            )
+                            .ok()
+                    } else {
+                        None
+                    };
+
+                    if let Some(ptr) = ptr {
+                        let gep = unsafe {
+                            self.builder.build_gep(
+                                st,
+                                ptr,
+                                &[
+                                    self.context.i32_type().const_zero(),
+                                    self.context.i32_type().const_int(idx as u64, false),
+                                ],
+                                "setlocal_field_ptr",
+                            )
+                        };
+                        if let Ok(field_ptr) = gep {
+                            let _ = self.builder.build_store(field_ptr, value);
+                            return;
+                        }
+                    }
+                }
+            }
+            // Fall through: compound name unresolved → existing behavior
+        }
+
         if let Some((ptr, alloca_ty)) = self.locals.get(&name) {
             let value_type = value.get_type();
             let types_match = *alloca_ty == value_type;

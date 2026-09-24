@@ -114,6 +114,51 @@ fn convert_return_value<'ctx>(
         }
     }
 
+    // Struct value → boxed pointer. The function ABI carries structs
+    // as pointers (i64/ptr) so `mut self` mutations reach the caller's
+    // value — the pointer world. A struct literal produces a typed
+    // struct VALUE; when the return type is a word (i64/ptr), box the
+    // value on the heap and return the pointer — the same malloc +
+    // store pattern the error-wrap path above already uses. Layout
+    // comes from the struct type itself (the single source of truth).
+    let expects_word = expected_llvm_type.is_pointer_type()
+        || (expected_llvm_type.is_int_type()
+            && expected_llvm_type.into_int_type().get_bit_width() == 64);
+    if val.is_struct_value() && expects_word {
+        let struct_val = val.into_struct_value();
+        let struct_ty = struct_val.get_type();
+        if let Some(size) = struct_ty.size_of() {
+            let ptr_type = ctx.context.ptr_type(inkwell::AddressSpace::default());
+            let malloc_fn = ctx.get_function(ffi_names::MALLOC).unwrap_or_else(|| {
+                let fn_type = ptr_type.fn_type(&[ctx.context.i64_type().into()], false);
+                ctx.module.add_function(
+                    ffi_names::MALLOC,
+                    fn_type,
+                    Some(inkwell::module::Linkage::External),
+                )
+            });
+            if let Some(alloc) = ctx
+                .builder
+                .build_call(malloc_fn, &[size.into()], "struct_box")
+                .ok()
+                .and_then(|c| c.try_as_basic_value().basic())
+                .map(|v| v.into_pointer_value())
+            {
+                ctx.builder.build_store(alloc, struct_val).ok();
+                if expected_llvm_type.is_pointer_type() {
+                    return BasicValueEnum::PointerValue(alloc);
+                }
+                if let Ok(as_int) =
+                    ctx.builder
+                        .build_ptr_to_int(alloc, ctx.context.i64_type(), "boxed_as_i64")
+                {
+                    return as_int.into();
+                }
+                return BasicValueEnum::PointerValue(alloc);
+            }
+        }
+    }
+
     // Check if types already match (no conversion needed)
     if val.get_type() == expected_llvm_type {
         return val;
@@ -618,8 +663,12 @@ impl<'ctx> CodegenBuilder<'ctx> {
                 .map(|(_, field_type_id, _)| ctx.get_llvm_type(*field_type_id))
                 .collect();
 
-            // Cache the struct type
-            let _struct_type = ctx.get_struct_type(&name, &field_types);
+            // Build the struct's LLVM type ONCE and register it in the
+            // name-keyed layout cache — the single source of truth that
+            // FieldGet, FieldSet, and struct-literal construction all
+            // resolve through.
+            let struct_type = ctx.get_struct_type(&name, &field_types);
+            ctx.register_struct_type(&name, struct_type);
 
             // Also register struct metadata (field names)
             let field_names: Vec<String> = fields.iter().map(|(n, _, _)| n.clone()).collect();
@@ -816,6 +865,7 @@ impl<'ctx> CodegenBuilder<'ctx> {
         }
 
         let func_name_str = resolve(func.name);
+
         let llvm_func = match ctx.get_function(&func_name_str) {
             Some(f) => f,
             None => return, // Function not declared

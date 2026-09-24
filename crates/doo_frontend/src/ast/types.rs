@@ -45,6 +45,9 @@ pub enum TypeExprKind {
     Void,
     /// Error type placeholder
     Error,
+
+    /// Generic instantiation: `Array<Int>`, `Map<Str, User>`
+    Generic { name: String, args: Vec<TypeExpr> },
 }
 
 impl TypeExpr {
