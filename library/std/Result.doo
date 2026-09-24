@@ -1,0 +1,7 @@
+// Result — Standard error type.
+// Ok(T) and Err(E) are language-level expression keywords.
+// The compiler handles this type intrinsically.
+enum Result<T, E> {
+    OkVariant(T),
+    ErrVariant(E)
+}

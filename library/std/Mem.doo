@@ -1,0 +1,8 @@
+// Allocator surface — Doo's alloc::alloc.
+// Backed by the Tier A ABI (doo_realloc / doo_free) the compiler links.
+
+@intrinsic
+fn Grow(addr: Int, oldCount: Int, newCount: Int, elemSize: Int) -> Int
+
+@intrinsic
+fn Free(addr: Int) -> Void

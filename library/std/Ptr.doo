@@ -1,0 +1,20 @@
+// Raw memory operations — Doo's core::ptr.
+// Readable surface over compiler-provided lowering: these declarations
+// have NO bodies; the compiler emits the LLVM IR for each call site
+// (recognized like Rust's core::intrinsics). Generic over T; knows
+// nothing about any container.
+
+@intrinsic
+fn Read<T>(addr: Int, index: Int) -> T
+
+@intrinsic
+fn Write<T>(addr: Int, index: Int, value: T) -> Void
+
+@intrinsic
+fn SizeOf<T>(value: T) -> Int
+
+@intrinsic
+fn CopyBytes(srcAddr: Int, dstAddr: Int, byteCount: Int) -> Void
+
+@intrinsic
+fn DropRange<T>(addr: Int, start: Int, end: Int) -> Void
