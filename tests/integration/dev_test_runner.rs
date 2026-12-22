@@ -102,6 +102,7 @@ fn compile_doo_file(path: &Path) -> (bool, Option<String>) {
         print_hir: false,
         print_mir: false,
         keep_ll: false,
+        emit_llvm_only: false,
         keep_obj: false,
         check_only: true, // Just check, don't generate executable
         show_warnings: false,

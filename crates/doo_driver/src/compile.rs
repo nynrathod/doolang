@@ -82,6 +82,8 @@ pub struct CompileOptions {
     pub print_mir: bool,
     /// Keep generated LLVM IR (.ll) file
     pub keep_ll: bool,
+    /// Emit LLVM IR only; skip object generation and linking.
+    pub emit_llvm_only: bool,
     /// Keep object file (.o) after linking
     pub keep_obj: bool,
     /// Only check for errors, don't generate code
@@ -102,6 +104,7 @@ impl Default for CompileOptions {
             print_hir: false,
             print_mir: false,
             keep_ll: false,
+            emit_llvm_only: false,
             keep_obj: false,
             check_only: false,
             show_warnings: false,
@@ -321,7 +324,9 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
                 doo_frontend::ast::Item::Enum(e) => doo_debug!("DEBUG", "  Enum: {}", e.name),
                 doo_frontend::ast::Item::Import(i) => doo_debug!("DEBUG", "  Import: {:?}", i.path),
                 doo_frontend::ast::Item::Statement(_) => doo_debug!("DEBUG", "  Statement"),
-                doo_frontend::ast::Item::Policy(p) => doo_debug!("DEBUG", "  Policy for {}", p.for_struct),
+                doo_frontend::ast::Item::Policy(p) => {
+                    doo_debug!("DEBUG", "  Policy for {}", p.for_struct)
+                }
             }
         }
         doo_debug!("DEBUG", "HIR items: {}", hir.items.len());
@@ -331,7 +336,9 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
                 doo_hir::HirItem::Struct(s) => doo_debug!("DEBUG", "  HIR Struct: {}", s.name),
                 doo_hir::HirItem::Enum(e) => doo_debug!("DEBUG", "  HIR Enum: {}", e.name),
                 doo_hir::HirItem::Import(_) => doo_debug!("DEBUG", "  HIR Import"),
-                doo_hir::HirItem::Policy(p) => doo_debug!("DEBUG", "  HIR Policy for {}", p.for_struct),
+                doo_hir::HirItem::Policy(p) => {
+                    doo_debug!("DEBUG", "  HIR Policy for {}", p.for_struct)
+                }
             }
         }
     }
@@ -683,11 +690,24 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     timings.push(("Optimize + harden", t.elapsed()));
 
     // Phase 10: Write LLVM IR if requested
-    if opts.keep_ll {
+    if opts.keep_ll || opts.emit_llvm_only {
         let ll_file = format!("{}.ll", opts.output_name);
         let ir_string = module.print_to_string();
         fs::write(&ll_file, ir_string.to_string())
             .map_err(|e| format!("Failed to write LLVM IR: {}", e))?;
+    }
+
+    // IR-only mode: stop before object generation and linking.
+    if opts.emit_llvm_only {
+        if show_timings {
+            print_timings(&timings, total_start.elapsed());
+        }
+
+        return Ok(CompileResult {
+            success: true,
+            error_count: 0,
+            exe_path: None,
+        });
     }
 
     // Phase 12: Compile to object file
@@ -1959,6 +1979,7 @@ mod tests {
             print_ast: true,
             print_hir: false,
             print_mir: false,
+            emit_llvm_only: false,
             keep_ll: true,
             keep_obj: false,
             check_only: false,

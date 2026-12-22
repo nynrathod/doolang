@@ -21,6 +21,7 @@ on:
   push:
     branches-ignore:
       - main
+      - ce-ir-only-v0.4.1
 
 env:
   REGISTRY: ghcr.io

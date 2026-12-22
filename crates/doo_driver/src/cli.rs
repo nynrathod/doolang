@@ -62,6 +62,10 @@ pub enum Commands {
         #[arg(long)]
         keep_ll: bool,
 
+        /// Emit LLVM IR only; skip object generation and linking.
+        #[arg(long)]
+        emit_llvm: bool,
+
         /// Keep the object file (.o)
         #[arg(long)]
         keep_obj: bool,
