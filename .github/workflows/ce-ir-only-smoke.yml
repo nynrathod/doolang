@@ -1,32 +1,28 @@
 
-name: Compiler Explorer IR-only smoke test
+name: Compiler Explorer IR-only build and publish
 
 on:
   push:
     branches:
       - ce-ir-only-v0.4.1
-  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   ir-only:
     runs-on: ubuntu-24.04
 
     steps:
-      # 1. Checkout source
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. Install Rust
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
 
-      # 3. Install LLVM 18 and system dependencies
       - name: Install LLVM 18 and system dependencies
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
@@ -54,16 +50,13 @@ jobs:
           echo "LD_LIBRARY_PATH=/usr/lib/llvm-18/lib" \
             >> "$GITHUB_ENV"
 
-      # 4. Build Doolang
       - name: Build Doolang
         run: cargo build --release --workspace
 
-      # 5. Check all workspace targets, including tests
       - name: Check all Rust targets
         run: cargo check --workspace --all-targets --release
 
-      # 6. Test LLVM IR-only compilation without Clang
-      - name: Test LLVM IR-only compilation without Clang
+      - name: Test LLVM IR generation without Clang
         shell: bash
         run: |
           set -euo pipefail
@@ -83,7 +76,61 @@ jobs:
             --emit-llvm \
             --output "$work/output"
 
-          # Ensure LLVM IR exists and is not empty
           test -s "$work/output.ll"
 
           echo "SUCCESS: LLVM IR generated without Clang or native linking."
+
+      - name: Package Doolang 0.4.1 Linux bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION=$(grep -m1 '^version = ' Cargo.toml \
+            | sed 's/version = "\(.*\)"/\1/' \
+            | tr -d '\r')
+
+          if [ "$VERSION" != "0.4.1" ]; then
+            echo "Unexpected version: $VERSION"
+            exit 1
+          fi
+
+          BUNDLE="doo-linux-${VERSION}"
+          ZIP="${BUNDLE}.zip"
+
+          mkdir -p "${BUNDLE}/lib" \
+                   "${BUNDLE}/std" \
+                   "${BUNDLE}/packages"
+
+          cp target/release/doo "${BUNDLE}/doo"
+          chmod +x "${BUNDLE}/doo"
+
+          find target/release -maxdepth 1 -type f -name '*.a' \
+            -exec cp {} "${BUNDLE}/lib/" \; 2>/dev/null || true
+
+          if [ -d std ]; then
+            cp -r std/. "${BUNDLE}/std/"
+          fi
+
+          if [ -d packages ]; then
+            cp -r packages/. "${BUNDLE}/packages/"
+          fi
+
+          zip -qr "$ZIP" "$BUNDLE"
+          test -s "$ZIP"
+
+          echo "Created $ZIP"
+          ls -lh "$ZIP"
+
+      - name: Replace Linux ZIP in existing v0.4.1 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          gh release view v0.4.1
+
+          gh release upload v0.4.1 \
+            doo-linux-0.4.1.zip \
+            --clobber
+
+          echo "Updated existing v0.4.1 Linux release asset."
