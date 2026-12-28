@@ -429,6 +429,7 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
             // Intrinsic: print(...) or println(...) -> MirInstrKind::Print
             if func_name == "print" || func_name == "println" || func_name == "__print_interp" {
                 let separator = func_name != "__print_interp";
+                let newline = func_name == "println";
                 // Use infer_operand_type for proper type tracking (handles temps with recorded types)
                 let value_types: Vec<_> = arg_ops
                     .iter()
@@ -439,6 +440,7 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         values: arg_ops,
                         value_types,
                         separator,
+                        newline,
                     },
                     span,
                 );
@@ -924,7 +926,10 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                 }
                 _ => {
                     doo_core::doo_fatal!(
-                        "array index reached MIR unconverted — monomorphizer conversion missing"
+                        "array index reached MIR unconverted at span {}..{} (receiver type: {:?})",
+                        expr.span.start,
+                        expr.span.end,
+                        object.type_id
                     );
                     unreachable!("array index reached MIR unconverted");
                 }

@@ -8,13 +8,14 @@ pub mod commands;
 pub mod compile;
 pub mod incremental;
 pub mod loader;
+pub mod lockfile;
 pub mod macro_expand;
 pub mod manifest;
-pub mod lockfile;
 pub mod resolver;
 
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -294,10 +295,15 @@ pub fn run_command_with_compiler(
 
         let compile_start = std::time::Instant::now();
 
-        // Smooth spinner — cycles braille frames without flicker
+        // Smooth spinner — cycles braille frames without flicker.
+        // TTY only: redirected stderr must stay clean for pipes and logs.
         let spinner_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let spinner_done_clone = spinner_done.clone();
+        let is_tty = std::io::stderr().is_terminal();
         let spinner_handle = std::thread::spawn(move || {
+            if !is_tty {
+                return;
+            }
             let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let mut i = 0;
             // Hide cursor to prevent blink
@@ -473,38 +479,15 @@ pub fn run_command_with_compiler(
         cmd.env(doo_core::constants::env_vars::DOO_VERBOSE, "1");
     }
 
-    let child = cmd.spawn();
-
-    let code = match child {
-        Ok(child) => {
-            // Ctrl+C handler
-            let child_process = Arc::new(Mutex::new(Some(child)));
-            let child_process_clone = child_process.clone();
-
-            let _ = ctrlc::set_handler(move || {
-                if let Ok(mut guard) = child_process_clone.lock() {
-                    if let Some(child) = guard.as_mut() {
-                        let _ = child.kill();
-                    }
-                }
-                std::process::exit(130);
-            });
-
-            // Poll-based wait to allow Ctrl+C handler to work
-            let result = loop {
-                {
-                    let mut guard = child_process.lock().unwrap();
-                    if let Some(c) = guard.as_mut() {
-                        if let Ok(Some(status)) = c.try_wait() {
-                            break status.code().unwrap_or(1);
-                        }
-                    } else {
-                        break 1;
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+    let code = match cmd.spawn() {
+        Ok(mut child) => {
+            // Blocking wait: the kernel queues a child that exits before
+            // the wait, and Ctrl+C reaches the whole foreground process
+            // group — no poll loop or signal handler needed.
+            let result = match child.wait() {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(_) => 1,
             };
-
             let _ = fs::remove_file(&exe_full_path);
             result
         }

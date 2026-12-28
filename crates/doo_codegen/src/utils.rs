@@ -17,7 +17,12 @@ pub fn const_to_llvm<'ctx>(ctx: &CodegenContext<'ctx>, c: &MirConst) -> BasicVal
         MirConst::Float(v) => llvm_const_float(ctx, *v).into(),
         MirConst::Bool(v) => llvm_const_bool(ctx, *v).into(),
         MirConst::Nil => ctx.context.i64_type().const_zero().into(),
-        MirConst::Str(s) => llvm_const_string(ctx, s).into(),
+        // Str constants are bare char pointers — the ONE Str ABI:
+        // get_llvm_type(Str) is ptr, locals/params/returns are ptr, and
+        // the Tier A runtime takes char*. (llvm_const_string's
+        // { ptr, len } literal remains for code that wants the length
+        // at build time.)
+        MirConst::Str(s) => ctx.const_string(s).into(),
     }
 }
 

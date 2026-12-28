@@ -2,9 +2,14 @@ import std::Core
 import std::Ptr
 import std::Mem
 
-// One Array. Values are { data, len, cap } structs; the compiler's
-// [T] type kind resolves its methods, indexing, construction, and drop
-// to the calls below. The compiler implements NONE of them.
+// One Array. Values are { data, len, cap } boxes; the compiler's
+// [T] type kind resolves its methods, indexing, construction, and
+// drop to the calls below. The compiler implements NONE of them.
+//
+// Layering (Rust's): Core declares the panic ABI, Mem the realloc
+// ABI, Ptr the raw-memory ABI, and this file plays the raw_vec +
+// vec roles — the only place with a growth policy, a ZST policy,
+// and capacity-overflow checks.
 
 struct Array<T> {
     data: Int,
@@ -12,34 +17,74 @@ struct Array<T> {
     cap: Int,
 }
 
+// Largest checked length/capacity. Int is a 64-bit signed word, so
+// every count and byte product must stay below it.
+fn MaxCount() -> Int {
+    return 9223372036854775807;
+}
+
+
 // Lang items (Contract 2): the desugar targets for a[i] / a[i] = v.
 // Bounds panic lives HERE, in std — never in codegen.
-
+@lang("index_get")
 fn IndexGet<T>(a: Array<T>, i: Int) -> T {
     if i < 0 || i >= a.len() {
-        Panic("array index out of bounds");
+        Panic("index out of bounds: the len is " + a.len() + " but the index is " + i);
     };
     return Ptr.Read(T, a.data, i);
 }
 
+@lang("index_set")
 fn IndexSet<T>(a: Array<T>, i: Int, v: T) -> Void {
     if i < 0 || i >= a.len() {
-        Panic("array index out of bounds");
+        Panic("index out of bounds: the len is " + a.len() + " but the index is " + i);
     };
     Ptr.Write(T, a.data, i, v);
 }
 
 impl Array<T> {
 
+    // RawVec role: the ONE checked allocation entry point for
+    // element buffers. Panics on capacity overflow (count beyond
+    // MaxCount/sz) and on allocation failure. Never called with a
+    // zero byte product: Doo 0.5 has no zero-sized element types
+    // (structs travel as pointers, Bool is 1 byte), but the size-0
+    // guard keeps the Rust ZST policy — never allocate, never call
+    // the allocator — the day such a type arrives.
+    fn allocElems(self, n: Int) -> Int {
+        let sz = Ptr.SizeOf(T);
+        if sz == 0 {
+            return 0;
+        };
+        if n < 0 {
+            Panic("capacity overflow");
+        };
+        if n > MaxCount() / sz {
+            Panic("capacity overflow");
+        };
+        let grown = Mem.Grow(0, 0, n, sz);
+        if grown == 0 {
+            Panic("allocation failed");
+        };
+        return grown;
+    }
+
     fn new() -> Array<T> {
         return Array { data: 0, len: 0, cap: 0 };
     }
 
     fn withCapacity(n: Int) -> Array<T> {
+        if n < 0 {
+            Panic("capacity overflow");
+        };
         let mut result = Array { data: 0, len: 0, cap: 0 };
         if n > 0 {
-            result.data = Mem.Grow(0, 0, n, Ptr.SizeOf(T));
-            result.cap = n;
+            if Ptr.SizeOf(T) == 0 {
+                result.cap = MaxCount();
+            } else {
+                result.data = result.allocElems(n);
+                result.cap = n;
+            };
         };
         return result;
     }
@@ -87,9 +132,47 @@ impl Array<T> {
         return result;
     }
 
+    // Ensure capacity for at least `additional` more elements with
+    // amortized doubling: max(cap * 2, needed), min 8/4/1 by element
+    // size — the same growth policy as Rust's RawVec.
+    fn reserve(mut self, additional: Int) -> Void {
+        if additional < 0 || self.len > MaxCount() - additional {
+            Panic("capacity overflow");
+        };
+        let need = self.len + additional;
+        if need <= self.cap { return; };
+        if Ptr.SizeOf(T) == 0 {
+            self.cap = MaxCount();
+            return;
+        };
+        let mut newCap = self.cap * 2;
+        if newCap < need { newCap = need; };
+        if self.cap == 0 {
+            let sz = Ptr.SizeOf(T);
+            if sz == 1 {
+                if newCap < 8 { newCap = 8; };
+            } else {
+                if sz <= 1024 {
+                    if newCap < 4 { newCap = 4; };
+                } else {
+                    if newCap < 1 { newCap = 1; };
+                };
+            };
+        };
+        if newCap < self.cap {
+            Panic("capacity overflow");
+        };
+        let grown = Mem.Grow(self.data, self.cap, newCap, Ptr.SizeOf(T));
+        if grown == 0 {
+            Panic("allocation failed");
+        };
+        self.data = grown;
+        self.cap = newCap;
+    }
+
     fn push(mut self, val: T) -> Void {
         if self.len == self.cap {
-            self.grow();
+            self.reserve(1);
         };
         Ptr.Write(T, self.data, self.len, val);
         self.len = self.len + 1;
@@ -103,34 +186,49 @@ impl Array<T> {
 
     fn insert(mut self, index: Int, val: T) -> Void {
         if index < 0 || index > self.len {
-            Panic("insert index out of bounds");
+            Panic("insert index out of bounds: the len is " + self.len + " but the index is " + index);
         };
-        if self.len == self.cap { self.grow(); };
+        if self.len == self.cap { self.reserve(1); };
         Ptr.Shift(T, self.data, index, index + 1, self.len - index);
         Ptr.Write(T, self.data, index, val);
         self.len = self.len + 1;
     }
 
-    fn removeAt(mut self, index: Int) -> T? {
+    fn removeAt(mut self, index: Int) -> T {
         if index < 0 || index >= self.len {
-            Panic("remove index out of bounds");
+            Panic("remove index out of bounds: the len is " + self.len + " but the index is " + index);
         };
         let val = Ptr.Take(T, self.data, index);
         Ptr.Shift(T, self.data, index + 1, index, self.len - index - 1);
         self.len = self.len - 1;
-        return Some(val);
+        return val;
+    }
+
+    // O(1) remove: move the last element into `index`. Returns the
+    // removed element.
+    fn swapRemove(mut self, index: Int) -> T {
+        if index < 0 || index >= self.len {
+            Panic("swap_remove index out of bounds: the len is " + self.len + " but the index is " + index);
+        };
+        let last = self.len - 1;
+        let val = Ptr.Take(T, self.data, index);
+        if index != last {
+            Ptr.Write(T, self.data, index, Ptr.Read(T, self.data, last));
+        };
+        self.len = last;
+        return val;
     }
 
     fn set(mut self, index: Int, val: T) -> Void {
         if index < 0 || index >= self.len {
-            Panic("array index out of bounds");
+            Panic("index out of bounds: the len is " + self.len + " but the index is " + index);
         };
         Ptr.Write(T, self.data, index, val);
     }
 
     fn swap(mut self, i: Int, j: Int) -> Void {
         if i < 0 || i >= self.len || j < 0 || j >= self.len {
-            Panic("swap index out of bounds");
+            Panic("swap index out of bounds: the len is " + self.len + " but the indexes are " + i + " and " + j);
         };
         Ptr.Swap(T, self.data, i, j);
     }
@@ -148,18 +246,123 @@ impl Array<T> {
         };
     }
 
+    // Stable O(n log n) merge sort, the sort_with counterpart. The
+    // scratch buffer holds bitwise element moves only — every element
+    // is written back before returning, so ownership never duplicates.
     fn sortWith(mut self, f: (T, T) -> Bool) -> Void {
-        for i in 0..self.len {
-            let mut best = i;
-            for j in (i + 1)..self.len {
-                if f(Ptr.Read(T, self.data, j), Ptr.Read(T, self.data, best)) {
-                    best = j;
-                };
+        let n = self.len;
+        if n < 2 { return; };
+        let buf = self.allocElems(n);
+        if buf == 0 {
+            Panic("allocation failed");
+        };
+        self.mergeSortRange(f, 0, n, buf);
+        Mem.Free(buf);
+    }
+
+    // Default sort by the element type's own < ordering.
+    fn sort(mut self) -> Void {
+        self.sortWith((a: T, b: T) -> Bool => a < b);
+    }
+
+    fn mergeSortRange(mut self, f: (T, T) -> Bool, lo: Int, hi: Int, buf: Int) -> Void {
+        if hi - lo < 2 { return; };
+        let mid = lo + (hi - lo) / 2;
+        self.mergeSortRange(f, lo, mid, buf);
+        self.mergeSortRange(f, mid, hi, buf);
+        let sz = Ptr.SizeOf(T);
+        Ptr.Transfer(T, self.data + lo * sz, buf, hi - lo);
+        let leftLen = mid - lo;
+        let total = hi - lo;
+        let mut i = 0;
+        let mut j = leftLen;
+        let mut k = lo;
+        // Stable merge: on equal keys keep the left run's element, so
+        // the relative order of equal elements survives (take right
+        // only when it is strictly less than the left candidate).
+        for _ in 0..total {
+            if i >= leftLen {
+                break;
             };
-            if best != i {
-                self.swap(i, best);
+            if j >= total {
+                break;
+            };
+            if !f(Ptr.Read(T, buf, j), Ptr.Read(T, buf, i)) {
+                Ptr.Write(T, self.data, k, Ptr.Read(T, buf, i));
+                i = i + 1;
+            } else {
+                Ptr.Write(T, self.data, k, Ptr.Read(T, buf, j));
+                j = j + 1;
+            };
+            k = k + 1;
+        };
+        for _ in i..leftLen {
+            Ptr.Write(T, self.data, k, Ptr.Read(T, buf, i));
+            i = i + 1;
+            k = k + 1;
+        };
+        for _ in j..total {
+            Ptr.Write(T, self.data, k, Ptr.Read(T, buf, j));
+            j = j + 1;
+            k = k + 1;
+        };
+    }
+
+    // Binary search over a sort-by-< array. Returns the index of an
+    // element equal to `val`, or None. (Rust also reports the
+    // insertion point on Err; Doo has no Result yet.)
+    fn binarySearch(self, val: T) -> Int? {
+        return self.binarySearchRange(val, 0, self.len);
+    }
+
+    // Recursive half-open [lo, hi) helper: log2(depth) recursion,
+    // at most 63 frames.
+    fn binarySearchRange(self, val: T, lo: Int, hi: Int) -> Int? {
+        if lo >= hi { return None; };
+        let mid = lo + (hi - lo) / 2;
+        let cur = Ptr.Read(T, self.data, mid);
+        if cur == val { return Some(mid); };
+        if cur < val {
+            return self.binarySearchRange(val, mid + 1, hi);
+        };
+        return self.binarySearchRange(val, lo, mid);
+    }
+
+    // Remove all but the first of consecutive equal elements.
+    // Removed elements are dropped exactly once.
+    fn dedup(mut self) -> Void {
+        if self.len < 2 { return; };
+        let mut write = 1;
+        for read in 1..self.len {
+            if Ptr.Read(T, self.data, read) == Ptr.Read(T, self.data, write - 1) {
+                Ptr.DropRange(T, self.data, read, read + 1);
+            } else {
+                if write != read {
+                    Ptr.Write(T, self.data, write, Ptr.Read(T, self.data, read));
+                };
+                write = write + 1;
             };
         };
+        self.len = write;
+    }
+
+    // In-place filter: keep the elements for which f returns true.
+    // Each removed element is dropped exactly once; kept elements
+    // move down bitwise.
+    fn retain(mut self, f: (T) -> Bool) -> Void {
+        let n = self.len;
+        let mut keep = 0;
+        for idx in 0..n {
+            if f(Ptr.Read(T, self.data, idx)) {
+                if keep != idx {
+                    Ptr.Write(T, self.data, keep, Ptr.Read(T, self.data, idx));
+                };
+                keep = keep + 1;
+            } else {
+                Ptr.DropRange(T, self.data, idx, idx + 1);
+            };
+        };
+        self.len = keep;
     }
 
     fn clear(mut self) -> Void {
@@ -168,55 +371,174 @@ impl Array<T> {
     }
 
     fn truncate(mut self, n: Int) -> Void {
-        if n < 0 { return; };
+        if n < 0 {
+            Panic("truncate length is negative: " + n);
+        };
         if n < self.len {
             Ptr.DropRange(T, self.data, n, self.len);
             self.len = n;
         };
     }
 
+    // Grow to n elements, producing new ones with f.
+    fn resizeWith(mut self, n: Int, f: () -> T) -> Void {
+        if n < 0 {
+            Panic("resize length is negative: " + n);
+        };
+        if n < self.len {
+            self.truncate(n);
+            return;
+        };
+        if n > self.cap {
+            self.reserve(n - self.len);
+        };
+        for _ in self.len..n {
+            self.push(f());
+        };
+    }
+
+    // Release unused capacity.
+    fn shrink(mut self) -> Void {
+        if self.len == self.cap { return; };
+        if self.len == 0 {
+            if self.data != 0 { Mem.Free(self.data); };
+            self.data = 0;
+            self.cap = 0;
+            return;
+        };
+        let grown = Mem.Grow(self.data, self.cap, self.len, Ptr.SizeOf(T));
+        if grown == 0 {
+            Panic("allocation failed");
+        };
+        self.data = grown;
+        self.cap = self.len;
+    }
+
     fn clone(self) -> Array<T> {
         let mut result = Array { data: 0, len: 0, cap: 0 };
         if self.len > 0 {
-            result.data = Mem.Grow(0, 0, self.len, Ptr.SizeOf(T));
-            Ptr.CloneRange(T, self.data, result.data, self.len);
+            result.data = result.allocElems(self.len);
             result.cap = self.len;
+            Ptr.CloneRange(T, self.data, result.data, self.len);
             result.len = self.len;
         };
         return result;
     }
 
+    // Owned copy of [start, end). start below 0 clamps to 0; end
+    // above len clamps to len; start > end panics — the Rust
+    // slice-range rules.
     fn slice(self, start: Int, end: Int) -> Array<T> {
-        let s = if start < 0 { 0 } else { start };
-        let e = if end > self.len { self.len } else { end };
+        let s: Int = if start < 0 { 0 } else { start };
+        let e: Int = if end > self.len { self.len } else { end };
+        if s > e {
+            Panic("slice index starts at " + s + " but ends at " + e);
+        };
         let mut result = Array { data: 0, len: 0, cap: 0 };
         if s < e {
             let count = e - s;
-            result.data = Mem.Grow(0, 0, count, Ptr.SizeOf(T));
-            Ptr.CloneRange(T, self.data + s * Ptr.SizeOf(T), result.data, count);
+            let sz = Ptr.SizeOf(T);
+            result.data = result.allocElems(count);
             result.cap = count;
+            Ptr.CloneRange(T, self.data + s * sz, result.data, count);
             result.len = count;
         };
         return result;
     }
 
     fn concat(mut self, other: Array<T>) -> Array<T> {
-        let mut result = self.clone();
-        result.extend(other);
+        self.extend(other);
+        return self;
+    }
+
+    // Append all of `other`, moving its elements bitwise. `other`
+    // keeps its buffer (released by its own drop) and transfers
+    // element ownership out (its length becomes 0). Aliasing self
+    // with other is rejected — the bitwise move would overlap.
+    fn extend(mut self, other: Array<T>) -> Void {
+        if other.len > 0 && self.data == other.data {
+            Panic("cannot extend an array with itself");
+        };
+        let need = self.len + other.len;
+        if need < 0 {
+            Panic("capacity overflow");
+        };
+        if need > self.cap {
+            self.reserve(need - self.len);
+        };
+        let sz = Ptr.SizeOf(T);
+        Ptr.Transfer(T, other.data, self.data + self.len * sz, other.len);
+        self.len = need;
+        other.len = 0;
+    }
+
+    // Rust Vec::append — move every element of `other` to the end.
+    fn append(mut self, other: Array<T>) -> Void {
+        self.extend(other);
+    }
+
+    // Remove [start, end) and return the removed elements as a new
+    // array; the tail moves down bitwise and keeps its capacity.
+    fn drain(mut self, start: Int, end: Int) -> Array<T> {
+        if start < 0 || end > self.len || start > end {
+            Panic("drain range out of bounds: the len is " + self.len + " but the range is " + start + ".." + end);
+        };
+        let count = end - start;
+        let mut result = Array { data: 0, len: 0, cap: 0 };
+        if count > 0 {
+            let sz = Ptr.SizeOf(T);
+            result.data = result.allocElems(count);
+            result.cap = count;
+            Ptr.Transfer(T, self.data + start * sz, result.data, count);
+            result.len = count;
+            Ptr.Shift(T, self.data, end, start, self.len - end);
+        };
+        self.len = self.len - count;
         return result;
     }
 
-    fn extend(mut self, other: Array<T>) -> Void {
-        let need = self.len + other.len;
-        if need > self.cap {
-            let mut newCap = self.cap * 2;
-            if newCap < need { newCap = need; };
-            self.data = Mem.Grow(self.data, self.cap, newCap, Ptr.SizeOf(T));
-            self.cap = newCap;
+    // Split at `at`: self keeps [0, at), the returned array owns
+    // [at, len).
+    fn splitOff(mut self, at: Int) -> Array<T> {
+        if at < 0 || at > self.len {
+            Panic("split_off index out of bounds: the len is " + self.len + " but the index is " + at);
         };
-        Ptr.Transfer(T, other.data, self.data + self.len * Ptr.SizeOf(T), other.len);
-        self.len = need;
-        other.len = 0;
+        let count = self.len - at;
+        let mut result = Array { data: 0, len: 0, cap: 0 };
+        if count > 0 {
+            let sz = Ptr.SizeOf(T);
+            result.data = result.allocElems(count);
+            result.cap = count;
+            Ptr.Transfer(T, self.data + at * sz, result.data, count);
+            result.len = count;
+        };
+        self.len = at;
+        return result;
+    }
+
+    // Replace [start, end) with `other`'s elements and return the
+    // removed elements. `other` is emptied.
+    fn splice(mut self, start: Int, end: Int, other: Array<T>) -> Array<T> {
+        if start < 0 || end > self.len || start > end {
+            Panic("splice range out of bounds: the len is " + self.len + " but the range is " + start + ".." + end);
+        };
+        if other.len > 0 && self.data == other.data {
+            Panic("cannot splice an array with itself");
+        };
+        let removed = self.drain(start, end);
+        let count = other.len;
+        if count > 0 {
+            let need = self.len + count;
+            if need > self.cap {
+                self.reserve(need - self.len);
+            };
+            let sz = Ptr.SizeOf(T);
+            Ptr.Shift(T, self.data, start, start + count, self.len - start);
+            Ptr.Transfer(T, other.data, self.data + start * sz, count);
+            self.len = need;
+            other.len = 0;
+        };
+        return removed;
     }
 
     fn forEach(mut self, f: (T) -> Void) -> Void {
@@ -225,25 +547,41 @@ impl Array<T> {
         };
     }
 
+    // Consuming map with exact preallocation — the one allocation
+    // iter().map().collect() performs.
     fn map<U>(mut self, f: (T) -> U) -> Array<U> {
+        let n = self.len;
         let mut result = Array { data: 0, len: 0, cap: 0 };
-        for i in 0..self.len {
+        if n > 0 {
+            result.data = result.allocElems(n);
+            result.cap = n;
+        };
+        for i in 0..n {
             result.push(f(Ptr.Read(T, self.data, i)));
         };
+        Ptr.DropRange(T, self.data, 0, n);
+        self.len = 0;
         return result;
     }
 
+    // Consuming filter with exact preallocation. Failing elements
+    // are dropped exactly once; kept elements transfer ownership
+    // bitwise into the result.
     fn filter(mut self, f: (T) -> Bool) -> Array<T> {
-        let mut result = Array.new();
-        let total = self.len;
-        for _ in 0..total {
-            let val = Ptr.Take(T, self.data, 0);
-            Ptr.Shift(T, self.data, 1, 0, self.len - 1);
-            self.len = self.len - 1;
-            if f(val) {
-                result.push(val);
+        let n = self.len;
+        let mut result = Array { data: 0, len: 0, cap: 0 };
+        if n > 0 {
+            result.data = result.allocElems(n);
+            result.cap = n;
+        };
+        for idx in 0..n {
+            if f(Ptr.Read(T, self.data, idx)) {
+                result.push(Ptr.Read(T, self.data, idx));
+            } else {
+                Ptr.DropRange(T, self.data, idx, idx + 1);
             };
         };
+        self.len = 0;
         return result;
     }
 
@@ -289,24 +627,16 @@ impl Array<T> {
         return result;
     }
 
+    // Drop glue entry: every initialized element is dropped exactly
+    // once, then the buffer is released.
     fn drop(mut self) -> Void {
-        if self.len > 0 {
-            Ptr.DropRange(T, self.data, 0, self.len);
-        };
-        if self.cap > 0 {
+        Ptr.DropRange(T, self.data, 0, self.len);
+        if self.data != 0 {
             Mem.Free(self.data);
         };
         self.data = 0;
         self.len = 0;
         self.cap = 0;
     }
-
-    fn grow(mut self) -> Void {
-        let mut newCap = self.cap * 2;
-        if self.cap == 0 {
-            newCap = 4;
-        };
-        self.data = Mem.Grow(self.data, self.cap, newCap, Ptr.SizeOf(T));
-        self.cap = newCap;
-    }
 }
+

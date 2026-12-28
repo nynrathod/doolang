@@ -36,8 +36,11 @@
 use super::InstructionHandler;
 use crate::context::CodegenContext;
 use doo_core::constants::ffi_names;
+use doo_core::types::FunctionSig;
+use doo_core::types::TypeKind;
 use doo_mir::sym::resolve;
 use doo_mir::{MirInstr, MirInstrKind, MirOperand};
+use inkwell::types::{BasicMetadataTypeEnum, BasicType};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValueEnum, FunctionValue, IntValue, PointerValue,
 };
@@ -183,8 +186,12 @@ impl<'ctx> InstructionHandler<'ctx> for ClosureHandler {
                 closure,
                 args,
             } => {
-                // PORT-FIRST: Call the function pointer directly (not through a struct)
-                // The closure value is the function pointer itself
+                // A closure value is a pointer to { fn_ptr, env_ptr }.
+                // The indirect call signature comes from the closure's
+                // STATIC type when it is known (parameters carry it) —
+                // the same signature the closure function was declared
+                // with, so typed returns (Bool, Float, structs) and
+                // typed parameters pass without ABI mismatch.
 
                 let closure_val = operand_to_value(ctx, closure)?;
                 if !closure_val.is_pointer_value() {
@@ -226,38 +233,81 @@ impl<'ctx> InstructionHandler<'ctx> for ClosureHandler {
                     .ok()?;
                 let env_ptr_i8 = ctx.builder.build_load(ptr_type, env_slot, "env_ptr").ok()?;
 
-                // Build argument list: (env, ...args_as_i64)
-                let mut arg_i64s: Vec<IntValue<'ctx>> = Vec::with_capacity(args.len());
-                for arg in args {
-                    let Some(v) = operand_to_value(ctx, arg) else {
-                        arg_i64s.push(i64_type.const_zero());
-                        continue;
-                    };
-                    arg_i64s.push(value_to_i64(ctx, v).unwrap_or_else(|| i64_type.const_zero()));
-                }
+                // Resolve the static function signature from the closure
+                // operand's Doo type: params are registered with their
+                // declared TypeId, and Function-typed values carry
+                // TypeKind::Function { sig }. Unknown provenance (e.g. a
+                // closure built and called through untyped temps) falls
+                // back to the uniform i64 ABI.
+                let sig = name_of(closure).and_then(|name| {
+                    let tid = ctx.get_variable_type(&name)?;
+                    match ctx.get_type_kind(tid)? {
+                        TypeKind::Function { sig } => Some(sig),
+                        _ => None,
+                    }
+                });
 
-                let mut param_types = Vec::with_capacity(1 + arg_i64s.len());
-                param_types.push(ptr_type.into());
-                for _ in 0..arg_i64s.len() {
-                    param_types.push(i64_type.into());
-                }
+                let (fn_type, call_args): (
+                    inkwell::types::FunctionType<'ctx>,
+                    Vec<BasicMetadataValueEnum<'ctx>>,
+                ) = match &sig {
+                    Some(sig) => {
+                        let mut param_types: Vec<BasicMetadataTypeEnum<'ctx>> =
+                            Vec::with_capacity(1 + sig.params.len());
+                        param_types.push(ptr_type.into());
+                        for &p in &sig.params {
+                            param_types.push(ctx.get_llvm_type(p).into());
+                        }
+                        let ret = ctx.get_llvm_type(sig.return_type);
+                        let fn_type = ret.fn_type(&param_types, false);
 
-                let fn_type = i64_type.fn_type(&param_types, false);
+                        let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> =
+                            Vec::with_capacity(1 + args.len());
+                        call_args.push(env_ptr_i8.into());
+                        for (i, arg) in args.iter().enumerate() {
+                            let v = operand_to_value(ctx, arg)?;
+                            let expected =
+                                sig.params.get(i).map(|&p| ctx.get_llvm_type(p));
+                            call_args.push(coerce_arg(ctx, v, expected).into());
+                        }
+                        (fn_type, call_args)
+                    }
+                    None => {
+                        // Fallback: env + args boxed as i64, i64 return.
+                        let mut arg_i64s: Vec<IntValue<'ctx>> = Vec::with_capacity(args.len());
+                        for arg in args {
+                            let Some(v) = operand_to_value(ctx, arg) else {
+                                arg_i64s.push(i64_type.const_zero());
+                                continue;
+                            };
+                            arg_i64s.push(
+                                value_to_i64(ctx, v).unwrap_or_else(|| i64_type.const_zero()),
+                            );
+                        }
+
+                        let mut param_types: Vec<BasicMetadataTypeEnum<'ctx>> =
+                            Vec::with_capacity(1 + arg_i64s.len());
+                        param_types.push(ptr_type.into());
+                        for _ in 0..arg_i64s.len() {
+                            param_types.push(i64_type.into());
+                        }
+
+                        let fn_type = i64_type.fn_type(&param_types, false);
+
+                        let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> =
+                            Vec::with_capacity(1 + arg_i64s.len());
+                        call_args.push(env_ptr_i8.into());
+                        for a in arg_i64s {
+                            call_args.push(a.into());
+                        }
+                        (fn_type, call_args)
+                    }
+                };
+
                 let fn_ptr_typed = ctx
                     .builder
-                    .build_pointer_cast(
-                        fn_ptr_i8,
-                        ctx.ptr_type(),
-                        "fn_typed",
-                    )
+                    .build_pointer_cast(fn_ptr_i8, ctx.ptr_type(), "fn_typed")
                     .ok()?;
-
-                let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> =
-                    Vec::with_capacity(1 + arg_i64s.len());
-                call_args.push(env_ptr_i8.into());
-                for a in arg_i64s {
-                    call_args.push(a.into());
-                }
 
                 let call_site = ctx
                     .builder
@@ -323,6 +373,69 @@ fn get_or_declare_doo_alloc<'ctx>(ctx: &mut CodegenContext<'ctx>) -> FunctionVal
     let ptr_type = ctx.context.ptr_type(AddressSpace::default());
     let fn_type = ptr_type.fn_type(&[ctx.context.i64_type().into()], false);
     ctx.module.add_function(ffi_names::DOO_ALLOC, fn_type, None)
+}
+
+/// Name of a named operand (Local/Temp/Global), if any.
+fn name_of(operand: &MirOperand) -> Option<String> {
+    match operand {
+        MirOperand::Local(n) | MirOperand::Temp(n) | MirOperand::Global(n) => {
+            Some(resolve(*n))
+        }
+        _ => None,
+    }
+}
+
+/// Coerce a call argument to the signature's parameter type:
+/// i64 ↔ pointer, and integer width adjustment. Matches the
+/// coercion rules of the direct-call path.
+fn coerce_arg<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    val: BasicValueEnum<'ctx>,
+    expected: Option<inkwell::types::BasicTypeEnum<'ctx>>,
+) -> BasicValueEnum<'ctx> {
+    let Some(ty) = expected else {
+        return val;
+    };
+    if ty.is_pointer_type() && val.is_int_value() {
+        if let Ok(p) = ctx.builder.build_int_to_ptr(
+            val.into_int_value(),
+            ty.into_pointer_type(),
+            "cl_arg_i2p",
+        ) {
+            return p.into();
+        }
+    }
+    if ty.is_int_type() && val.is_pointer_value() {
+        if let Ok(i) = ctx.builder.build_ptr_to_int(
+            val.into_pointer_value(),
+            ty.into_int_type(),
+            "cl_arg_p2i",
+        ) {
+            return i.into();
+        }
+    }
+    if ty.is_int_type() && val.is_int_value() {
+        let src_bw = val.get_type().into_int_type().get_bit_width();
+        let dst_bw = ty.into_int_type().get_bit_width();
+        if src_bw < dst_bw {
+            if let Ok(e) = ctx.builder.build_int_z_extend(
+                val.into_int_value(),
+                ty.into_int_type(),
+                "cl_arg_zext",
+            ) {
+                return e.into();
+            }
+        } else if src_bw > dst_bw {
+            if let Ok(t) = ctx.builder.build_int_truncate(
+                val.into_int_value(),
+                ty.into_int_type(),
+                "cl_arg_trunc",
+            ) {
+                return t.into();
+            }
+        }
+    }
+    val
 }
 
 fn value_to_i64<'ctx>(

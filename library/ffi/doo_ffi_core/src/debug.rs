@@ -37,6 +37,26 @@ pub extern "C" fn doo_flush() {
     let _ = stdout.flush();
 }
 
+/// Abort the program with a panic message.
+///
+/// Tier A runtime entry point backing std's `Panic` — the compiler
+/// knows only the symbol name. The message is borrowed, never freed.
+#[no_mangle]
+pub extern "C" fn doo_panic(message: *const u8) -> ! {
+    let msg = if message.is_null() {
+        "<null>".to_string()
+    } else {
+        // SAFETY: caller guarantees a valid null-terminated C string
+        unsafe { std::ffi::CStr::from_ptr(message as *const i8) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut stderr = std::io::stderr();
+    let _ = stderr.write_all(format!("panic: {}\n", msg).as_bytes());
+    let _ = stderr.flush();
+    std::process::abort()
+}
+
 // ============================================================================
 // Value-to-String Conversion Functions
 //

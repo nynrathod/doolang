@@ -460,12 +460,27 @@ impl<'a> Monomorphizer<'a> {
             }
         }
 
-        self.ensure_array_runtime_fns();
-
         // Phase 3: Iteratively process newly generated specializations.
         // A specialized function may itself call another generic function
         // (e.g., wrap<T> calls identity<T>), so we must keep processing
         // until no new specializations are created.
+        self.drain_new_functions(program);
+
+        // Every array element type visible in the final program needs the
+        // drop/clone specializations: drops are inserted by codegen for
+        // owned [T] bindings and may never have a user call site
+        // (dropping is automatic). Scan AFTER all specializations exist.
+        self.ensure_array_runtime_fns(program);
+        self.drain_new_functions(program);
+
+        // Phase 4: Append any remaining structs
+        for strct in self.new_structs.drain(..) {
+            program.items.push(HirItem::Struct(strct));
+        }
+    }
+
+    /// Process and append all pending specializations until none remain.
+    fn drain_new_functions(&mut self, program: &mut HirProgram) {
         loop {
             let batch: Vec<HirFunction> = self.new_functions.drain(..).collect();
             if batch.is_empty() {
@@ -480,11 +495,6 @@ impl<'a> Monomorphizer<'a> {
             for func in processed_batch {
                 program.items.push(HirItem::Function(func));
             }
-        }
-
-        // Phase 4: Append any remaining structs
-        for strct in self.new_structs.drain(..) {
-            program.items.push(HirItem::Struct(strct));
         }
     }
 
@@ -553,6 +563,29 @@ impl<'a> Monomorphizer<'a> {
                 }
             }
             HirStmtKind::Assign { target, value, .. } => {
+                // Index targets are stores, not reads: a[i] = v rewrites
+                // to an IndexSet lang-item call before generic processing,
+                // so the target is never lowered as an IndexGet read.
+                let mut rewrite: Option<HirStmt> = None;
+                if let HirExprKind::Index { object, index } = &target.kind {
+                    if self.receiver_array_elem(object).is_some() {
+                        let mut call_args = vec![(**object).clone(), (**index).clone()];
+                        call_args.push(value.clone());
+                        let span = target.span;
+                        if let Some(call) = self.spec_call(
+                            "IndexSet",
+                            call_args,
+                            span,
+                            Some(doo_core::types::builtin::VOID),
+                        ) {
+                            rewrite = Some(HirStmt::new(HirStmtKind::Expr(call), span));
+                        }
+                    }
+                }
+                if let Some(new_stmt) = rewrite {
+                    *stmt = new_stmt;
+                    return;
+                }
                 self.process_expr(target);
                 self.process_expr(value);
             }
@@ -1009,6 +1042,19 @@ impl<'a> Monomorphizer<'a> {
         let ty = ty?;
         match &self.registry.get(ty)?.kind {
             TypeKind::Array { element } => Some(*element),
+            // Specializations of the std Array generic struct are the
+            // same collection (method-return bindings): index them
+            // through the IndexGet lang item too.
+            TypeKind::Struct { .. } => self
+                .registry
+                .struct_type_args(ty)
+                .and_then(|(origin, args)| {
+                    if origin == doo_core::constants::STD_ARRAY_TYPE {
+                        args.first().copied()
+                    } else {
+                        None
+                    }
+                }),
             _ => None,
         }
     }
@@ -1286,9 +1332,41 @@ impl<'a> Monomorphizer<'a> {
                     self.substitute_expr(el, type_map);
                 }
             }
-            HirExprKind::Struct { fields, .. } => {
+            HirExprKind::Struct { name, fields } => {
                 for (_, val) in fields {
                     self.substitute_expr(val, type_map);
+                }
+                // A literal of a generic struct resolves to the concrete
+                // specialization of the enclosing function: inside
+                // _method_Array_clone__Int, `Array { data: 0, ... }` is an
+                // Array__Int value. Field types alone cannot bind the
+                // params (Array's fields never mention T), so the ambient
+                // specialization map drives the rewrite.
+                if let Some(generic_struct) = self.generic_structs.get(name).cloned() {
+                    if !generic_struct.type_params.is_empty() {
+                        let mut concrete: Vec<TypeId> =
+                            Vec::with_capacity(generic_struct.type_params.len());
+                        let mut all_bound = true;
+                        for p in &generic_struct.type_params {
+                            let param_tid = self
+                                .registry
+                                .lookup(p)
+                                .or_else(|| self.registry.lookup(&format!("__typeparam_{}", p)));
+                            match param_tid.and_then(|pt| type_map.get(&pt).copied()) {
+                                Some(arg) => concrete.push(arg),
+                                None => {
+                                    all_bound = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_bound {
+                            let (mangled, new_type_id) =
+                                self.get_or_create_struct_specialization(&generic_struct, &concrete);
+                            *name = mangled;
+                            expr.type_id = Some(new_type_id);
+                        }
+                    }
                 }
             }
             HirExprKind::EnumVariant { payload, .. } => {
@@ -1366,9 +1444,9 @@ impl<'a> Monomorphizer<'a> {
         }
     }
 
-    fn ensure_array_runtime_fns(&mut self) {
+    fn ensure_array_runtime_fns(&mut self, program: &HirProgram) {
         let mut elems: Vec<TypeId> = Vec::new();
-        for item in &self.new_pending_scan() {
+        for item in &program.items {
             if let HirItem::Function(f) = item {
                 for p in &f.params {
                     if let Some(t) = p.type_id {
@@ -1395,17 +1473,52 @@ impl<'a> Monomorphizer<'a> {
         }
     }
 
-    fn new_pending_scan(&self) -> Vec<HirItem> {
-        Vec::new()
+    fn collect_array_elems(&self, ty: TypeId, out: &mut Vec<TypeId>) {
+        let mut visited = FxHashSet::default();
+        self.collect_array_elems_visited(ty, out, &mut visited);
     }
 
-    fn collect_array_elems(&self, ty: TypeId, out: &mut Vec<TypeId>) {
+    fn collect_array_elems_visited(
+        &self,
+        ty: TypeId,
+        out: &mut Vec<TypeId>,
+        visited: &mut FxHashSet<TypeId>,
+    ) {
+        if !visited.insert(ty) {
+            return;
+        }
         if let Some(info) = self.registry.get(ty) {
-            if let TypeKind::Array { element } = &info.kind {
-                if !out.contains(element) {
-                    out.push(*element);
+            match &info.kind {
+                TypeKind::Array { element } => {
+                    if !out.contains(element) {
+                        out.push(*element);
+                    }
+                    self.collect_array_elems_visited(*element, out, visited);
                 }
-                self.collect_array_elems(*element, out);
+                TypeKind::Struct { def } => {
+                    // Specializations of the std Array generic struct
+                    // carry the element type in their type args — a
+                    // `Array.withCapacity(n)` result binds as Array__Any
+                    // and its drop specialization must exist for that
+                    // element too.
+                    if let Some((origin, args)) = self.registry.struct_type_args(ty) {
+                        if origin == doo_core::constants::STD_ARRAY_TYPE {
+                            for arg in &args {
+                                if !out.contains(arg) {
+                                    out.push(*arg);
+                                }
+                                self.collect_array_elems_visited(*arg, out, visited);
+                            }
+                            return;
+                        }
+                    }
+                    // Struct fields own arrays too — dropping the struct
+                    // reaches them through the field drop recursion.
+                    for f in &def.fields {
+                        self.collect_array_elems_visited(f.type_id, out, visited);
+                    }
+                }
+                _ => {}
             }
         }
     }

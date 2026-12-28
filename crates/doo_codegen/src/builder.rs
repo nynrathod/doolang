@@ -1174,7 +1174,16 @@ impl<'ctx> CodegenBuilder<'ctx> {
                                     ctx.set_temp_struct_type(&dest_str, &struct_name);
                                 }
                                 if let Some(src_type) = ctx.get_variable_type(&src_name) {
-                                    ctx.set_variable_type(&dest_str, src_type);
+                                    // A declared local keeps ITS OWN type: the
+                                    // binding's annotation is authoritative.
+                                    // Overwriting it with the source temp's
+                                    // type would lose the element type of
+                                    // `let b: [T] = []` literals (the empty
+                                    // literal carries [Any]), mis-mangling
+                                    // the later drop specialization.
+                                    if ctx.get_variable_type(&dest_str).is_none() {
+                                        ctx.set_variable_type(&dest_str, src_type);
+                                    }
                                 }
                                 if let Some(&elem_type) = ctx.array_element_types.get(&src_name) {
                                     ctx.array_element_types.insert(dest_str.clone(), elem_type);
@@ -1269,9 +1278,11 @@ impl<'ctx> CodegenBuilder<'ctx> {
                 let debug = std::env::var(doo_core::constants::env_vars::DOO_DEBUG).is_ok();
 
                 if is_main {
-                    // For main function, call exit(0) to bypass Tokio runtime shutdown issues.
+                    // For main function, call exit(code) to bypass Tokio runtime shutdown issues.
                     // The tokio runtime used by FFI (doo_db, doo_http) can cause crashes at exit
-                    // if we use normal return. Calling exit(0) cleanly terminates the process.
+                    // if we use normal return. Calling exit() cleanly terminates the process.
+                    // The code is main's return value — the process exit code reports the
+                    // program result, like Rust's main.
 
                     // First flush stdout to ensure all output is written
                     let fflush_fn =
@@ -1295,7 +1306,39 @@ impl<'ctx> CodegenBuilder<'ctx> {
                         .build_call(fflush_fn, &[null_ptr.into()], "flush_stdout")
                         .ok();
 
-                    // Now call exit(0)
+                    // Resolve main's return value: prefer loading from an
+                    // alloca (SSA domination, same rule as the ordinary
+                    // return path), fall back to the operand value.
+                    let code_val = match values.first() {
+                        Some(MirOperand::Temp(name) | MirOperand::Local(name)) => {
+                            let name_str = resolve(*name);
+                            ctx.load_from_local(&name_str)
+                                .or_else(|| operand_to_value(ctx, &values[0]))
+                        }
+                        Some(_) => operand_to_value(ctx, &values[0]),
+                        None => None,
+                    };
+                    let i32_type = ctx.context.i32_type();
+                    let code = match code_val {
+                        Some(v) if v.is_int_value() => {
+                            let i = v.into_int_value();
+                            let bw = i.get_type().get_bit_width();
+                            if bw > 32 {
+                                ctx.builder
+                                    .build_int_truncate(i, i32_type, "main_code")
+                                    .unwrap_or_else(|_| i32_type.const_zero())
+                            } else if bw < 32 {
+                                ctx.builder
+                                    .build_int_z_extend(i, i32_type, "main_code")
+                                    .unwrap_or_else(|_| i32_type.const_zero())
+                            } else {
+                                i
+                            }
+                        }
+                        _ => i32_type.const_zero(),
+                    };
+
+                    // Now call exit(code)
                     let exit_fn = ctx.module.get_function(ffi_names::EXIT).unwrap_or_else(|| {
                         let fn_type = ctx
                             .context
@@ -1303,9 +1346,8 @@ impl<'ctx> CodegenBuilder<'ctx> {
                             .fn_type(&[ctx.context.i32_type().into()], false);
                         ctx.module.add_function(ffi_names::EXIT, fn_type, None)
                     });
-                    let zero = ctx.context.i32_type().const_int(0, false);
                     ctx.builder
-                        .build_call(exit_fn, &[zero.into()], "main_exit")
+                        .build_call(exit_fn, &[code.into()], "main_exit")
                         .ok();
                     ctx.builder.build_unreachable().ok();
                 } else if values.is_empty() {

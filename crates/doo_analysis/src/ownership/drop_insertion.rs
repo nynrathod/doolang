@@ -35,6 +35,8 @@ pub struct DropInserter<'a> {
     last_use: FxHashMap<String, usize>,
     last_use_span: FxHashMap<String, Span>,
     needs_drop: FxHashSet<String>,
+    /// Declaration order of `let` bindings — for reverse-order drops.
+    declaration_order: Vec<String>,
     current_idx: usize,
     ownership_results: Option<&'a OwnershipResults>,
     registry: &'a TypeRegistry,
@@ -46,6 +48,7 @@ impl<'a> DropInserter<'a> {
             last_use: FxHashMap::default(),
             last_use_span: FxHashMap::default(),
             needs_drop: FxHashSet::default(),
+            declaration_order: Vec::new(),
             current_idx: 0,
             ownership_results: None,
             registry,
@@ -60,6 +63,7 @@ impl<'a> DropInserter<'a> {
             last_use: FxHashMap::default(),
             last_use_span: FxHashMap::default(),
             needs_drop: FxHashSet::default(),
+            declaration_order: Vec::new(),
             current_idx: 0,
             ownership_results: Some(ownership_results),
             registry,
@@ -81,6 +85,7 @@ impl<'a> DropInserter<'a> {
         self.last_use.clear();
         self.last_use_span.clear();
         self.needs_drop.clear();
+        self.declaration_order.clear();
         self.current_idx = 0;
 
         // Pass 1: Find all variables and their last uses
@@ -90,11 +95,45 @@ impl<'a> DropInserter<'a> {
         let drops = self.compute_drops();
         // Keep track of which variables get dropped (not moved)
         let dropped_vars: FxHashSet<String> = drops.iter().map(|(_, name)| name.clone()).collect();
+        // Locals that were never used were never moved either — they
+        // are still owned at scope exit and need drops too.
+        let never_used: Vec<String> = self
+            .declaration_order
+            .iter()
+            .filter(|name| self.needs_drop.contains(*name) && !self.last_use.contains_key(*name))
+            .cloned()
+            .collect();
+        let mut all_dropped = dropped_vars;
+        for name in &never_used {
+            all_dropped.insert(name.clone());
+        }
         self.apply_drops(&mut func.body, drops);
 
         // Pass 3: Insert cleanup drops before early returns in nested blocks
         // This fixes Leak 3 (early return skipping drops scheduled later)
-        Self::insert_early_return_drops(&mut func.body, &dropped_vars);
+        Self::insert_early_return_drops(&mut func.body, &all_dropped);
+
+        // Pass 4: Scope-end drops for never-used locals (MMM Part IV:
+        // reverse declaration order, like Rust's scope exit).
+        self.insert_scope_end_drops(&mut func.body, &never_used);
+    }
+
+    /// Append scope-end drops for locals that were never used. A
+    /// never-used local was never moved, so it is still owned here.
+    /// The drops go right before a trailing `return`, or at the body
+    /// end for implicit exits.
+    fn insert_scope_end_drops(&self, stmts: &mut Vec<HirStmt>, never_used: &[String]) {
+        if never_used.is_empty() {
+            return;
+        }
+        let pos = match stmts.last().map(|s| &s.kind) {
+            Some(HirStmtKind::Return(_)) => stmts.len() - 1,
+            _ => stmts.len(),
+        };
+        for (off, name) in never_used.iter().rev().enumerate() {
+            let drop_stmt = HirStmt::new(HirStmtKind::Drop { name: name.clone() }, Span::dummy());
+            stmts.insert(pos + off, drop_stmt);
+        }
     }
 
     /// Find last use of each variable.
@@ -122,6 +161,7 @@ impl<'a> DropInserter<'a> {
                 if ty_needs_drop {
                     self.needs_drop.insert(name.clone());
                 }
+                self.declaration_order.push(name.clone());
                 self.scan_expr_for_uses(value);
             }
             HirStmtKind::TupleLet {
@@ -135,6 +175,7 @@ impl<'a> DropInserter<'a> {
                     if ty_needs_drop {
                         self.needs_drop.insert(name.clone());
                     }
+                    self.declaration_order.push(name.clone());
                 }
                 self.scan_expr_for_uses(value);
             }

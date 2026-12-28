@@ -278,6 +278,12 @@ impl Lower {
                 if let Some(const_expr) = self.known_consts.get(name).cloned() {
                     return self.lower_expr_typed(&const_expr, registry);
                 }
+                // `None` is the empty Optional literal: the engine's
+                // optional values are raw words where zero (or a null
+                // pointer) means absent — exactly what `??` tests.
+                if name == "None" && !self.var_types.contains_key(name) {
+                    return HirExpr::new(HirExprKind::Const(ConstValue::Int(0)), expr.span);
+                }
                 // Look up the variable type if tracked
                 let kind = HirExprKind::Local { name: name.clone() };
                 if let Some(&type_id) = self.var_types.get(name) {
@@ -297,13 +303,23 @@ impl Lower {
                 operand: Box::new(self.lower_expr_typed(inner, registry)),
             },
 
-            ExprKind::Call { func, args } => HirExprKind::Call {
-                func: Box::new(self.lower_expr_typed(func, registry)),
-                args: args
-                    .iter()
-                    .map(|a| self.lower_expr_typed(a, registry))
-                    .collect(),
-            },
+            ExprKind::Call { func, args } => {
+                // `Some(x)` wraps x into an Optional — the engine's
+                // optional values are the raw value itself, so the
+                // wrapper is the identity function.
+                if let ExprKind::Ident(fname) = &func.kind {
+                    if fname == "Some" && args.len() == 1 {
+                        return self.lower_expr_typed(&args[0], registry);
+                    }
+                }
+                HirExprKind::Call {
+                    func: Box::new(self.lower_expr_typed(func, registry)),
+                    args: args
+                        .iter()
+                        .map(|a| self.lower_expr_typed(a, registry))
+                        .collect(),
+                }
+            }
 
             ExprKind::MethodCall {
                 object,
@@ -383,19 +399,34 @@ impl Lower {
                 self.array_literal_counter += 1;
                 let arr_name = format!("__arr{}", self.array_literal_counter);
                 let span = expr.span;
+                // Synthetic nodes need monotonically increasing spans:
+                // liveness orders uses by span, so identical spans would
+                // make every use a "last use" (move) and turn later
+                // uses into use-after-move errors.
+                let mut seq: u32 = 0;
+                let synth = |seq: &mut u32| {
+                    let start = span.start.saturating_add(*seq);
+                    *seq += 1;
+                    doo_core::Span {
+                        start,
+                        end: start.saturating_add(1),
+                    }
+                };
+                let new_call_span = synth(&mut seq);
                 let new_call = HirExpr::new(
                     HirExprKind::MethodCall {
                         receiver: Box::new(HirExpr::new(
                             HirExprKind::Local {
                                 name: doo_core::constants::STD_ARRAY_TYPE.to_string(),
                             },
-                            span,
+                            new_call_span,
                         )),
                         method: "new".to_string(),
                         args: Vec::new(),
                     },
-                    span,
+                    new_call_span,
                 );
+                let let_span = synth(&mut seq);
                 let mut stmts = vec![HirStmt::new(
                     HirStmtKind::Let {
                         name: arr_name.clone(),
@@ -404,41 +435,39 @@ impl Lower {
                         mutable: true,
                         ownership: crate::Ownership::Owned,
                     },
-                    span,
+                    let_span,
                 )];
                 for el in lowered {
+                    let push_span = synth(&mut seq);
+                    let receiver = Box::new(HirExpr::new(
+                        HirExprKind::Local {
+                            name: arr_name.clone(),
+                        },
+                        push_span,
+                    ));
                     let call = if let HirExprKind::Spread(inner) = el.kind {
                         HirExpr::new(
                             HirExprKind::MethodCall {
-                                receiver: Box::new(HirExpr::new(
-                                    HirExprKind::Local {
-                                        name: arr_name.clone(),
-                                    },
-                                    span,
-                                )),
+                                receiver,
                                 method: "extend".to_string(),
                                 args: vec![*inner],
                             },
-                            span,
+                            push_span,
                         )
                     } else {
                         HirExpr::new(
                             HirExprKind::MethodCall {
-                                receiver: Box::new(HirExpr::new(
-                                    HirExprKind::Local {
-                                        name: arr_name.clone(),
-                                    },
-                                    span,
-                                )),
+                                receiver,
                                 method: "push".to_string(),
                                 args: vec![el],
                             },
-                            span,
+                            push_span,
                         )
                     };
-                    stmts.push(HirStmt::new(HirStmtKind::Expr(call), span));
+                    stmts.push(HirStmt::new(HirStmtKind::Expr(call), push_span));
                 }
-                let tail = HirExpr::new(HirExprKind::Local { name: arr_name }, span);
+                let tail_span = synth(&mut seq);
+                let tail = HirExpr::new(HirExprKind::Local { name: arr_name }, tail_span);
                 let mut out = HirExpr::new(
                     HirExprKind::Block {
                         stmts,

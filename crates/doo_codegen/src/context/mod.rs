@@ -326,14 +326,22 @@ impl<'ctx> CodegenContext<'ctx> {
             // lives on the heap, the value IS the pointer. Function
             // params, returns, and FieldGet/FieldSet all use ptr
             // consistently; mutations through the pointer persist to
-            // the caller (mut self semantics). Every other type keeps
-            // the uniform i64 default.
-            let is_struct = self
+            // the caller (mut self semantics). Function values
+            // (closures) are pointers to the { fn_ptr, env_ptr }
+            // closure struct ClosureCreate emits — one representation
+            // across params, returns, fields, and ClosureCall. Every
+            // other type keeps the uniform i64 default.
+            let is_ptr_like = self
                 .type_registry
                 .get(type_id)
-                .map(|info| matches!(info.kind, TypeKind::Struct { .. }))
+                .map(|info| {
+                    matches!(
+                        info.kind,
+                        TypeKind::Struct { .. } | TypeKind::Function { .. }
+                    )
+                })
                 .unwrap_or(false);
-            if is_struct {
+            if is_ptr_like {
                 self.context.ptr_type(AddressSpace::default()).into()
             } else {
                 self.context.i64_type().into()

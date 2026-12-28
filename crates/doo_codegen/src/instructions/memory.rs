@@ -1188,7 +1188,7 @@ pub(crate) fn emit_drop_legacy<'ctx>(ctx: &mut CodegenContext<'ctx>, var_name: &
                 .iter()
                 .map(|f| (f.name.resolve().to_string(), f.type_id))
                 .collect();
-            drop_struct(ctx, ptr, &struct_name, &field_pairs);
+            drop_struct_box(ctx, ptr, type_id, &struct_name, &field_pairs);
         }
 
         Some(TypeKind::Array { element }) => {
@@ -1215,8 +1215,22 @@ pub(crate) fn emit_drop_legacy<'ctx>(ctx: &mut CodegenContext<'ctx>, var_name: &
 pub fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, name: &str) {
     if let Some(ty) = ctx.get_variable_type(name) {
         if let Some(kind) = ctx.get_type_kind(ty) {
-            if let TypeKind::Array { element } = &kind {
-                let elem_name = ctx.type_registry.display_name(*element);
+            // Both representations of the std collection — the builtin
+            // [T] kind and specializations of the Array<T> generic
+            // struct (method-return bindings) — drop through the std
+            // drop specialization for the element type.
+            let element = match &kind {
+                TypeKind::Array { element } => Some(*element),
+                TypeKind::Struct { .. } => match ctx.type_registry.struct_type_args(ty) {
+                    Some((origin, args)) if origin == doo_core::constants::STD_ARRAY_TYPE => {
+                        args.first().copied()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(element) = element {
+                let elem_name = ctx.type_registry.display_name(element);
                 let fn_name = doo_core::constants::mangle_specialization(
                     &doo_core::constants::mangle_method(
                         doo_core::constants::STD_ARRAY_TYPE,
@@ -1319,6 +1333,29 @@ fn drop_string<'ctx>(ctx: &mut CodegenContext<'ctx>, ptr: inkwell::values::Point
     drop_pointer(ctx, ptr);
 }
 
+/// Drop one struct box: the user `drop` method when the type
+/// declares one (which replaces the generic field glue — the std
+/// convention), else the compiler-generated field drops — then the
+/// box release in both cases. One malloc, one free.
+fn drop_struct_box<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    box_ptr: inkwell::values::PointerValue<'ctx>,
+    ty: Option<doo_core::types::TypeId>,
+    struct_name: &str,
+    fields: &[(String, doo_core::types::TypeId)],
+) {
+    if let Some(ty) = ty {
+        if let Some(fn_name) = struct_drop_fn_name(ctx, ty, struct_name) {
+            if let Some(f) = ctx.module.get_function(&fn_name) {
+                let _ = ctx.builder.build_call(f, &[box_ptr.into()], "drop_struct_user");
+                drop_pointer(ctx, box_ptr);
+                return;
+            }
+        }
+    }
+    drop_struct(ctx, box_ptr, struct_name, fields);
+}
+
 /// Drop a struct by dropping each field, then freeing the struct memory.
 fn drop_struct<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
@@ -1415,17 +1452,43 @@ fn drop_struct<'ctx>(
                             // No cleanup for strings - they point to static memory
                         }
                         Some(TypeKind::Struct { def }) => {
-                            let nested_name = def.name.resolve().to_string();
-                            // Extract just name and type for nested drop_struct
-                            let nested_pairs: Vec<_> = def
-                                .fields
-                                .iter()
-                                .map(|f| (f.name.resolve().to_string(), f.type_id))
-                                .collect();
-                            drop_struct(ctx, field_ptr_val, &nested_name, &nested_pairs);
+                            // Specializations of the std Array generic
+                            // struct are the [T] collection: drop through
+                            // the std specialization, not the generic
+                            // field recursion.
+                            let std_array_elem = ctx
+                                .type_registry
+                                .struct_type_args(*field_type_id)
+                                .and_then(|(origin, args)| {
+                                    if origin == doo_core::constants::STD_ARRAY_TYPE {
+                                        args.first().copied()
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(elem) = std_array_elem {
+                                drop_std_array_at(ctx, field_ptr_val, elem);
+                            } else {
+                                let nested_name = def.name.resolve().to_string();
+                                // Extract just name and type for nested drop_struct
+                                let nested_pairs: Vec<_> = def
+                                    .fields
+                                    .iter()
+                                    .map(|f| (f.name.resolve().to_string(), f.type_id))
+                                    .collect();
+                                drop_struct_box(
+                                    ctx,
+                                    field_ptr_val,
+                                    Some(*field_type_id),
+                                    &nested_name,
+                                    &nested_pairs,
+                                );
+                            }
                         }
                         Some(TypeKind::Array { element }) => {
-                            drop_array(ctx, field_ptr_val, element);
+                            // std [T] field: run the std drop specialization
+                            // (the builtin layout differs from std Array).
+                            drop_std_array_at(ctx, field_ptr_val, element);
                         }
                         Some(TypeKind::Map { key, value }) => {
                             drop_map(ctx, field_ptr_val, key, value);
@@ -1810,7 +1873,12 @@ fn drop_map<'ctx>(
                 } {
                     if let Ok(key_val) = ctx.builder.build_load(ptr_type, key_ptr, "key_val") {
                         if key_val.is_pointer_value() {
-                            drop_by_type_kind(ctx, key_val.into_pointer_value(), &key_kind);
+                            drop_by_type_kind(
+                                ctx,
+                                key_val.into_pointer_value(),
+                                &key_kind,
+                                Some(key_type),
+                            );
                         }
                     }
                 }
@@ -1828,7 +1896,12 @@ fn drop_map<'ctx>(
                 } {
                     if let Ok(val_val) = ctx.builder.build_load(ptr_type, val_ptr, "val_val") {
                         if val_val.is_pointer_value() {
-                            drop_by_type_kind(ctx, val_val.into_pointer_value(), &value_kind);
+                            drop_by_type_kind(
+                                ctx,
+                                val_val.into_pointer_value(),
+                                &value_kind,
+                                Some(value_type),
+                            );
                         }
                     }
                 }
@@ -1908,6 +1981,7 @@ fn drop_by_type_kind<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     ptr: inkwell::values::PointerValue<'ctx>,
     kind: &Option<TypeKind>,
+    ty: Option<doo_core::types::TypeId>,
 ) {
     match kind {
         Some(TypeKind::Str) => drop_string(ctx, ptr),
@@ -1918,7 +1992,7 @@ fn drop_by_type_kind<'ctx>(
                 .iter()
                 .map(|f| (f.name.resolve().to_string(), f.type_id))
                 .collect();
-            drop_struct(ctx, ptr, &sname, &pairs);
+            drop_struct_box(ctx, ptr, ty, &sname, &pairs);
         }
         Some(TypeKind::Array { element }) => drop_array(ctx, ptr, *element),
         Some(TypeKind::Map { key, value }) => drop_map(ctx, ptr, *key, *value),
@@ -2013,7 +2087,12 @@ fn drop_optional<'ctx>(
                     if let Ok(inner_val) = ctx.builder.build_load(ptr_type, inner_ptr, "inner_val")
                     {
                         if inner_val.is_pointer_value() {
-                            drop_by_type_kind(ctx, inner_val.into_pointer_value(), &inner_kind);
+                            drop_by_type_kind(
+                                ctx,
+                                inner_val.into_pointer_value(),
+                                &inner_kind,
+                                Some(inner_type),
+                            );
                         }
                     }
                 }
@@ -2083,6 +2162,45 @@ pub(crate) fn emit_drop_range_glue<'ctx>(
     Some(())
 }
 
+/// Run the std Array drop specialization on a raw Array box pointer.
+/// No-op when the specialization is not in the module (the element type
+/// never appeared in the program).
+fn drop_std_array_at<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    arr: inkwell::values::PointerValue<'ctx>,
+    element: doo_core::types::TypeId,
+) {
+    let elem_name = ctx.type_registry.display_name(element);
+    let fn_name = doo_core::constants::mangle_specialization(
+        &doo_core::constants::mangle_method(doo_core::constants::STD_ARRAY_TYPE, "drop"),
+        &[elem_name],
+    );
+    if let Some(f) = ctx.module.get_function(&fn_name) {
+        let _ = ctx.builder.build_call(f, &[arr.into()], "drop_std_array");
+    }
+}
+
+/// Mangled drop-method name for a struct type. Generic-struct
+/// specializations (e.g. Array__Int) resolve to the specialized method
+/// name (_method_Origin_drop__Args), plain structs to _method_{Name}_drop.
+fn struct_drop_fn_name(
+    ctx: &CodegenContext<'_>,
+    ty: doo_core::types::TypeId,
+    struct_name: &str,
+) -> Option<String> {
+    if let Some((origin, args)) = ctx.type_registry.struct_type_args(ty) {
+        let arg_names: Vec<String> = args
+            .iter()
+            .map(|a| ctx.type_registry.display_name(*a))
+            .collect();
+        return Some(doo_core::constants::mangle_specialization(
+            &doo_core::constants::mangle_method(&origin, "drop"),
+            &arg_names,
+        ));
+    }
+    Some(doo_core::constants::mangle_method(struct_name, "drop"))
+}
+
 pub(crate) fn emit_drop_at<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     ptr: inkwell::values::PointerValue<'ctx>,
@@ -2110,39 +2228,31 @@ pub(crate) fn emit_drop_at<'ctx>(
         | TypeKind::Never => {}
 
         TypeKind::Str => {
-            let free_fn = ctx
-                .module
-                .get_function(doo_core::constants::ffi_names::DOO_FREE)
-                .or_else(|| {
-                    ctx.module
-                        .get_function(doo_core::constants::ffi_names::FREE)
-                })
-                .unwrap_or_else(|| {
-                    let fn_ty = ctx
-                        .context
-                        .void_type()
-                        .fn_type(&[ctx.ptr_type().into()], false);
-                    ctx.module
-                        .add_function(doo_core::constants::ffi_names::DOO_FREE, fn_ty, None)
-                });
-            let _ = ctx.builder.build_call(free_fn, &[ptr.into()], "drop_str");
+            // Strings point to static or borrowed memory — no cleanup,
+            // consistent with local Str drops.
         }
 
         TypeKind::Array { element } => {
-            let elem_name = ctx.type_registry.display_name(*element);
-            let fn_name = doo_core::constants::mangle_specialization(
-                &doo_core::constants::mangle_method(doo_core::constants::STD_ARRAY_TYPE, "drop"),
-                &[elem_name],
-            );
-            if let Some(f) = ctx.module.get_function(&fn_name) {
-                let _ = ctx.builder.build_call(f, &[ptr.into()], "drop_arr_elem");
+            // The element slot holds the nested Array box pointer: load
+            // it, then run the std drop specialization.
+            if let Ok(elem_val) = ctx.builder.build_load(ctx.ptr_type(), ptr, "dr_arr") {
+                drop_std_array_at(ctx, elem_val.into_pointer_value(), *element);
             }
         }
 
         TypeKind::Struct { def } => {
-            let fn_name = doo_core::constants::mangle_method(def.name.resolve(), "drop");
-            if let Some(f) = ctx.module.get_function(&fn_name) {
-                let _ = ctx.builder.build_call(f, &[ptr.into()], "drop_struct");
+            // The element slot holds the boxed struct pointer: load
+            // it, then run the user drop method if present (which
+            // replaces the generic field glue), else the generic
+            // field drop — either way the box is released.
+            if let Ok(elem_val) = ctx.builder.build_load(ctx.ptr_type(), ptr, "dr_struct") {
+                let box_ptr = elem_val.into_pointer_value();
+                let fields: Vec<(String, doo_core::types::TypeId)> = def
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.resolve().to_string(), f.type_id))
+                    .collect();
+                drop_struct_box(ctx, box_ptr, Some(ty), def.name.resolve(), &fields);
             }
         }
         _ => {}

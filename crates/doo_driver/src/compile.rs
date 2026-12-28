@@ -424,6 +424,21 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
         mono.monomorphize(&mut hir);
     }
 
+    // Phase 4.55: Destructor surface. Methods carry the mangled
+    // `_method_{Struct}_{name}` form; a `drop` method opts the struct
+    // out of Copy (Rust: Drop and Copy are mutually exclusive), which
+    // the ownership analysis reads through the registry. Specialized
+    // instances keep the `__Args` suffix, so they never match.
+    for item in &hir.items {
+        if let doo_hir::HirItem::Function(f) = item {
+            if let Some(rest) = f.name.strip_prefix(doo_core::constants::METHOD_NAME_PREFIX) {
+                if let Some(struct_name) = rest.strip_suffix("_drop") {
+                    session.type_registry.mark_has_drop_method(struct_name);
+                }
+            }
+        }
+    }
+
     // Phase 4.6: Closure Type Inference
     // Infer closure parameter/return types from function call context.
     // e.g., fn applyToAll(items: [Int], action: fn(Int) -> Int) → closure (x) => x*2
@@ -690,6 +705,11 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     // Phase 9: Optimize
     let t = Instant::now();
     doo_debug!("DEBUG", "Starting LLVM optimization...");
+    if std::env::var("DOO_DUMP_PREOPT_IR").is_ok() {
+        let s = module.print_to_string();
+        let _ = std::fs::write("preopt.ll", s.to_str().unwrap_or(""));
+        std::mem::forget(s);
+    }
     optimize_module(&module, OptLevel::O3);
     doo_debug!("DEBUG", "LLVM optimization complete");
 
@@ -1647,18 +1667,22 @@ fn link_unix(
     ffi_libs: &HashSet<String>,
     search_paths: &[PathBuf],
 ) -> Result<PathBuf, String> {
-    // Check for clang
-    if Command::new("clang").arg("--version").output().is_err() {
-        return Err("Clang not found. Install with:\n\
-            - Ubuntu/Debian: sudo apt install clang\n\
-            - Fedora: sudo dnf install clang\n\
-            - macOS: xcode-select --install"
-            .to_string());
-    }
+    // Linker driver: prefer clang, fall back to the system C compiler.
+    // Both drive the same system linker and accept the flags below.
+    let linker = ["clang", "cc", "gcc"]
+        .into_iter()
+        .find(|prog| Command::new(prog).arg("--version").output().is_ok())
+        .ok_or_else(|| {
+            "No C linker driver found. Install with:\n\
+             - Ubuntu/Debian: sudo apt install clang\n\
+             - Fedora: sudo dnf install clang\n\
+             - macOS: xcode-select --install"
+                .to_string()
+        })?;
 
     let exe_path = PathBuf::from(&opts.output_name);
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = Command::new(&linker);
     cmd.arg(obj_file).arg("-o").arg(&exe_path).arg("-lm");
 
     // Enable per-function/data section GC — critical for static linking performance.

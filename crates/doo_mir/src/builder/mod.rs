@@ -634,6 +634,12 @@ impl<'a> MirBuilder<'a> {
         self.temp_counter = 0;
         self.block_counter = 0;
         self.container_kinds.clear();
+        // Temps are named from a per-function counter (`_t0`, `_t1`, ...)
+        // that restarts at zero here, so the previous function's temp types
+        // MUST NOT survive — otherwise an untyped temp (e.g. a witness
+        // intrinsic's result) can inherit a stale type from a same-named
+        // temp of an earlier function and be laid out as a pointer.
+        self.temp_types.clear();
 
         let mut func = MirFunction::new(sym(&hir.name));
         func.params = hir
@@ -644,7 +650,14 @@ impl<'a> MirBuilder<'a> {
                 type_id: p.type_id.unwrap_or(builtin::ANY),
             })
             .collect();
-        func.return_type = hir.return_type;
+        // `-> Void` lowers to the VOID TypeId, while the pipeline's void
+        // conventions — void LLVM signatures, implicit returns, the
+        // void-function body ending — key on None. Normalize once, here,
+        // at the single HIR→MIR boundary.
+        func.return_type = match hir.return_type {
+            Some(t) if t == builtin::VOID => None,
+            other => other,
+        };
         func.error_type = hir.error_type;
         func.is_async = hir.is_async;
 
@@ -683,9 +696,13 @@ impl<'a> MirBuilder<'a> {
             }
         }
 
-        // Build statements, treating the last expression statement specially for implicit returns
-        // in functions that have a return type
-        let has_return_type = hir.return_type.is_some();
+        // Normalize the return type for the void conventions (see the
+        // comment where func.return_type is set).
+        let return_type = match hir.return_type {
+            Some(t) if t == builtin::VOID => None,
+            other => other,
+        };
+        let has_return_type = return_type.is_some();
         let stmt_count = hir.body.len();
 
         for (idx, stmt) in hir.body.iter().enumerate() {

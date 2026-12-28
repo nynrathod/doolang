@@ -705,6 +705,8 @@ pub enum MirInstrKind {
         value_types: Vec<TypeId>,
         /// When false, no space separator between values (used for string interpolation)
         separator: bool,
+        /// println: emit a trailing newline after the values.
+        newline: bool,
     },
 
     // ========================================================================
@@ -860,11 +862,7 @@ impl MirInstr {
             MirInstrKind::UnwrapOk { value, .. } => vec![value],
             MirInstrKind::UnwrapErr { value, .. } => vec![value],
             MirInstrKind::Cast { value, .. } => vec![value],
-            MirInstrKind::Print {
-                values,
-                value_types: _,
-                separator: _,
-            } => values.iter().collect(),
+            MirInstrKind::Print { values, .. } => values.iter().collect(),
             MirInstrKind::TypeOf { value, .. } => vec![value],
             MirInstrKind::InterfaceConstruct { value, .. } => vec![value],
             MirInstrKind::Panic { message } => vec![message],
@@ -884,6 +882,56 @@ impl MirInstr {
     }
 
     /// Get destination (defined value) if any
+    pub fn kind_name(&self) -> &'static str {
+        match &self.kind {
+            MirInstrKind::Move { .. } => "Move",
+            MirInstrKind::Copy { .. } => "Copy",
+            MirInstrKind::Clone { .. } => "Clone",
+            MirInstrKind::Drop { .. } => "Drop",
+            MirInstrKind::Borrow { .. } => "Borrow",
+            MirInstrKind::Assign { .. } => "Assign",
+            MirInstrKind::BinaryOp { .. } => "BinaryOp",
+            MirInstrKind::UnaryOp { .. } => "UnaryOp",
+            MirInstrKind::MapCreate { .. } => "MapCreate",
+            MirInstrKind::MapGet { .. } => "MapGet",
+            MirInstrKind::MapSet { .. } => "MapSet",
+            MirInstrKind::MapHas { .. } => "MapHas",
+            MirInstrKind::StructCreate { .. } => "StructCreate",
+            MirInstrKind::FieldGet { .. } => "FieldGet",
+            MirInstrKind::FieldSet { .. } => "FieldSet",
+            MirInstrKind::EnumCreate { .. } => "EnumCreate",
+            MirInstrKind::EnumTag { .. } => "EnumTag",
+            MirInstrKind::EnumGetTag { .. } => "EnumGetTag",
+            MirInstrKind::EnumTagEquals { .. } => "EnumTagEquals",
+            MirInstrKind::EnumPayload { .. } => "EnumPayload",
+            MirInstrKind::EnumGetPayload { .. } => "EnumGetPayload",
+            MirInstrKind::TupleCreate { .. } => "TupleCreate",
+            MirInstrKind::TupleGet { .. } => "TupleGet",
+            MirInstrKind::Call { .. } => "Call",
+            MirInstrKind::MethodCall { .. } => "MethodCall",
+            MirInstrKind::FfiCall { .. } => "FfiCall",
+            MirInstrKind::ClosureCreate { .. } => "ClosureCreate",
+            MirInstrKind::ClosureCall { .. } => "ClosureCall",
+            MirInstrKind::WrapOk { .. } => "WrapOk",
+            MirInstrKind::WrapErr { .. } => "WrapErr",
+            MirInstrKind::IsOk { .. } => "IsOk",
+            MirInstrKind::UnwrapOk { .. } => "UnwrapOk",
+            MirInstrKind::UnwrapErr { .. } => "UnwrapErr",
+            MirInstrKind::ManualErrorExtract { .. } => "ManualErrorExtract",
+            MirInstrKind::Cast { .. } => "Cast",
+            MirInstrKind::Print { .. } => "Print",
+            MirInstrKind::TypeOf { .. } => "TypeOf",
+            MirInstrKind::InterfaceConstruct { .. } => "InterfaceConstruct",
+            MirInstrKind::Panic { .. } => "Panic",
+            MirInstrKind::Sleep { .. } => "Sleep",
+            MirInstrKind::Await { .. } => "Await",
+            MirInstrKind::Spawn { .. } => "Spawn",
+            MirInstrKind::ScopeCreate { .. } => "ScopeCreate",
+            MirInstrKind::ScopeSpawn { .. } => "ScopeSpawn",
+            MirInstrKind::ScopeWait { .. } => "ScopeWait",
+        }
+    }
+
     pub fn destination(&self) -> Option<&Sym> {
         match &self.kind {
             MirInstrKind::Move { dest, .. }

@@ -54,6 +54,8 @@ impl<'ctx> InstructionDispatcher<'ctx> {
                 Box::new(maps::MapHandler),
                 Box::new(composites::CompositeHandler),
                 Box::new(calls::CallHandler),
+                Box::new(calls::FfiCallHandler),
+                Box::new(calls::PrintHandler),
                 Box::new(calls::MethodCallHandler),
                 Box::new(enums::EnumHandler),
                 Box::new(closures::ClosureHandler),
@@ -68,16 +70,14 @@ impl<'ctx> InstructionDispatcher<'ctx> {
         ctx: &mut CodegenContext<'ctx>,
         instr: &MirInstr,
     ) -> Option<BasicValueEnum<'ctx>> {
-        doo_debug!("codegen-dispatch", "instruction {:?}", instr.kind);
-
-        for (idx, handler) in self.handlers.iter().enumerate() {
+                for (idx, handler) in self.handlers.iter().enumerate() {
             if handler.handles(instr) {
                 let result = handler.emit(ctx, instr);
                 return result;
             }
         }
 
-        doo_debug!("codegen-dispatch", "no handler for {:?}", instr.kind);
+        eprintln!("NO HANDLER: {:?}", std::mem::discriminant(&instr.kind));
         None
     }
 }

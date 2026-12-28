@@ -5,7 +5,7 @@
 
 use crate::symbol::Symbol;
 use crate::types::composite::{EnumDef, FunctionSig, InterfaceDef, StructDef};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -180,6 +180,8 @@ pub struct TypeRegistry {
     /// Generic struct → declared type-parameter names in order. Needed to
     /// map positional type arguments (`Array<Int>`) to parameter names.
     generic_struct_params: FxHashMap<TypeId, Vec<String>>,
+    /// Structs that declare a `drop` method (see `mark_has_drop_method`).
+    drop_method_structs: FxHashSet<String>,
 }
 
 impl TypeRegistry {
@@ -190,6 +192,7 @@ impl TypeRegistry {
             next_id: TypeId(100), // 0-99 reserved for builtins
             struct_type_args: FxHashMap::default(),
             generic_struct_params: FxHashMap::default(),
+            drop_method_structs: FxHashSet::default(),
         };
 
         registry.register_builtins();
@@ -558,6 +561,17 @@ impl TypeRegistry {
             // substituted from this scope.
             _ => tid,
         }
+    }
+
+    /// Structs that declare a `drop` method. A destructor opts a type
+    /// out of Copy (Rust: `Drop` and `Copy` are mutually exclusive) —
+    /// the ownership analysis reads this set through `has_drop_method`.
+    pub fn mark_has_drop_method(&mut self, struct_name: &str) {
+        self.drop_method_structs.insert(struct_name.to_string());
+    }
+
+    pub fn has_drop_method(&self, struct_name: &str) -> bool {
+        self.drop_method_structs.contains(struct_name)
     }
 
     /// Get type info by ID.

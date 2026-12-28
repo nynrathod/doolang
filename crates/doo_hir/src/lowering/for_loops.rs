@@ -255,7 +255,10 @@ impl Lower {
                             HirExprKind::Local {
                                 name: internal_arr.clone(),
                             },
-                            span,
+                            doo_core::Span {
+                                start: span.start.saturating_add(1),
+                                end: span.start.saturating_add(2),
+                            },
                         )),
                         index: Box::new(HirExpr::new(
                             HirExprKind::Local {
@@ -355,7 +358,10 @@ impl Lower {
                             HirExprKind::Local {
                                 name: internal_arr.clone(),
                             },
-                            span,
+                            doo_core::Span {
+                                start: span.start,
+                                end: span.start.saturating_add(1),
+                            },
                         )),
                         method: "len".to_string(),
                         args: vec![],
@@ -876,21 +882,26 @@ impl Lower {
         }
 
         // Prepend element extraction: let x = __arr[__idx]
-        // Create array reference with proper type
+        // Create array reference with proper type. The index use of
+        // __arr orders AFTER the length read (see arr_ref_for_len).
+        let idx_use_span = doo_core::Span {
+            start: span.start.saturating_add(1),
+            end: span.start.saturating_add(2),
+        };
         let arr_ref = if let Some(t) = arr_type {
             HirExpr::with_type(
                 HirExprKind::Local {
                     name: internal_arr.clone(),
                 },
                 t,
-                span,
+                idx_use_span,
             )
         } else {
             HirExpr::new(
                 HirExprKind::Local {
                     name: internal_arr.clone(),
                 },
-                span,
+                idx_use_span,
             )
         };
 
@@ -1012,20 +1023,28 @@ impl Lower {
         // Pre-compute array length to keep the loop condition pure (integer
         // comparison only). This prevents LLVM O3 from merging array-clone
         // code into the loop header and subsequently removing the exit branch.
+        // The length read must order BEFORE the per-iteration index read
+        // in liveness (uses are ordered by span), or the loop's first
+        // __arr use is treated as a move and later uses as
+        // use-after-move. Synthetic spans derived from the loop span.
+        let len_use_span = doo_core::Span {
+            start: span.start,
+            end: span.start.saturating_add(1),
+        };
         let arr_ref_for_len = if let Some(t) = arr_type {
             HirExpr::with_type(
                 HirExprKind::Local {
                     name: internal_arr.clone(),
                 },
                 t,
-                span,
+                len_use_span,
             )
         } else {
             HirExpr::new(
                 HirExprKind::Local {
                     name: internal_arr.clone(),
                 },
-                span,
+                len_use_span,
             )
         };
 

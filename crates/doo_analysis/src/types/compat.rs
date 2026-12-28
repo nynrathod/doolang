@@ -22,6 +22,30 @@ impl<'a> TypeCompat<'a> {
     }
 }
 
+/// Element type of a std Array family member: the builtin [T] kind,
+/// a specialization of the Array generic struct (Array__Int), or the
+/// unspecialized generic itself (None — any element). Non-members
+/// return Option::None at the outer level.
+fn std_array_family_element(tid: TypeId, registry: &TypeRegistry) -> Option<Option<TypeId>> {
+    let info = registry.get(tid)?;
+    match &info.kind {
+        TypeKind::Array { element } => Some(Some(*element)),
+        TypeKind::Struct { def } => {
+            if let Some((origin, args)) = registry.struct_type_args(tid) {
+                if origin == doo_core::constants::STD_ARRAY_TYPE {
+                    return Some(args.first().copied());
+                }
+                return None;
+            }
+            if def.name.resolve() == doo_core::constants::STD_ARRAY_TYPE {
+                return Some(None);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Check if two types are compatible.
 ///
 /// Same primitive → compatible. Same named type → compatible.
@@ -77,6 +101,21 @@ pub fn types_compatible(a: TypeId, b: TypeId, registry: &TypeRegistry) -> bool {
         return types_compatible(*elem_a, *elem_b, registry);
     }
 
+    // The std Array collection appears as the builtin [T] kind, the
+    // generic Array struct (static constructors), and its
+    // specializations (Array__Int). Monomorphization bridges them
+    // for inference; compatibility bridges them here.
+    if let (Some(elem_a), Some(elem_b)) = (
+        std_array_family_element(a, registry),
+        std_array_family_element(b, registry),
+    ) {
+        return match (elem_a, elem_b) {
+            (Some(ea), Some(eb)) => types_compatible(ea, eb, registry),
+            // The unspecialized generic side accepts any element type.
+            _ => true,
+        };
+    }
+
     // Map
     if let (
         TypeKind::Map {
@@ -121,11 +160,41 @@ pub fn types_compatible(a: TypeId, b: TypeId, registry: &TypeRegistry) -> bool {
         return params_ok && ret_ok;
     }
 
-    // Struct/Enum: same name
+    // Struct/Enum: same name, or a generic struct and one of its
+    // specializations (Box vs Box__Int — same origin).
     if let (TypeKind::Struct { def: def_a }, TypeKind::Struct { def: def_b }) =
         (&a_info.kind, &b_info.kind)
     {
-        return def_a.name == def_b.name;
+        if def_a.name == def_b.name {
+            return true;
+        }
+        let origin_a = registry.struct_type_args(a).map(|(o, _)| o);
+        let origin_b = registry.struct_type_args(b).map(|(o, _)| o);
+        let name_a = def_a.name.resolve().to_string();
+        let name_b = def_b.name.resolve().to_string();
+        if origin_a.as_deref() == Some(name_b.as_str())
+            || origin_b.as_deref() == Some(name_a.as_str())
+        {
+            return true;
+        }
+        if let (Some(oa), Some(ob)) = (origin_a, origin_b) {
+            if oa == ob {
+                // Two specializations of one generic: compare the type
+                // arguments (ANY matches anything).
+                let args_a = registry.struct_type_args(a).map(|(_, v)| v);
+                let args_b = registry.struct_type_args(b).map(|(_, v)| v);
+                if let (Some(va), Some(vb)) = (args_a, args_b) {
+                    if va.len() == vb.len() {
+                        return va
+                            .iter()
+                            .zip(vb.iter())
+                            .all(|(x, y)| types_compatible(*x, *y, registry));
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
     }
     if let (TypeKind::Enum { def: def_a }, TypeKind::Enum { def: def_b }) =
         (&a_info.kind, &b_info.kind)

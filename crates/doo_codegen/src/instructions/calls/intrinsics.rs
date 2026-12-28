@@ -57,7 +57,18 @@ fn int_val<'ctx>(
     args: &[MirOperand],
     i: usize,
 ) -> Option<inkwell::values::IntValue<'ctx>> {
-    Some(operand_to_value(ctx, args.get(i)?)?.into_int_value())
+    let v = operand_to_value(ctx, args.get(i)?)?;
+    // An address may arrive as a raw word or as a typed pointer
+    // (locals' storage classes depend on inference); accept both.
+    if v.is_int_value() {
+        Some(v.into_int_value())
+    } else if v.is_pointer_value() {
+        ctx.builder
+            .build_ptr_to_int(v.into_pointer_value(), ctx.i64_type(), "iv_addr")
+            .ok()
+    } else {
+        None
+    }
 }
 
 fn dummy<'ctx>(ctx: &mut CodegenContext<'ctx>) -> BasicValueEnum<'ctx> {
@@ -263,12 +274,9 @@ fn emit_copy_bytes<'ctx>(
     let dst = to_ptr(ctx, dst_val, "cb_dst")?;
 
     let bytes = int_val(ctx, args, 2)?;
+    let mc = memcpy_fn(ctx);
     ctx.builder
-        .build_call(
-            memcpy_fn(ctx),
-            &[dst.into(), src.into(), bytes.into()],
-            "cb_call",
-        )
+        .build_call(mc, &[dst.into(), src.into(), bytes.into()], "cb_call")
         .ok()?;
     Some(dummy(ctx))
 }
@@ -386,7 +394,8 @@ fn emit_clone_range<'ctx>(
     let count = int_val(ctx, args, 3)?;
     crate::instructions::memory::emit_clone_range_glue(ctx, ty, src, dst, count)?;
     if let Some(d) = dest {
-        ctx.set_temp(&resolve(*d), dummy(ctx));
+        let val = dummy(ctx);
+        ctx.set_temp(&resolve(*d), val);
     }
     Some(dummy(ctx))
 }

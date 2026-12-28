@@ -218,6 +218,26 @@ fn is_copy_recursive(ty: TypeId, registry: &TypeRegistry, visited: &mut FxHashSe
             .all(|e| is_copy_recursive(*e, registry, visited)),
 
         TypeKind::Struct { def } => {
+            // Specializations of the std Array generic struct are the
+            // [T] collection — heap-owning even though every field is a
+            // plain Int (the buffer address hides in `data: Int`). The
+            // registry records the generic origin; arrays are never
+            // Copy, matching TypeKind::Array.
+            if let Some((origin, _)) = registry.struct_type_args(ty) {
+                if origin == doo_core::constants::STD_ARRAY_TYPE {
+                    return false;
+                }
+                // A generic struct whose template declares `drop` is
+                // !Copy in every specialization.
+                if registry.has_drop_method(&origin) {
+                    return false;
+                }
+            }
+            // A struct that declares a `drop` method is never Copy —
+            // Rust's rule: Drop and Copy are mutually exclusive.
+            if registry.has_drop_method(def.name.resolve()) {
+                return false;
+            }
             visited.insert(ty);
             let result = def
                 .fields
@@ -823,9 +843,28 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
             ThirExprKind::Unary { expr, .. } => self.analyze_expr(expr, false),
             ThirExprKind::Call { func, args } => {
                 self.analyze_expr(func, false);
-                // Args: borrowing unless last use. Locked per-parameter
-                // conventions (6.1) arrive with the borrow phase.
-                for a in args {
+                // Method spec-calls carry the receiver as the first
+                // argument. The receiver is ALWAYS a borrow — mutating
+                // methods must reach the original (push/insert/extend
+                // write-back depends on it), and the CALLER keeps
+                // ownership so its drop glue can run. Without this,
+                // liveness would move the receiver at its last use and
+                // the value would leak (the callee never drops params).
+                let receiver_is_arg = match &func.kind {
+                    ThirExprKind::Var(fname) => {
+                        fname.starts_with(doo_core::constants::METHOD_NAME_PREFIX)
+                    }
+                    _ => false,
+                };
+                for (i, a) in args.iter().enumerate() {
+                    if i == 0 && receiver_is_arg {
+                        if let ThirExprKind::Var(name) = &a.kind {
+                            if !self.non_movable.contains(name) {
+                                self.receiver_use(name, a.span);
+                                continue;
+                            }
+                        }
+                    }
                     self.analyze_expr(a, false);
                 }
             }
@@ -951,6 +990,34 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
     }
 
     // ================= The algorithm (Part III §4) =================
+
+    /// Receiver use of a method spec-call: ALWAYS a borrow (the
+    /// caller keeps ownership so its drop glue runs), with the same
+    /// Copy and use-after-move checks `decide_use` applies — a moved
+    /// receiver is still an error.
+    fn receiver_use(&mut self, name: &str, use_span: Span) {
+        // Copy receivers: bitwise copy, source stays valid.
+        let ty = self.results.var_type(name);
+        if ty.map(|t| is_copy(t, self.registry)).unwrap_or(false) {
+            self.results.record(name, use_span, OwnershipDecision::Copy);
+            return;
+        }
+
+        // Use-after-move: the source was already consumed elsewhere.
+        if let Some(move_span) = self.results.move_span(name) {
+            self.errors.push(OwnershipError::new(
+                format!(
+                    "use after move: '{}' was moved (span {}..{}) and is no longer valid — clone it explicitly, or restructure so the move is the last use",
+                    name, move_span.start, move_span.end
+                ),
+                use_span,
+            ));
+            self.results.record(name, use_span, OwnershipDecision::Borrow);
+            return;
+        }
+
+        self.results.record(name, use_span, OwnershipDecision::Borrow);
+    }
 
     fn decide_use(&mut self, name: &str, use_span: Span, consuming: bool) {
         // Program-level names (functions, statics, consts) never move.
