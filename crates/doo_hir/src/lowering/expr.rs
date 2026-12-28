@@ -323,18 +323,132 @@ impl Lower {
                 field: field.clone(),
             },
 
-            ExprKind::Index { object, index } => HirExprKind::Index {
-                object: Box::new(self.lower_expr_typed(object, registry)),
-                index: Box::new(self.lower_expr_typed(index, registry)),
-            },
-
-            ExprKind::ArrayLit(elements) => HirExprKind::Array(
-                elements
+            ExprKind::Index { object, index } => {
+                let recv = self.lower_expr_typed(object, registry);
+                let idx = self.lower_expr_typed(index, registry);
+                let elem = recv.type_id.and_then(|t| {
+                    registry.get(t).and_then(|info| {
+                        if let TypeKind::Array { element } = &info.kind {
+                            Some(*element)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(elem) = elem {
+                    let mut out = HirExpr::new(
+                        HirExprKind::Call {
+                            func: Box::new(HirExpr::new(
+                                HirExprKind::Local {
+                                    name: "IndexGet".to_string(),
+                                },
+                                expr.span,
+                            )),
+                            args: vec![recv, idx],
+                        },
+                        expr.span,
+                    );
+                    out.type_id = Some(elem);
+                    return out;
+                }
+                HirExprKind::Index {
+                    object: Box::new(recv),
+                    index: Box::new(idx),
+                }
+            }
+            ExprKind::ArrayLit(elements) => {
+                if elements.is_empty() {
+                    let mut out = HirExpr::new(
+                        HirExprKind::MethodCall {
+                            receiver: Box::new(HirExpr::new(
+                                HirExprKind::Local {
+                                    name: doo_core::constants::STD_ARRAY_TYPE.to_string(),
+                                },
+                                expr.span,
+                            )),
+                            method: "new".to_string(),
+                            args: Vec::new(),
+                        },
+                        expr.span,
+                    );
+                    out.type_id = Some(registry.register_array(builtin::ANY));
+                    return out;
+                }
+                let lowered: Vec<HirExpr> = elements
                     .iter()
                     .map(|e| self.lower_expr_typed(e, registry))
-                    .collect(),
-            ),
-
+                    .collect();
+                let elem = self.common_array_elem_type(&lowered, registry);
+                let arr_type = registry.register_array(elem);
+                self.array_literal_counter += 1;
+                let arr_name = format!("__arr{}", self.array_literal_counter);
+                let span = expr.span;
+                let new_call = HirExpr::new(
+                    HirExprKind::MethodCall {
+                        receiver: Box::new(HirExpr::new(
+                            HirExprKind::Local {
+                                name: doo_core::constants::STD_ARRAY_TYPE.to_string(),
+                            },
+                            span,
+                        )),
+                        method: "new".to_string(),
+                        args: Vec::new(),
+                    },
+                    span,
+                );
+                let mut stmts = vec![HirStmt::new(
+                    HirStmtKind::Let {
+                        name: arr_name.clone(),
+                        type_id: Some(arr_type),
+                        value: new_call,
+                        mutable: true,
+                        ownership: crate::Ownership::Owned,
+                    },
+                    span,
+                )];
+                for el in lowered {
+                    let call = if let HirExprKind::Spread(inner) = el.kind {
+                        HirExpr::new(
+                            HirExprKind::MethodCall {
+                                receiver: Box::new(HirExpr::new(
+                                    HirExprKind::Local {
+                                        name: arr_name.clone(),
+                                    },
+                                    span,
+                                )),
+                                method: "extend".to_string(),
+                                args: vec![*inner],
+                            },
+                            span,
+                        )
+                    } else {
+                        HirExpr::new(
+                            HirExprKind::MethodCall {
+                                receiver: Box::new(HirExpr::new(
+                                    HirExprKind::Local {
+                                        name: arr_name.clone(),
+                                    },
+                                    span,
+                                )),
+                                method: "push".to_string(),
+                                args: vec![el],
+                            },
+                            span,
+                        )
+                    };
+                    stmts.push(HirStmt::new(HirStmtKind::Expr(call), span));
+                }
+                let tail = HirExpr::new(HirExprKind::Local { name: arr_name }, span);
+                let mut out = HirExpr::new(
+                    HirExprKind::Block {
+                        stmts,
+                        expr: Some(Box::new(tail)),
+                    },
+                    span,
+                );
+                out.type_id = Some(arr_type);
+                return out;
+            }
             ExprKind::MapLit(entries) => HirExprKind::Map(
                 entries
                     .iter()

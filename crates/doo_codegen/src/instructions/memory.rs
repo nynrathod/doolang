@@ -814,205 +814,24 @@ pub(crate) fn clone_array<'ctx>(
     src_ptr: inkwell::values::PointerValue<'ctx>,
     element_type: doo_core::types::TypeId,
 ) -> Option<inkwell::values::PointerValue<'ctx>> {
-    use crate::layout::{alloc_with_header, copy_memory, get_array_length_from_data};
-    use doo_core::types::builtin;
-
-    let ptr_type = ctx.ptr_type();
-    let i64_type = ctx.context.i64_type();
-
-    // Handle null pointer case — needed for optional/error fields.
-    // CRITICAL: On null path, allocate a valid zero-length array instead of returning
-    // const_null(). This prevents LLVM O3 from exploiting UB on subsequent accesses.
-    let is_null = ctx.builder.build_is_null(src_ptr, "arr_is_null").ok()?;
-
-    let current_block = ctx.builder.get_insert_block()?;
-    let func = current_block.get_parent()?;
-    let clone_block = ctx.context.append_basic_block(func, "clone_array_do");
-    let merge_block = ctx.context.append_basic_block(func, "clone_array_merge");
-
-    ctx.builder
-        .build_conditional_branch(is_null, merge_block, clone_block)
-        .ok()?;
-
-    // Clone block: allocate new array and copy elements
-    ctx.builder.position_at_end(clone_block);
-
-    // Get source array length
-    let src_len = get_array_length_from_data(ctx, src_ptr)?;
-    let src_len_i32 = ctx
+    let elem_name = ctx.type_registry.display_name(element_type);
+    let fn_name = doo_core::constants::mangle_specialization(
+        &doo_core::constants::mangle_method(doo_core::constants::STD_ARRAY_TYPE, "clone"),
+        &[elem_name],
+    );
+    let fn_val = ctx.module.get_function(&fn_name).unwrap_or_else(|| {
+        let ptr_ty = ctx.ptr_type();
+        let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
+        ctx.module.add_function(&fn_name, fn_ty, None)
+    });
+    let out = ctx
         .builder
-        .build_int_truncate(src_len, ctx.context.i32_type(), "len_i32")
-        .ok()?;
-
-    // Use actual element LLVM type for correct sizing (Bool=i8, Int=i64, etc.)
-    let elem_llvm_ty = ctx.get_llvm_type(element_type);
-    let elem_size = match elem_llvm_ty {
-        inkwell::types::BasicTypeEnum::IntType(t) => t.size_of(),
-        inkwell::types::BasicTypeEnum::FloatType(t) => t.size_of(),
-        inkwell::types::BasicTypeEnum::PointerType(t) => t.size_of(),
-        inkwell::types::BasicTypeEnum::StructType(t) => t.size_of()?,
-        inkwell::types::BasicTypeEnum::ArrayType(t) => t.size_of()?,
-        inkwell::types::BasicTypeEnum::VectorType(t) => t.size_of()?,
-        _ => i64_type.const_int(8, false),
-    };
-
-    // Allocate new array with correct element type (matches source layout)
-    let dst_ptr = alloc_with_header(ctx, src_len_i32, elem_llvm_ty, "cloned_arr")?;
-
-    // Check if this is a string or struct type that needs deep cloning
-    let is_str = element_type == builtin::STR;
-    let type_kind = ctx.get_type_kind(element_type);
-
-    // Extract struct info BEFORE consuming type_kind, so we can deep-clone
-    // struct elements. Without this, clone_array does a shallow pointer copy
-    // and the original array's drop frees the structs — leaving dangling ptrs.
-    let struct_info: Option<(String, Vec<(String, doo_core::types::TypeId)>)> = match &type_kind {
-        Some(doo_core::types::TypeKind::Struct { def }) => {
-            let field_pairs: Vec<_> = def
-                .fields
-                .iter()
-                .map(|f| (f.name.resolve().to_string(), f.type_id))
-                .collect();
-            Some((def.name.resolve().to_string(), field_pairs))
-        }
-        _ => None,
-    };
-
-    let needs_deep_clone = is_str || struct_info.is_some();
-
-    if needs_deep_clone {
-        // For strings and structs, iterate and clone each element
-        // Create loop: for i = 0; i < len; i++
-        let loop_preheader = ctx.builder.get_insert_block()?;
-        let loop_body = ctx.context.append_basic_block(func, "clone_loop_body");
-        let loop_end = ctx.context.append_basic_block(func, "clone_loop_end");
-
-        // Check if length > 0
-        let has_elements = ctx
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::SGT,
-                src_len,
-                i64_type.const_zero(),
-                "has_elements",
-            )
-            .ok()?;
-        ctx.builder
-            .build_conditional_branch(has_elements, loop_body, loop_end)
-            .ok()?;
-
-        // Loop body
-        ctx.builder.position_at_end(loop_body);
-        let idx_phi = ctx.builder.build_phi(i64_type, "idx").ok()?;
-        idx_phi.add_incoming(&[(&i64_type.const_zero(), loop_preheader)]);
-        let idx = idx_phi.as_basic_value().into_int_value();
-
-        // Get source element pointer (src_ptr is data ptr, offset by idx * elem_size)
-        let src_offset = ctx
-            .builder
-            .build_int_mul(idx, elem_size, "src_offset")
-            .ok()?;
-        let src_elem_ptr = unsafe {
-            ctx.builder
-                .build_gep(ctx.context.i8_type(), src_ptr, &[src_offset], "src_elem")
-                .ok()?
-        };
-
-        // Get dest element pointer
-        let dst_offset = ctx
-            .builder
-            .build_int_mul(idx, elem_size, "dst_offset")
-            .ok()?;
-        let dst_elem_ptr = unsafe {
-            ctx.builder
-                .build_gep(ctx.context.i8_type(), dst_ptr, &[dst_offset], "dst_elem")
-                .ok()?
-        };
-
-        // Load source element and clone based on type
-        if is_str {
-            let src_val = ctx
-                .builder
-                .build_load(ptr_type, src_elem_ptr, "src_str")
-                .ok()?
-                .into_pointer_value();
-            let cloned_val = clone_string(ctx, src_val).unwrap_or(src_val);
-            ctx.builder.build_store(dst_elem_ptr, cloned_val).ok()?;
-        } else if let Some((ref struct_name, ref field_pairs)) = struct_info {
-            // Deep-clone struct elements to prevent use-after-free.
-            // The original array's drop will free the original structs,
-            // so the cloned array must own independent copies.
-            let src_val = ctx
-                .builder
-                .build_load(ptr_type, src_elem_ptr, "src_ptr")
-                .ok()?
-                .into_pointer_value();
-            let cloned_val =
-                clone_struct(ctx, src_val, struct_name, field_pairs).unwrap_or(src_val);
-            ctx.builder.build_store(dst_elem_ptr, cloned_val).ok()?;
-        } else {
-            // Fallback: copy the pointer
-            let src_val = ctx
-                .builder
-                .build_load(ptr_type, src_elem_ptr, "src_ptr")
-                .ok()?;
-            ctx.builder.build_store(dst_elem_ptr, src_val).ok()?;
-        }
-
-        // CRITICAL: Capture current block AFTER all operations (clone_string may have changed it)
-        let loop_back_block = ctx.builder.get_insert_block()?;
-
-        // Increment index
-        let next_idx = ctx
-            .builder
-            .build_int_add(idx, i64_type.const_int(1, false), "next_idx")
-            .ok()?;
-
-        // Use the actual current block as predecessor, not the original loop_body
-        idx_phi.add_incoming(&[(&next_idx, loop_back_block)]);
-
-        // Check loop condition
-        let continue_loop = ctx
-            .builder
-            .build_int_compare(inkwell::IntPredicate::SLT, next_idx, src_len, "continue")
-            .ok()?;
-        ctx.builder
-            .build_conditional_branch(continue_loop, loop_body, loop_end)
-            .ok()?;
-
-        // Loop end
-        ctx.builder.position_at_end(loop_end);
-    } else {
-        // For primitives (Int, Float, Bool), use efficient memcpy
-        let copy_size = ctx
-            .builder
-            .build_int_mul(src_len, elem_size, "copy_size")
-            .ok()?;
-        copy_memory(ctx, dst_ptr, src_ptr, copy_size)?;
-    }
-
-    let final_clone_block = ctx.builder.get_insert_block()?;
-    ctx.builder.build_unconditional_branch(merge_block).ok()?;
-
-    // Merge: PHI between null (null path) and deep clone (non-null path)
-    ctx.builder.position_at_end(merge_block);
-    let phi = ctx.builder.build_phi(ptr_type, "cloned_arr").ok()?;
-    phi.add_incoming(&[
-        (&ptr_type.const_null(), current_block),
-        (&dst_ptr, final_clone_block),
-    ]);
-
-    // Pass through opaque identity function to prevent LLVM from exploiting null UB
-    let opaque_fn = ctx.get_or_create_doo_opaque_ptr();
-    let safe_result = ctx
-        .builder
-        .build_call(opaque_fn, &[phi.as_basic_value().into()], "safe_arr")
+        .build_call(fn_val, &[src_ptr.into()], "std_clone_arr")
         .ok()?
         .try_as_basic_value()
         .basic()?
         .into_pointer_value();
-
-    Some(safe_result)
+    Some(out)
 }
 
 /// Clone a map by allocating new memory and copying key-value pairs.
@@ -1274,7 +1093,7 @@ pub(crate) fn clone_optional<'ctx>(
 
 /// Emit drop (cleanup) for a variable based on its type.
 /// Emit drop (cleanup) for a variable based on its type.
-pub(crate) fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, var_name: &str) {
+pub(crate) fn emit_drop_legacy<'ctx>(ctx: &mut CodegenContext<'ctx>, var_name: &str) {
     // Skip internal loop variables - they are just copies of array pointers
     if var_name.starts_with("__") {
         return;
@@ -1391,6 +1210,52 @@ pub(crate) fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, var_name: &str) {
 
     ctx.builder.build_unconditional_branch(skip_block).ok();
     ctx.builder.position_at_end(skip_block);
+}
+
+pub fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, name: &str) {
+    if let Some(ty) = ctx.get_variable_type(name) {
+        if let Some(kind) = ctx.get_type_kind(ty) {
+            if let TypeKind::Array { element } = &kind {
+                let elem_name = ctx.type_registry.display_name(*element);
+                let fn_name = doo_core::constants::mangle_specialization(
+                    &doo_core::constants::mangle_method(
+                        doo_core::constants::STD_ARRAY_TYPE,
+                        "drop",
+                    ),
+                    &[elem_name],
+                );
+                if call_drop_fn(ctx, name, &fn_name) {
+                    return;
+                }
+            }
+        }
+    }
+    emit_drop_legacy(ctx, name);
+}
+
+fn call_drop_fn<'ctx>(ctx: &mut CodegenContext<'ctx>, var: &str, fn_name: &str) -> bool {
+    let f = ctx.module.get_function(fn_name).unwrap_or_else(|| {
+        let ptr_ty = ctx.ptr_type();
+        let fn_ty = ctx.context.void_type().fn_type(&[ptr_ty.into()], false);
+        ctx.module.add_function(fn_name, fn_ty, None)
+    });
+    let Some(val) = ctx.get_value(var) else {
+        return false;
+    };
+    let ptr = if val.is_pointer_value() {
+        Some(val.into_pointer_value())
+    } else if val.is_int_value() {
+        ctx.builder
+            .build_int_to_ptr(val.into_int_value(), ctx.ptr_type(), "drop_i2p")
+            .ok()
+    } else {
+        None
+    };
+    let Some(ptr) = ptr else {
+        return false;
+    };
+    let _ = ctx.builder.build_call(f, &[ptr.into()], "drop_call");
+    true
 }
 
 // ============================================================================
@@ -2166,6 +2031,264 @@ fn drop_optional<'ctx>(
     let _ = ctx.builder.build_unconditional_branch(continue_block);
 
     ctx.builder.position_at_end(continue_block);
+}
+
+pub(crate) fn emit_drop_range_glue<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    ty: doo_core::types::TypeId,
+    addr: inkwell::values::IntValue<'ctx>,
+    start: inkwell::values::IntValue<'ctx>,
+    end: inkwell::values::IntValue<'ctx>,
+) -> Option<()> {
+    let elem = ctx.get_llvm_type(ty);
+    let sz = elem.size_of()?;
+    let base = ctx
+        .builder
+        .build_int_to_ptr(addr, ctx.ptr_type(), "dr_base")
+        .ok()?;
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let loop_bb = ctx.context.append_basic_block(current_fn, "dr_loop");
+    let body_bb = ctx.context.append_basic_block(current_fn, "dr_body");
+    let end_bb = ctx.context.append_basic_block(current_fn, "dr_end");
+
+    let i_alloca = ctx.alloca_in_entry_block(ctx.i64_type(), "dr_i")?;
+    ctx.builder.build_store(i_alloca, start).ok()?;
+    ctx.builder.build_unconditional_branch(loop_bb).ok()?;
+
+    ctx.builder.position_at_end(loop_bb);
+    let i = ctx
+        .builder
+        .build_load(ctx.i64_type(), i_alloca, "dr_i")
+        .ok()?
+        .into_int_value();
+    let cond = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLT, i, end, "dr_cond")
+        .ok()?;
+    ctx.builder
+        .build_conditional_branch(cond, body_bb, end_bb)
+        .ok()?;
+
+    ctx.builder.position_at_end(body_bb);
+    let elem_ptr = unsafe { ctx.builder.build_gep(elem, base, &[i], "dr_elem") }.ok()?;
+    emit_drop_at(ctx, elem_ptr, ty);
+    let next = ctx
+        .builder
+        .build_int_add(i, ctx.i64_type().const_int(1, false), "dr_next")
+        .ok()?;
+    ctx.builder.build_store(i_alloca, next).ok()?;
+    ctx.builder.build_unconditional_branch(loop_bb).ok()?;
+
+    ctx.builder.position_at_end(end_bb);
+    Some(())
+}
+
+pub(crate) fn emit_drop_at<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    ptr: inkwell::values::PointerValue<'ctx>,
+    ty: doo_core::types::TypeId,
+) {
+    let Some(kind) = ctx.get_type_kind(ty) else {
+        return;
+    };
+    match &kind {
+        TypeKind::Int
+        | TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Int8
+        | TypeKind::Int16
+        | TypeKind::Int32
+        | TypeKind::Int64
+        | TypeKind::UInt8
+        | TypeKind::UInt16
+        | TypeKind::UInt32
+        | TypeKind::UInt64
+        | TypeKind::UInt
+        | TypeKind::Float32
+        | TypeKind::Float64
+        | TypeKind::Void
+        | TypeKind::Never => {}
+
+        TypeKind::Str => {
+            let free_fn = ctx
+                .module
+                .get_function(doo_core::constants::ffi_names::DOO_FREE)
+                .or_else(|| {
+                    ctx.module
+                        .get_function(doo_core::constants::ffi_names::FREE)
+                })
+                .unwrap_or_else(|| {
+                    let fn_ty = ctx
+                        .context
+                        .void_type()
+                        .fn_type(&[ctx.ptr_type().into()], false);
+                    ctx.module
+                        .add_function(doo_core::constants::ffi_names::DOO_FREE, fn_ty, None)
+                });
+            let _ = ctx.builder.build_call(free_fn, &[ptr.into()], "drop_str");
+        }
+
+        TypeKind::Array { element } => {
+            let elem_name = ctx.type_registry.display_name(*element);
+            let fn_name = doo_core::constants::mangle_specialization(
+                &doo_core::constants::mangle_method(doo_core::constants::STD_ARRAY_TYPE, "drop"),
+                &[elem_name],
+            );
+            if let Some(f) = ctx.module.get_function(&fn_name) {
+                let _ = ctx.builder.build_call(f, &[ptr.into()], "drop_arr_elem");
+            }
+        }
+
+        TypeKind::Struct { def } => {
+            let fn_name = doo_core::constants::mangle_method(def.name.resolve(), "drop");
+            if let Some(f) = ctx.module.get_function(&fn_name) {
+                let _ = ctx.builder.build_call(f, &[ptr.into()], "drop_struct");
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn emit_clone_range_glue<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    ty: doo_core::types::TypeId,
+    src: inkwell::values::IntValue<'ctx>,
+    dst: inkwell::values::IntValue<'ctx>,
+    count: inkwell::values::IntValue<'ctx>,
+) -> Option<()> {
+    let elem = ctx.get_llvm_type(ty);
+    let sz = elem.size_of()?;
+    let kind = ctx.get_type_kind(ty);
+
+    let is_copy = kind
+        .as_ref()
+        .map(|k| {
+            matches!(
+                k,
+                TypeKind::Int
+                    | TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Int8
+                    | TypeKind::Int16
+                    | TypeKind::Int32
+                    | TypeKind::Int64
+                    | TypeKind::UInt8
+                    | TypeKind::UInt16
+                    | TypeKind::UInt32
+                    | TypeKind::UInt64
+                    | TypeKind::UInt
+                    | TypeKind::Float32
+                    | TypeKind::Float64
+            )
+        })
+        .unwrap_or(true);
+
+    let src_ptr = ctx
+        .builder
+        .build_int_to_ptr(src, ctx.ptr_type(), "cr_src")
+        .ok()?;
+    let dst_ptr = ctx
+        .builder
+        .build_int_to_ptr(dst, ctx.ptr_type(), "cr_dst")
+        .ok()?;
+
+    if is_copy {
+        let bytes = ctx.builder.build_int_mul(count, sz, "cr_bytes").ok()?;
+        let memcpy = ctx
+            .module
+            .get_function(doo_core::constants::ffi_names::MEMCPY)
+            .unwrap_or_else(|| {
+                let p = ctx.ptr_type();
+                let fn_ty = ctx
+                    .context
+                    .void_type()
+                    .fn_type(&[p.into(), p.into(), ctx.i64_type().into()], false);
+                ctx.module
+                    .add_function(doo_core::constants::ffi_names::MEMCPY, fn_ty, None)
+            });
+        ctx.builder
+            .build_call(
+                memcpy,
+                &[dst_ptr.into(), src_ptr.into(), bytes.into()],
+                "cr_copy",
+            )
+            .ok()?;
+        return Some(());
+    }
+
+    let current_fn = ctx.builder.get_insert_block()?.get_parent()?;
+    let loop_bb = ctx.context.append_basic_block(current_fn, "cr_loop");
+    let body_bb = ctx.context.append_basic_block(current_fn, "cr_body");
+    let end_bb = ctx.context.append_basic_block(current_fn, "cr_end");
+
+    let i_alloca = ctx.alloca_in_entry_block(ctx.i64_type(), "cr_i")?;
+    ctx.builder
+        .build_store(i_alloca, ctx.i64_type().const_zero())
+        .ok()?;
+    ctx.builder.build_unconditional_branch(loop_bb).ok()?;
+
+    ctx.builder.position_at_end(loop_bb);
+    let i = ctx
+        .builder
+        .build_load(ctx.i64_type(), i_alloca, "cr_i")
+        .ok()?
+        .into_int_value();
+    let cond = ctx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLT, i, count, "cr_cond")
+        .ok()?;
+    ctx.builder
+        .build_conditional_branch(cond, body_bb, end_bb)
+        .ok()?;
+
+    ctx.builder.position_at_end(body_bb);
+    let src_elem = unsafe { ctx.builder.build_gep(elem, src_ptr, &[i], "cr_se") }.ok()?;
+    let dst_elem = unsafe { ctx.builder.build_gep(elem, dst_ptr, &[i], "cr_de") }.ok()?;
+    let cloned: BasicValueEnum<'ctx> = match &kind {
+        Some(TypeKind::Str) => {
+            let v = ctx
+                .builder
+                .build_load(ctx.ptr_type(), src_elem, "cr_str")
+                .ok()?;
+            clone_string(ctx, v.into_pointer_value())
+                .map(|p| p.into())
+                .unwrap_or(v)
+        }
+        Some(TypeKind::Struct { def }) => {
+            let v = ctx
+                .builder
+                .build_load(ctx.ptr_type(), src_elem, "cr_st")
+                .ok()?;
+            let fields: Vec<(String, doo_core::types::TypeId)> = def
+                .fields
+                .iter()
+                .map(|f| (f.name.resolve().to_string(), f.type_id))
+                .collect();
+            clone_struct(ctx, v.into_pointer_value(), def.name.resolve(), &fields)
+                .map(|p| p.into())
+                .unwrap_or(v)
+        }
+        Some(TypeKind::Array { element }) => {
+            let v = ctx
+                .builder
+                .build_load(ctx.ptr_type(), src_elem, "cr_ar")
+                .ok()?;
+            clone_array(ctx, v.into_pointer_value(), *element)
+                .map(|p| p.into())
+                .unwrap_or(v)
+        }
+        _ => ctx.builder.build_load(elem, src_elem, "cr_v").ok()?,
+    };
+    ctx.builder.build_store(dst_elem, cloned).ok()?;
+    let next = ctx
+        .builder
+        .build_int_add(i, ctx.i64_type().const_int(1, false), "cr_next")
+        .ok()?;
+    ctx.builder.build_store(i_alloca, next).ok()?;
+    ctx.builder.build_unconditional_branch(loop_bb).ok()?;
+
+    ctx.builder.position_at_end(end_bb);
+    Some(())
 }
 
 // ============================================================================

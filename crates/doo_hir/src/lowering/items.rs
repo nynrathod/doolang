@@ -6,7 +6,7 @@ use doo_core::symbol::Symbol;
 use doo_core::types::composite::{
     EnumDef, FieldDef, InterfaceDef, MethodSig, StructDef, VariantDef,
 };
-use doo_core::types::{builtin, TypeId, TypeKind, TypeRegistry};
+use doo_core::types::{builtin, TypeKind, TypeRegistry};
 use doo_frontend::ast::{
     self, Decorator, EnumDecl, FunctionDecl, ImportDecl, InterfaceDecl, Item, StaticDecl,
     StructDecl,
@@ -24,7 +24,13 @@ impl Lower {
             Item::Import(i) => Some(HirItem::Import(self.lower_import(i))),
             Item::Impl(impl_decl) => {
                 for method in &impl_decl.methods {
-                    let hir_func = self.lower_function(method);
+                    let mut m = method.clone();
+                    for tp in &impl_decl.type_params {
+                        if !m.type_params.iter().any(|x| x.name == tp.name) {
+                            m.type_params.push(tp.clone());
+                        }
+                    }
+                    let hir_func = self.lower_function(&m);
                     self.hoisted_items.push(HirItem::Function(hir_func));
                 }
                 None
@@ -48,7 +54,13 @@ impl Lower {
             Item::Import(i) => Some(HirItem::Import(self.lower_import(i))),
             Item::Impl(impl_decl) => {
                 for method in &impl_decl.methods {
-                    let hir_func = self.lower_function_typed(method, registry);
+                    let mut m = method.clone();
+                    for tp in &impl_decl.type_params {
+                        if !m.type_params.iter().any(|x| x.name == tp.name) {
+                            m.type_params.push(tp.clone());
+                        }
+                    }
+                    let hir_func = self.lower_function_typed(&m, registry);
                     self.hoisted_items.push(HirItem::Function(hir_func));
                 }
                 None

@@ -306,9 +306,7 @@ impl DeadCodeElimination {
             // Memory management
             | MirInstrKind::Drop { .. }
             // Mutation operations
-            | MirInstrKind::ArraySet { .. }
-            | MirInstrKind::ArrayPush { .. }
-            | MirInstrKind::ArrayExtend { .. }
+
             | MirInstrKind::MapSet { .. }
             | MirInstrKind::FieldSet { .. }
             // Print and I/O
@@ -675,16 +673,7 @@ impl EscapeAnalysis {
                                 }
                             }
                         }
-                        // If an array escapes, its elements escape
-                        MirInstrKind::ArrayCreate { dest, elements, .. } => {
-                            if escaped.contains(dest) {
-                                for elem in elements {
-                                    if Self::mark_operand_escaped(elem, &mut escaped) {
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
+
                         // If a map escapes, its entries escape
                         MirInstrKind::MapCreate { dest, entries, .. } => {
                             if escaped.contains(dest) {

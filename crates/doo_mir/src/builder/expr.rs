@@ -9,15 +9,7 @@ use doo_core::{
 use doo_hir::{HirBinOp, HirExpr, HirExprKind, HirMatchPattern};
 use doo_thir::{ThirExpr, ThirExprKind};
 
-fn method_result_is_new_container(method: &str) -> bool {
-    // push   — realloc when len == cap
-    // insert — realloc when len == cap (same growth path)
-    // extend — realloc when total > cap
-    // Everything else either mutates in place (pop, removeAt, clear,
-    // reverse, swap, fill, set) or returns a fresh value (slice, map,
-    // filter) — no receiver write-back.
-    matches!(method, "push" | "insert" | "extend")
-}
+
 
 /// Build an expression with an expected type hint.
 /// This is used for return statements where we know the expected return type.
@@ -44,27 +36,6 @@ pub fn build_expr_with_expected_type(
         }
     }
 
-    // CRITICAL: Propagate expected type to array expressions.
-    // When a Let statement has a type annotation like `let mut arr: [Str] = []`,
-    // the empty array infers elem_type = ANY (no elements to infer from).
-    // We must use the expected_type to fix the array's element type, otherwise
-    // subsequent method calls like .join() won't know the correct element type
-    // and will use %p formatting instead of string operations.
-    if let HirExprKind::Array(_) = &expr.kind {
-        let operand = build_expr(builder, expr);
-
-        if let Some(exp_tid) = expected_type {
-            if let Some(exp_kind) = builder.type_registry.get(exp_tid) {
-                if let TypeKind::Array { .. } = &exp_kind.kind {
-                    // The expected type is a concrete array type, use it
-                    if let MirOperand::Temp(temp_name) = operand {
-                        builder.set_temp_type(temp_name, exp_tid);
-                    }
-                }
-            }
-        }
-        return operand;
-    }
 
     // For other expressions, use the regular build_expr
     build_expr(builder, expr)
@@ -197,24 +168,21 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         MirOperand::Temp(dest)
                     }
                     Decision::Clone => {
-                        // Per Memory Model Part III §4: "Clone is never
-                        // part of inference. It is always explicit."
-                        // The ownership analysis falling back to Clone
-                        // violates this rule. Treat it as a mutable
-                        // Borrow — the value flows as a reference,
-                        // mutations through it reach the original, the
-                        // original remains valid. Fully automatic,
-                        // compiler-decided.
-                        builder.emit(
-                            MirInstrKind::Borrow {
-                                dest,
-                                src: sym(name),
-                                mutable: true,
-                            },
-                            span,
+                        // Phase 1: inferred Clone is forbidden (Memory Model
+                        // Part III §4). The engine never emits this decision
+                        // anymore. If this fires, it is an engine leak —
+                        // fail loudly, never silently remap to a borrow.
+                        doo_core::doo_fatal!(
+                            "ownership engine leak: inferred Clone decision for '{}' — \
+                             Clone is never part of inference (Memory Model Part III §4)",
+                            name
                         );
-                        MirOperand::Temp(dest)
-                    }
+                        // Diverging tail: doo_fatal! returns (), the arm must
+                        // produce a MirOperand. If doo_fatal! exits the
+                        // process, this never runs; if it only prints, this
+                        // panics. Either way: loud, never a silent remap.
+                        unreachable!("inferred Clone decision must never reach MIR")
+                    }	
                     Decision::Borrow { mutable } => {
                         builder.emit(
                             MirInstrKind::Borrow {
@@ -273,21 +241,7 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                             span,
                         );
                     }
-                    Some(ContainerKind::Array) | None => {
-                        let elem_type = rhs
-                            .type_id
-                            .and_then(|t| builder.array_elem_type_from_type_id(t))
-                            .unwrap_or(builtin::ANY);
-                        builder.emit(
-                            MirInstrKind::ArrayContains {
-                                dest,
-                                array: container,
-                                value,
-                                elem_type,
-                            },
-                            span,
-                        );
-                    }
+                    _ => {}
                 }
 
                 MirOperand::Temp(dest)
@@ -446,7 +400,8 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         let arg_ops: Vec<_> = args.iter()
                 .enumerate()
                 .map(|(i, a)| {
-                    // Struct-typed local arguments flow as DIRECT
+                   
+									  // Struct-typed local arguments flow as DIRECT
                     // references (the pointer). Mutations through them
                     // reach the original. This bypasses the ownership
                     // decision's Clone fallback, which deep-copies the
@@ -630,29 +585,7 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         );
                         return MirOperand::Const(MirConst::Nil);
                     }
-                    Some(ContainerKind::Array) | None => {
-                        // Try receiver type_id first, then look up from locals
-                        let container_type = receiver.type_id.or_else(|| {
-                            if let HirExprKind::Local { name } = &receiver.kind {
-                                builder.get_local_type(name)
-                            } else {
-                                None
-                            }
-                        });
-                        let elem_type = container_type
-                            .and_then(|t| builder.array_elem_type_from_type_id(t))
-                            .unwrap_or(builtin::ANY);
-                        builder.emit(
-                            MirInstrKind::ArraySet {
-                                array: recv,
-                                index: idx,
-                                value: val,
-                                elem_type,
-                            },
-                            span,
-                        );
-                        return MirOperand::Const(MirConst::Nil);
-                    }
+                    _ => {}
                 }
             }
 
@@ -678,34 +611,6 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                             key,
                             key_type,
                             val_type,
-                        },
-                        span,
-                    );
-                    return MirOperand::Temp(dest);
-                }
-            }
-
-                       if method == "contains" && args.len() == 1 {
-                if matches!(
-                    builder.infer_container_kind(receiver),
-                    Some(ContainerKind::Array)
-                ) {
-                    let elem_type = receiver
-                        .type_id
-                        .and_then(|t| builder.array_elem_type_from_type_id(t))
-                        .unwrap_or(builtin::ANY);
-                    let recv = builder.build_expr(receiver);
-                    let needle = builder.build_expr(&args[0]);
-                    let dest = builder.new_temp();
-                    builder.emit(
-                        MirInstrKind::MethodCall {
-                            dest: Some(dest),
-                            receiver: recv,
-                            receiver_type: receiver.type_id.unwrap_or(builtin::ANY),
-                            method: sym("contains"),
-                            args: vec![needle],
-                            arg_types: vec![elem_type],
-                            return_type: Some(builtin::BOOL),
                         },
                         span,
                     );
@@ -956,55 +861,7 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                 );
             }
 
-            // Container write-back — SINGLE SOURCE OF TRUTH
-            //
-            // Write the method result back to the receiver's storage ONLY
-            // when the result IS the (possibly reallocated) container.
-            //
-            // `push` may move the backing allocation (doo_realloc), so its
-            // dest temp holds the NEW data pointer. It MUST be stored back,
-            // or the local keeps the freed old pointer → use-after-free.
-            //
-            // In-place mutators (`pop`, `clear`, `reverse`, `sort`, `swap`,
-            // `fill`, ...) mutate THROUGH the receiver's own pointer; their
-            // result is an element (pop) or void — never the container.
-            // Writing that back replaces the container pointer with a
-            // non-pointer value, which segfaults the next receiver use.
-            // Excluded by construction.
-            //
-            // Extend ONLY with methods whose dest temp carries the new
-            // container pointer (see codegen `emit_array_push`).
-            // ------------------------------------------------------------------
-            if method_result_is_new_container(method) {
-                if let HirExprKind::Local { name } = &receiver.kind {
-                    // Local receiver: store the new container pointer
-                    // (push may reallocate; the old buffer is gone).
-                    builder.emit(
-                        MirInstrKind::Assign {
-                            dest: sym(name),
-                            value: MirOperand::Temp(dest),
-                        },
-                        span,
-                    );
-                } else if let HirExprKind::Field { object, field } = &receiver.kind {
-                    // Field receiver (e.g. self.Tasks.push(item)): same rule.
-                    // CRITICAL: use the original object reference directly,
-                    // NOT build_expr(object) — build_expr may emit Clone.
-                    let obj_operand = match &object.kind {
-                        HirExprKind::Local { name } => MirOperand::Local(sym(name)),
-                        _ => builder.build_expr(object),
-                    };
-                    builder.emit(
-                        MirInstrKind::FieldSet {
-                            object: obj_operand,
-                            field: sym(field),
-                            value: MirOperand::Temp(dest),
-                        },
-                        span,
-                    );
-                }
-            }
-
+          
             MirOperand::Temp(dest)
         }
 
@@ -1038,207 +895,48 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
         }
 
         HirExprKind::Index { object, index } => {
-            let kind = builder.infer_container_kind(object);
-            let dest = builder.new_temp();
-
-            // Try to get container type from object.type_id, falling back to local lookup
-            let container_type = object.type_id.or_else(|| {
-                // If object is a local variable, look up its type
-                if let HirExprKind::Local { name } = &object.kind {
-                    builder.get_local_type(name)
-                } else {
-                    None
-                }
-            });
-
-            // Check for Range indexing (slicing) by examining the HIR expression directly
-            // This is more reliable than checking type_id which may not be set
-            if let HirExprKind::Range {
-                start,
-                end,
-                inclusive,
-            } = &index.kind
-            {
-                // It's a slice operation: arr[start..end] or arr[start..=end]
-                let obj = builder.build_expr(object);
-                let start_val = builder.build_expr(start);
-                let end_val = builder.build_expr(end);
-
-                // For inclusive ranges, we need end + 1 for the slice
-                let final_end = if *inclusive {
-                    let end_temp = builder.new_temp();
-                    builder.emit(
-                        MirInstrKind::BinaryOp {
-                            dest: end_temp,
-                            op: BinaryOp::Add,
-                            lhs: end_val,
-                            rhs: MirOperand::Const(MirConst::Int(1)),
-                        },
-                        span,
-                    );
-                    MirOperand::Temp(end_temp)
-                } else {
-                    end_val
-                };
-
-                let elem_type = container_type
-                    .and_then(|t| builder.array_elem_type_from_type_id(t))
-                    .unwrap_or(builtin::ANY);
-
-                builder.emit(
-                    MirInstrKind::ArraySlice {
-                        dest,
-                        array: obj,
-                        start: start_val,
-                        end: final_end,
-                        elem_type,
-                    },
-                    span,
-                );
-
-                // Record the temp type as the same array type (slice produces same type)
-                if let Some(arr_type) = container_type {
-                    builder.set_temp_type(dest, arr_type);
-                }
-
-                return MirOperand::Temp(dest);
-            }
-
-            // Not a Range - regular index access
-            let obj = builder.build_expr(object);
-            let idx = builder.build_expr(index);
-
-            match kind {
+            match builder.infer_container_kind(object) {
                 Some(ContainerKind::Map) => {
+                    let container_type = object.type_id.or_else(|| {
+                        if let HirExprKind::Local { name } = &object.kind {
+                            builder.get_local_type(name)
+                        } else {
+                            None
+                        }
+                    });
                     let (key_type, val_type) = container_type
                         .and_then(|t| builder.map_types_from_type_id(t))
                         .unwrap_or((builtin::ANY, builtin::ANY));
+                    let map = builder.build_expr(object);
+                    let key = builder.build_expr(index);
+                    let dest = builder.new_temp();
                     builder.emit(
                         MirInstrKind::MapGet {
                             dest,
-                            map: obj,
-                            key: idx,
+                            map,
+                            key,
                             key_type,
                             val_type,
                         },
                         span,
                     );
-                    // Record value type for the dest temp
-                    builder.set_temp_type(dest, val_type);
+                    MirOperand::Temp(dest)
                 }
-                Some(ContainerKind::Array) | None => {
-                    let elem_type = container_type
-                        .and_then(|t| builder.array_elem_type_from_type_id(t))
-                        .unwrap_or(builtin::ANY);
-                    builder.emit(
-                        MirInstrKind::ArrayGet {
-                            dest,
-                            array: obj,
-                            index: idx,
-                            elem_type,
-                        },
-                        span,
+                _ => {
+                    doo_core::doo_fatal!(
+                        "array index reached MIR unconverted — monomorphizer conversion missing"
                     );
-                    // Record element type for the dest temp
-                    builder.set_temp_type(dest, elem_type);
+                    unreachable!("array index reached MIR unconverted");
                 }
             }
-            MirOperand::Temp(dest)
         }
-
-        HirExprKind::Array(elements) => {
-            let has_spread = elements
-                .iter()
-                .any(|e| matches!(e.kind, HirExprKind::Spread(_)));
-
-            // Infer elem_type: try expr.type_id first, then from ANY element
-            let elem_type = expr
-                .type_id
-                .and_then(|t| builder.array_elem_type_from_type_id(t))
-                .or_else(|| {
-                    // Try ALL elements (not just first) — field accesses may lack type_id
-                    elements.iter().find_map(|e| {
-                        if let HirExprKind::Spread(inner) = &e.kind {
-                            // For spread, get element type from the inner array
-                            inner
-                                .type_id
-                                .and_then(|t| builder.array_elem_type_from_type_id(t))
-                                .or_else(|| {
-                                    if let HirExprKind::Local { name } = &inner.kind {
-                                        builder
-                                            .get_local_type(name)
-                                            .and_then(|t| builder.array_elem_type_from_type_id(t))
-                                    } else {
-                                        None
-                                    }
-                                })
-                        } else {
-                            // Use the element's type directly, or try local variable lookup
-                            e.type_id.or_else(|| {
-                                if let HirExprKind::Local { name } = &e.kind {
-                                    builder.get_local_type(name)
-                                } else {
-                                    None
-                                }
-                            })
-                        }
-                    })
-                })
-                .unwrap_or(builtin::ANY);
-            let dest = builder.new_temp();
-
-            if has_spread {
-                // Initialize empty array
-                builder.emit(
-                    MirInstrKind::ArrayCreate {
-                        dest,
-                        elements: Vec::new(),
-                        elem_type,
-                    },
-                    span,
-                );
-
-                // Push/Extend elements
-                for e in elements {
-                    if let HirExprKind::Spread(inner) = &e.kind {
-                        let val = builder.build_expr(inner);
-                        builder.emit(
-                            MirInstrKind::ArrayExtend {
-                                array: MirOperand::Temp(dest),
-                                other: val,
-                                elem_type,
-                            },
-                            span,
-                        );
-                    } else {
-                        let val = builder.build_expr(e);
-                        builder.emit(
-                            MirInstrKind::ArrayPush {
-                                array: MirOperand::Temp(dest),
-                                value: val,
-                            },
-                            span,
-                        );
-                    }
-                }
-            } else {
-                let elems: Vec<_> = elements.iter().map(|e| builder.build_expr(e)).collect();
-                builder.emit(
-                    MirInstrKind::ArrayCreate {
-                        dest,
-                        elements: elems,
-                        elem_type,
-                    },
-                    span,
-                );
-            }
-            // Propagate array type to temp for type inference in later operations
-            if let Some(array_type) = expr.type_id {
-                builder.set_temp_type(dest, array_type);
-            }
-            MirOperand::Temp(dest)
+HirExprKind::Array(elements) => {
+            let _ = elements;
+            doo_core::doo_fatal!(
+                "array literal reached MIR unconverted — HIR lowering conversion missing"
+            );
+            unreachable!("array literal reached MIR unconverted");
         }
-
         HirExprKind::Map(entries) => {
             let ents: Vec<_> = entries
                 .iter()

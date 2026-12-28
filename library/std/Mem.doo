@@ -1,5 +1,4 @@
-// Allocator surface — Doo's alloc::alloc.
-// Backed by the Tier A ABI (doo_realloc / doo_free) the compiler links.
+// Mem — allocation intrinsics over the Tier A realloc/free ABI.
 
 @intrinsic
 fn Grow(addr: Int, oldCount: Int, newCount: Int, elemSize: Int) -> Int

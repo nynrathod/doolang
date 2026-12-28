@@ -32,38 +32,37 @@ use doo_thir::{ThirExpr, ThirExprKind, ThirFunction, ThirStmt, ThirStmtKind};
 
 /// Drop insertion pass.
 pub struct DropInserter<'a> {
-    /// Last use index for each variable.
     last_use: FxHashMap<String, usize>,
-    /// Last use span for each variable (for checking ownership decision).
     last_use_span: FxHashMap<String, Span>,
-    /// Variables that need dropping (non-Copy types).
     needs_drop: FxHashSet<String>,
-    /// Current statement index.
     current_idx: usize,
-    /// Ownership results to check for Move decisions.
     ownership_results: Option<&'a OwnershipResults>,
+    registry: &'a TypeRegistry,
 }
 
 impl<'a> DropInserter<'a> {
-    /// Create a new drop inserter.
-    pub fn new() -> Self {
+    pub fn new(registry: &'a TypeRegistry) -> Self {
         Self {
             last_use: FxHashMap::default(),
             last_use_span: FxHashMap::default(),
             needs_drop: FxHashSet::default(),
             current_idx: 0,
             ownership_results: None,
+            registry,
         }
     }
 
-    /// Create a new drop inserter with ownership results.
-    pub fn with_ownership_results(ownership_results: &'a OwnershipResults) -> Self {
+    pub fn with_ownership_results(
+        registry: &'a TypeRegistry,
+        ownership_results: &'a OwnershipResults,
+    ) -> Self {
         Self {
             last_use: FxHashMap::default(),
             last_use_span: FxHashMap::default(),
             needs_drop: FxHashSet::default(),
             current_idx: 0,
             ownership_results: Some(ownership_results),
+            registry,
         }
     }
 
@@ -109,15 +108,33 @@ impl<'a> DropInserter<'a> {
     /// Scan a statement for variable uses.
     fn scan_stmt_for_uses(&mut self, stmt: &HirStmt) {
         match &stmt.kind {
-            HirStmtKind::Let { name, value, .. } => {
-                // Register variable as needing drop (simplified: all non-primitives)
-                self.needs_drop.insert(name.clone());
+            HirStmtKind::Let {
+                name,
+                value,
+                type_id,
+                ..
+            } => {
+                // Copy types have no destructor (Part IV §5). Unknown types
+                // stay conservative (dropped), matching prior behavior.
+                let ty_needs_drop = type_id
+                    .map(|t| needs_drop(t, self.registry))
+                    .unwrap_or(true);
+                if ty_needs_drop {
+                    self.needs_drop.insert(name.clone());
+                }
                 self.scan_expr_for_uses(value);
             }
-            HirStmtKind::TupleLet { names, value, .. } => {
-                // Register all variables from tuple unpacking as needing drop
-                for name in names {
-                    self.needs_drop.insert(name.clone());
+            HirStmtKind::TupleLet {
+                names,
+                type_ids,
+                value,
+                ..
+            } => {
+                for (name, ty) in names.iter().zip(type_ids.iter()) {
+                    let ty_needs_drop = ty.map(|t| needs_drop(t, self.registry)).unwrap_or(true);
+                    if ty_needs_drop {
+                        self.needs_drop.insert(name.clone());
+                    }
                 }
                 self.scan_expr_for_uses(value);
             }
@@ -967,12 +984,6 @@ impl<'a> DropInserter<'a> {
     }
 }
 
-impl<'a> Default for DropInserter<'a> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Drop insertion for THIR functions.
 ///
 /// Inserts explicit `Drop { name, ty }` statements at ownership end points.
@@ -1560,14 +1571,16 @@ mod tests {
 
     #[test]
     fn test_drop_inserter_creation() {
-        let inserter = DropInserter::new();
+        let registry = TypeRegistry::new();
+        let inserter = DropInserter::new(&registry);
         assert!(inserter.last_use.is_empty());
         assert!(inserter.needs_drop.is_empty());
     }
 
     #[test]
     fn test_compute_drops_ordering() {
-        let mut inserter = DropInserter::new();
+        let registry = TypeRegistry::new();
+        let mut inserter = DropInserter::new(&registry);
         inserter.last_use.insert("a".to_string(), 5);
         inserter.last_use.insert("b".to_string(), 2);
         inserter.last_use.insert("c".to_string(), 8);

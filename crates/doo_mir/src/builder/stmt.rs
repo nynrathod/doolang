@@ -501,15 +501,19 @@ pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
                         }
                     } else {
                         // Array set: arr[index] = value
-                        let elem_type = container_type
-                            .and_then(|t| builder.array_elem_type_from_type_id(t))
-                            .unwrap_or(builtin::ANY);
+                        let mut call_args = vec![array_operand];
+                        call_args.push(index_operand);
+                        call_args.push(val_operand);
+                        let mangled = doo_core::constants::mangle_method(
+                            doo_core::constants::STD_ARRAY_TYPE,
+                            "set",
+                        );
+                        let dest = builder.new_temp();
                         builder.emit(
-                            MirInstrKind::ArraySet {
-                                array: array_operand,
-                                index: index_operand,
-                                value: val_operand,
-                                elem_type,
+                            MirInstrKind::Call {
+                                dest: Some(dest),
+                                func: crate::sym::sym(&mangled),
+                                args: call_args,
                             },
                             span,
                         );

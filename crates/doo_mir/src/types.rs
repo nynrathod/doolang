@@ -484,65 +484,6 @@ pub enum MirInstrKind {
         operand: MirOperand,
     },
 
-    // ========================================================================
-    // Collections
-    // ========================================================================
-    /// Create array
-    ArrayCreate {
-        dest: Sym,
-        elements: Vec<MirOperand>,
-        elem_type: TypeId,
-    },
-
-    /// Get array element
-    ArrayGet {
-        dest: Sym,
-        array: MirOperand,
-        index: MirOperand,
-        elem_type: TypeId,
-    },
-
-    /// Set array element
-    ArraySet {
-        array: MirOperand,
-        index: MirOperand,
-        value: MirOperand,
-        elem_type: TypeId,
-    },
-
-    /// Get array length
-    ArrayLen { dest: Sym, array: MirOperand },
-
-    /// Check if array contains value
-    ArrayContains {
-        dest: Sym,
-        array: MirOperand,
-        value: MirOperand,
-        elem_type: TypeId,
-    },
-
-    /// Append value to array (for spread/mutation)
-    ArrayPush {
-        array: MirOperand,
-        value: MirOperand,
-    },
-
-    /// Extend array with another array (for spread)
-    ArrayExtend {
-        array: MirOperand,
-        other: MirOperand,
-        elem_type: TypeId,
-    },
-
-    /// Slice array
-    ArraySlice {
-        dest: Sym,
-        array: MirOperand,
-        start: MirOperand,
-        end: MirOperand,
-        elem_type: TypeId,
-    },
-
     /// Create map
     MapCreate {
         dest: Sym,
@@ -881,21 +822,6 @@ impl MirInstr {
             MirInstrKind::Assign { value, .. } => vec![value],
             MirInstrKind::BinaryOp { lhs, rhs, .. } => vec![lhs, rhs],
             MirInstrKind::UnaryOp { operand, .. } => vec![operand],
-            MirInstrKind::ArrayCreate { elements, .. } => elements.iter().collect(),
-            MirInstrKind::ArrayGet { array, index, .. } => vec![array, index],
-            MirInstrKind::ArraySet {
-                array,
-                index,
-                value,
-                ..
-            } => vec![array, index, value],
-            MirInstrKind::ArrayLen { array, .. } => vec![array],
-            MirInstrKind::ArrayContains { array, value, .. } => vec![array, value],
-            MirInstrKind::ArrayPush { array, value } => vec![array, value],
-            MirInstrKind::ArrayExtend { array, other, .. } => vec![array, other],
-            MirInstrKind::ArraySlice {
-                array, start, end, ..
-            } => vec![array, start, end],
 
             MirInstrKind::MapCreate { entries, .. } => {
                 entries.iter().flat_map(|(k, v)| vec![k, v]).collect()
@@ -967,11 +893,6 @@ impl MirInstr {
             | MirInstrKind::Assign { dest, .. }
             | MirInstrKind::BinaryOp { dest, .. }
             | MirInstrKind::UnaryOp { dest, .. }
-            | MirInstrKind::ArrayCreate { dest, .. }
-            | MirInstrKind::ArrayGet { dest, .. }
-            | MirInstrKind::ArrayLen { dest, .. }
-            | MirInstrKind::ArrayContains { dest, .. }
-            | MirInstrKind::ArraySlice { dest, .. }
             | MirInstrKind::MapCreate { dest, .. }
             | MirInstrKind::MapGet { dest, .. }
             | MirInstrKind::MapHas { dest, .. }
@@ -1228,11 +1149,6 @@ mod tests {
             "Assign",
             "BinaryOp",
             "UnaryOp",
-            "ArrayCreate",
-            "ArrayGet",
-            "ArraySet",
-            "ArrayLen",
-            "ArrayContains",
             "MapCreate",
             "MapGet",
             "MapSet",

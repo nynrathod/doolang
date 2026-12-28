@@ -1124,30 +1124,6 @@ impl<'a> MirBuilder<'a> {
         let info = self.type_registry.get(receiver_type)?;
 
         match &info.kind {
-            TypeKind::Array { element } => match method {
-                "len" | "indexOf" => Some(builtin::INT),
-                "isEmpty" | "contains" => Some(builtin::BOOL),
-                "join" => Some(builtin::STR),
-                "first" | "last" | "pop" => Some(*element),
-                // slice and filter return the same array type as receiver
-                "slice" | "filter" => Some(receiver_type),
-                "push" | "clear" | "sort" | "reverse" => Some(builtin::VOID),
-                // map returns [U]. MIR doesn't mutate the registry, so we return ANY.
-                // The exact type will have been set on the HirExpr by doo_analysis.
-                "map" => Some(builtin::ANY),
-                // reduce returns U (closure's return type)
-                "reduce" => {
-                    if let Some(closure_tid) = closure_type {
-                        if let Some(c_info) = self.type_registry.get(closure_tid) {
-                            if let TypeKind::Function { sig, .. } = &c_info.kind {
-                                return Some(sig.return_type);
-                            }
-                        }
-                    }
-                    Some(builtin::ANY)
-                }
-                _ => None,
-            },
             TypeKind::Map { key, value, .. } => match method {
                 // keys and values return arrays, but we can't register them here.
                 "keys" | "values" => Some(builtin::ANY),
@@ -1349,7 +1325,14 @@ impl<'a> MirBuilder<'a> {
                         // @extern("library") - auto-derive symbol from function name
                         // Mangle: Server.get -> doo_http_server_get (using library prefix)
                         let lib = &args[0];
-                        let symbol = { let p: Vec<&str> = func_name.split(".").collect(); if p.len() == 2 { format!("{}_{}_{}", lib, p[0].to_lowercase(), p[1].to_lowercase()) } else { format!("{}_{}", lib, func_name.to_lowercase()) } };
+                        let symbol = {
+                            let p: Vec<&str> = func_name.split(".").collect();
+                            if p.len() == 2 {
+                                format!("{}_{}_{}", lib, p[0].to_lowercase(), p[1].to_lowercase())
+                            } else {
+                                format!("{}_{}", lib, func_name.to_lowercase())
+                            }
+                        };
                         return Some(FfiFunctionInfo {
                             library: lib.clone(),
                             symbol,

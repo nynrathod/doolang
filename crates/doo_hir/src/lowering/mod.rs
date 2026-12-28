@@ -54,6 +54,8 @@ pub struct Lower {
     pub(crate) known_consts: FxHashMap<String, ast::Expr>,
     /// Type variable table for Hindley-Milner style type inference (Phase 18/19).
     pub(crate) type_var_table: constraints::TypeVarTable,
+
+    pub(crate) array_literal_counter: usize,
 }
 
 /// Lowering error.
@@ -86,6 +88,7 @@ impl Lower {
             known_qualified_methods: FxHashMap::default(),
             known_consts: FxHashMap::default(),
             type_var_table: constraints::TypeVarTable::new(),
+            array_literal_counter: 0,
         }
     }
 

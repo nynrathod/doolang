@@ -193,19 +193,8 @@ pub fn build_pattern(
             }
         }
         HirMatchPattern::Array(parts) => {
-            for (i, p) in parts.iter().enumerate() {
-                let dest = builder.new_temp();
-                let elem_type = doo_core::types::builtin::ANY;
-                builder.emit(
-                    MirInstrKind::ArrayGet {
-                        dest,
-                        array: value.clone(),
-                        index: MirOperand::Const(MirConst::Int(i as i64)),
-                        elem_type,
-                    },
-                    span,
-                );
-                build_pattern(builder, p, &MirOperand::Temp(dest), span);
+            for p in parts.iter() {
+                build_pattern(builder, p, value, span);
             }
         }
         _ => {

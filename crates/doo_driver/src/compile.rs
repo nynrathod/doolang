@@ -41,8 +41,8 @@ use doo_analysis::{
     ErrorFlowChecker,
     // Exhaustiveness checking
     ExhaustivenessChecker,
-    // Ownership analysis
-    OwnershipAnalyzer,
+    OwnershipResults,
+    ThirOwnershipAnalyzer,
     // Type checking
     TypeChecker,
 };
@@ -167,6 +167,12 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     let t = Instant::now();
     let source = fs::read_to_string(&input_path)
         .map_err(|e| format!("Failed to read {}: {}", input_path.display(), e))?;
+
+    let source = format!(
+        "import std::Core\nimport std::Array\nimport std::Ptr\nimport std::Mem\n{}",
+        source
+    );
+
     timings.push(("Read source", t.elapsed()));
 
     let project_root = input_path
@@ -499,16 +505,32 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
         analysis_errors.extend(type_errors_to_compiler(errors));
     }
 
-    // 5.2: Ownership Analysis
-    // Tracks variable ownership and decides Move/Copy/Clone automatically
-    let mut ownership_analyzer = OwnershipAnalyzer::new();
-    let ownership_results = match ownership_analyzer.analyze(&hir) {
-        Ok(results) => Some(results),
-        Err(errors) => {
-            analysis_errors.extend(ownership_errors_to_compiler(errors));
-            None
+    // 5.2: Ownership Analysis — THE engine (Memory Model Part III).
+    // Runs on THIR. Decisions keyed by (name, span); spans pass through
+    // THIR lowering unchanged, so MIR builder lookups still hit.
+    // Clone is never inferred — `.clone()` is the only clone source.
+    let mut thir_ownership = ThirOwnershipAnalyzer::new(&session.type_registry);
+    // Program-level names (functions, statics, consts) never move.
+    for item in &thir.items {
+        match item {
+            doo_thir::ThirItem::Function(f) => thir_ownership.mark_non_movable(&f.name),
+            doo_thir::ThirItem::Static(s) => thir_ownership.mark_non_movable(&s.name),
+            doo_thir::ThirItem::Const(c) => thir_ownership.mark_non_movable(&c.name),
+            _ => {}
         }
-    };
+    }
+    let mut merged_ownership = OwnershipResults::new();
+    for item in &thir.items {
+        if let doo_thir::ThirItem::Function(f) = item {
+            let fn_results = thir_ownership.analyze_function(f);
+            merged_ownership.merge_thir(&fn_results);
+        }
+    }
+    let ownership_errors = thir_ownership.take_errors();
+    if !ownership_errors.is_empty() {
+        analysis_errors.extend(ownership_errors_to_compiler(ownership_errors));
+    }
+    let ownership_results = Some(merged_ownership);
 
     // 5.3: Borrow Checking
     // Ensures safe memory access - the ONLY error users can see is concurrent mutable borrow
@@ -521,9 +543,9 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     // Automatically inserts Drop statements at optimal points (after last use)
     // Uses ownership results to skip dropping moved variables
     let mut drop_inserter = if let Some(ref results) = ownership_results {
-        DropInserter::with_ownership_results(results)
+        DropInserter::with_ownership_results(&session.type_registry, results)
     } else {
-        DropInserter::new()
+        DropInserter::new(&session.type_registry)
     };
     drop_inserter.insert_drops_program(&mut hir);
 

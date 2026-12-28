@@ -189,6 +189,8 @@ impl StructDecl {
 pub struct ImplDecl {
     /// Target struct name.
     pub struct_name: String,
+    /// Generic type parameters for the impl block.
+    pub type_params: Vec<TypeParam>,
     /// Methods defined in the impl block.
     pub methods: Vec<FunctionDecl>,
     /// Impl-level decorators.
@@ -201,6 +203,7 @@ impl ImplDecl {
     pub fn new(struct_name: String, span: Span) -> Self {
         Self {
             struct_name,
+            type_params: Vec::new(),
             methods: Vec::new(),
             decorators: Vec::new(),
             span,

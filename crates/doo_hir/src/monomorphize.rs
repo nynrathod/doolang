@@ -15,11 +15,11 @@
 //!
 //! This runs AFTER HIR lowering and BEFORE semantic analysis.
 
-use doo_core::types::{TypeId, TypeKind, TypeRegistry};
-
 use crate::types::*;
+use crate::{ConstValue, HirBinOp};
 use doo_core::symbol::Symbol;
 use doo_core::types::composite::{FieldDef, FunctionSig, StructDef};
+use doo_core::types::{TypeId, TypeKind, TypeRegistry};
 use rustc_hash::{FxHashMap, FxHashSet};
 /// Monomorphization context.
 pub struct Monomorphizer<'a> {
@@ -318,7 +318,24 @@ impl<'a> Monomorphizer<'a> {
                             // conflicts surface at the type check, like
                             // Rust.
                             for (tp, &arg) in gs.type_params.iter().zip(type_args.iter()) {
-                                out.entry(tp.clone()).or_insert(arg);
+                                if arg != doo_core::types::builtin::ANY {
+                                    out.entry(tp.clone()).or_insert(arg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            (TypeKind::Struct { def: decl_def }, TypeKind::Array { element }) => {
+                if decl_def.name.resolve() == doo_core::constants::STD_ARRAY_TYPE {
+                    if let Some(gs) = self
+                        .generic_structs
+                        .get(doo_core::constants::STD_ARRAY_TYPE)
+                    {
+                        if let Some(first) = gs.type_params.first() {
+                            if element != doo_core::types::builtin::ANY {
+                                out.entry(first.clone()).or_insert(element);
                             }
                         }
                     }
@@ -344,7 +361,8 @@ impl<'a> Monomorphizer<'a> {
             .iter()
             .map(|tid| self.registry.display_name(*tid))
             .collect();
-        let mangled = format!("{}__{}", generic_struct.name, type_names.join("_"));
+
+        let mangled = doo_core::constants::mangle_specialization(&generic_struct.name, &type_names);
 
         let type_map = self.build_struct_type_map(generic_struct, concrete_types);
 
@@ -442,6 +460,8 @@ impl<'a> Monomorphizer<'a> {
             }
         }
 
+        self.ensure_array_runtime_fns();
+
         // Phase 3: Iteratively process newly generated specializations.
         // A specialized function may itself call another generic function
         // (e.g., wrap<T> calls identity<T>), so we must keep processing
@@ -496,14 +516,11 @@ impl<'a> Monomorphizer<'a> {
                 ..
             } => {
                 self.process_expr(value);
-                // Inherit the (possibly concretized) type from the value so the
-                // Let binding's recorded type matches what RHS produced.
-                // BUT: only overwrite if the value type is known (not Any).
-                // Any is a sentinel for "unknown type" — the type annotation
-                // (if present) should take priority.
-                if let Some(value_tid) = value.type_id {
-                    if value_tid != doo_core::types::builtin::ANY {
-                        *type_id = Some(value_tid);
+                if type_id.is_none() {
+                    if let Some(value_tid) = value.type_id {
+                        if value_tid != doo_core::types::builtin::ANY {
+                            *type_id = Some(value_tid);
+                        }
                     }
                 }
                 if let Some(tid) = *type_id {
@@ -632,9 +649,27 @@ impl<'a> Monomorphizer<'a> {
                     }
                 }
             }
-            HirExprKind::BinOp { lhs, rhs, .. } => {
+            HirExprKind::BinOp { op, lhs, rhs, .. } => {
                 self.process_expr(lhs);
                 self.process_expr(rhs);
+                if *op == HirBinOp::In {
+                    if self.receiver_array_elem(rhs).is_some() {
+                        let mangled = doo_core::constants::mangle_method(
+                            doo_core::constants::STD_ARRAY_TYPE,
+                            "contains",
+                        );
+                        let call_args = vec![(**rhs).clone(), (**lhs).clone()];
+                        if let Some(call) = self.spec_call(
+                            &mangled,
+                            call_args,
+                            expr.span,
+                            Some(doo_core::types::builtin::BOOL),
+                        ) {
+                            *expr = call;
+                            return;
+                        }
+                    }
+                }
             }
             HirExprKind::UnaryOp { operand, .. } => {
                 self.process_expr(operand);
@@ -644,6 +679,22 @@ impl<'a> Monomorphizer<'a> {
                 method,
                 args,
             } => {
+                if method == "__set" && args.len() == 2 {
+                    if self.receiver_array_elem(receiver).is_some() {
+                        let mut call_args = vec![(**receiver).clone()];
+                        call_args.extend(args.iter().cloned());
+                        if let Some(call) = self.spec_call(
+                            "IndexSet",
+                            call_args,
+                            expr.span,
+                            Some(doo_core::types::builtin::VOID),
+                        ) {
+                            *expr = call;
+                            return;
+                        }
+                    }
+                }
+
                 // Process children first so receiver/arg type_ids are concretized.
                 self.process_expr(receiver);
                 for arg in args {
@@ -685,9 +736,49 @@ impl<'a> Monomorphizer<'a> {
                     }
                 }
             }
-            HirExprKind::Index { object, index, .. } => {
+            HirExprKind::Index { object, index } => {
                 self.process_expr(object);
                 self.process_expr(index);
+                if let Some(_elem) = self.receiver_array_elem(object) {
+                    if let HirExprKind::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } = &index.kind
+                    {
+                        let mut end_expr = (**end).clone();
+                        if *inclusive {
+                            end_expr = HirExpr::new(
+                                HirExprKind::BinOp {
+                                    op: HirBinOp::Add,
+                                    lhs: Box::new(end_expr),
+                                    rhs: Box::new(HirExpr::new(
+                                        HirExprKind::Const(ConstValue::Int(1)),
+                                        index.span,
+                                    )),
+                                },
+                                index.span,
+                            );
+                        }
+                        let mangled = doo_core::constants::mangle_method(
+                            doo_core::constants::STD_ARRAY_TYPE,
+                            "slice",
+                        );
+                        let call_args = vec![(**object).clone(), (**start).clone(), end_expr];
+                        if let Some(call) =
+                            self.spec_call(&mangled, call_args, expr.span, expr.type_id)
+                        {
+                            *expr = call;
+                        }
+                    } else {
+                        let call_args = vec![(**object).clone(), (**index).clone()];
+                        if let Some(call) =
+                            self.spec_call("IndexGet", call_args, expr.span, expr.type_id)
+                        {
+                            *expr = call;
+                        }
+                    }
+                }
             }
             HirExprKind::Array(elements) => {
                 for el in elements {
@@ -887,6 +978,52 @@ impl<'a> Monomorphizer<'a> {
         None
     }
 
+    fn spec_call(
+        &mut self,
+        generic_name: &str,
+        args: Vec<HirExpr>,
+        span: doo_core::Span,
+        type_id: Option<TypeId>,
+    ) -> Option<HirExpr> {
+        let generic = self.generic_functions.get(generic_name)?.clone();
+        let concrete = self.infer_types_from_args(&generic, &args)?;
+        let mangled = self.get_or_create_specialization(&generic, &concrete);
+        let ret = generic
+            .return_type
+            .map(|r| self.substitute_type_id(r, &self.build_type_map(&generic, &concrete)));
+        Some(HirExpr {
+            kind: HirExprKind::Call {
+                func: Box::new(HirExpr {
+                    kind: HirExprKind::Local { name: mangled },
+                    span,
+                    type_id: None,
+                }),
+                args,
+            },
+            span,
+            type_id: ret.or(type_id),
+        })
+    }
+
+    fn array_elem_of(&self, ty: Option<TypeId>) -> Option<TypeId> {
+        let ty = ty?;
+        match &self.registry.get(ty)?.kind {
+            TypeKind::Array { element } => Some(*element),
+            _ => None,
+        }
+    }
+
+    fn receiver_array_elem(&self, receiver: &HirExpr) -> Option<TypeId> {
+        let ty = receiver.type_id.or_else(|| {
+            if let HirExprKind::Local { name } = &receiver.kind {
+                self.binding_types.get(name).copied()
+            } else {
+                None
+            }
+        });
+        self.array_elem_of(ty)
+    }
+
     /// Struct/TypeRef type name of a TypeId, resolved to its GENERIC
     /// origin when the type is a specialization: Array__Int → "Array".
     /// Method templates are named after the generic struct
@@ -913,6 +1050,7 @@ impl<'a> Monomorphizer<'a> {
                 // Not a specialization — use its own name.
                 Some(def.name.resolve().to_string())
             }
+            TypeKind::Array { .. } => Some(doo_core::constants::STD_ARRAY_TYPE.to_string()),
             TypeKind::TypeRef { name } => Some(name.resolve().to_string()),
             _ => None,
         }
@@ -974,7 +1112,8 @@ impl<'a> Monomorphizer<'a> {
             .iter()
             .map(|tid| self.registry.display_name(*tid))
             .collect();
-        let mangled = format!("{}__{}", generic_func.name, type_names.join("_"));
+
+        let mangled = doo_core::constants::mangle_specialization(&generic_func.name, &type_names);
 
         let type_map = self.build_type_map(generic_func, concrete_types);
 
@@ -1093,10 +1232,35 @@ impl<'a> Monomorphizer<'a> {
             HirExprKind::UnaryOp { operand, .. } => {
                 self.substitute_expr(operand, type_map);
             }
-            HirExprKind::MethodCall { receiver, args, .. } => {
+            HirExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
                 self.substitute_expr(receiver, type_map);
-                for arg in args {
+                for arg in args.iter_mut() {
                     self.substitute_expr(arg, type_map);
+                }
+                if let HirExprKind::Local { name: module } = &receiver.kind {
+                    if module == "Ptr" || module == "Mem" {
+                        for arg in args.iter_mut() {
+                            if let HirExprKind::Local { name } = &arg.kind {
+                                let tp_id = self.registry.lookup(name).or_else(|| {
+                                    self.registry.lookup(&format!("__typeparam_{}", name))
+                                });
+                                if let Some(tp) = tp_id {
+                                    if let Some(&concrete) = type_map.get(&tp) {
+                                        *arg = HirExpr::new(
+                                            HirExprKind::Const(ConstValue::Str(
+                                                self.registry.display_name(concrete),
+                                            )),
+                                            arg.span,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             HirExprKind::Field { object, .. } => {
@@ -1199,6 +1363,132 @@ impl<'a> Monomorphizer<'a> {
             }
             // Literals, locals, globals — no types to substitute
             HirExprKind::Const(_) | HirExprKind::Local { .. } | HirExprKind::Global { .. } => {}
+        }
+    }
+
+    fn ensure_array_runtime_fns(&mut self) {
+        let mut elems: Vec<TypeId> = Vec::new();
+        for item in &self.new_pending_scan() {
+            if let HirItem::Function(f) = item {
+                for p in &f.params {
+                    if let Some(t) = p.type_id {
+                        self.collect_array_elems(t, &mut elems);
+                    }
+                }
+                if let Some(t) = f.return_type {
+                    self.collect_array_elems(t, &mut elems);
+                }
+                for s in &f.body {
+                    self.collect_array_elems_stmt(s, &mut elems);
+                }
+            }
+        }
+        for e in elems {
+            for method in ["drop", "clone"] {
+                let name =
+                    doo_core::constants::mangle_method(doo_core::constants::STD_ARRAY_TYPE, method);
+                if self.generic_functions.contains_key(&name) {
+                    let g = self.generic_functions.get(&name).unwrap().clone();
+                    self.get_or_create_specialization(&g, &[e]);
+                }
+            }
+        }
+    }
+
+    fn new_pending_scan(&self) -> Vec<HirItem> {
+        Vec::new()
+    }
+
+    fn collect_array_elems(&self, ty: TypeId, out: &mut Vec<TypeId>) {
+        if let Some(info) = self.registry.get(ty) {
+            if let TypeKind::Array { element } = &info.kind {
+                if !out.contains(element) {
+                    out.push(*element);
+                }
+                self.collect_array_elems(*element, out);
+            }
+        }
+    }
+
+    fn collect_array_elems_stmt(&self, stmt: &HirStmt, out: &mut Vec<TypeId>) {
+        match &stmt.kind {
+            HirStmtKind::Let { type_id, .. } => {
+                if let Some(t) = type_id {
+                    self.collect_array_elems(*t, out);
+                }
+            }
+            HirStmtKind::TupleLet { type_ids, .. } => {
+                for t in type_ids.iter().flatten() {
+                    self.collect_array_elems(*t, out);
+                }
+            }
+            HirStmtKind::Expr(e) => self.collect_array_elems_expr(e, out),
+            HirStmtKind::Assign { target, value } => {
+                self.collect_array_elems_expr(target, out);
+                self.collect_array_elems_expr(value, out);
+            }
+            HirStmtKind::Return(vs) => {
+                for v in vs {
+                    self.collect_array_elems_expr(v, out);
+                }
+            }
+            HirStmtKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                for s in then_block {
+                    self.collect_array_elems_stmt(s, out);
+                }
+                if let Some(es) = else_block {
+                    for s in es {
+                        self.collect_array_elems_stmt(s, out);
+                    }
+                }
+            }
+            HirStmtKind::While { body, .. } => {
+                for s in body {
+                    self.collect_array_elems_stmt(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_array_elems_expr(&self, expr: &HirExpr, out: &mut Vec<TypeId>) {
+        if let Some(t) = expr.type_id {
+            self.collect_array_elems(t, out);
+        }
+        match &expr.kind {
+            HirExprKind::Block { stmts, expr: tail } => {
+                for s in stmts {
+                    self.collect_array_elems_stmt(s, out);
+                }
+                if let Some(t) = tail {
+                    self.collect_array_elems_expr(t, out);
+                }
+            }
+            HirExprKind::Call { func, args } => {
+                self.collect_array_elems_expr(func, out);
+                for a in args {
+                    self.collect_array_elems_expr(a, out);
+                }
+            }
+            HirExprKind::MethodCall { receiver, args, .. } => {
+                self.collect_array_elems_expr(receiver, out);
+                for a in args {
+                    self.collect_array_elems_expr(a, out);
+                }
+            }
+            HirExprKind::Index { object, index } => {
+                self.collect_array_elems_expr(object, out);
+                self.collect_array_elems_expr(index, out);
+            }
+            HirExprKind::BinOp { lhs, rhs, .. } => {
+                self.collect_array_elems_expr(lhs, out);
+                self.collect_array_elems_expr(rhs, out);
+            }
+            _ => {}
         }
     }
 }

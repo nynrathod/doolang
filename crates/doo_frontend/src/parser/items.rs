@@ -693,8 +693,34 @@ impl Parser {
         })?;
 
         let end = self.prev_span();
+
+        let mut impl_type_params: Vec<TypeParam> = Vec::new();
+        if self.check(TokenKind::Lt) {
+            self.advance();
+            loop {
+                let tok = self.current().clone();
+                let tp_span = tok.span;
+                let tp_name = tok.text.clone();
+                impl_type_params.push(TypeParam {
+                    name: tp_name,
+                    constraint: None,
+                    span: tp_span,
+                });
+                self.advance();
+                if self.check(TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if self.check(TokenKind::Gt) {
+                self.advance();
+            }
+        }
+
         Ok(ImplDecl {
             struct_name,
+            type_params: impl_type_params,
             methods,
             decorators: Vec::new(),
             span: start.merge(end),

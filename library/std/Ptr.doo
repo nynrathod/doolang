@@ -1,20 +1,36 @@
-// Raw memory operations — Doo's core::ptr.
-// Readable surface over compiler-provided lowering: these declarations
-// have NO bodies; the compiler emits the LLVM IR for each call site
-// (recognized like Rust's core::intrinsics). Generic over T; knows
-// nothing about any container.
+// Ptr — raw memory intrinsics (Contract 3).
+// Every T-parameterized intrinsic takes T as its FIRST argument (a
+// compile-time type witness). The monomorphizer rewrites the witness
+// to a type-name constant; codegen derives the LLVM element type from
+// it and ignores its runtime value. Ownership effects (D22) are
+// enforced by the ownership checker.
 
 @intrinsic
-fn Read<T>(addr: Int, index: Int) -> T
+fn Read<T>(ty: T, addr: Int, index: Int) -> T
 
 @intrinsic
-fn Write<T>(addr: Int, index: Int, value: T) -> Void
+fn Take<T>(ty: T, addr: Int, index: Int) -> T
 
 @intrinsic
-fn SizeOf<T>(value: T) -> Int
+fn Write<T>(ty: T, addr: Int, index: Int, value: T) -> Void
 
 @intrinsic
-fn CopyBytes(srcAddr: Int, dstAddr: Int, byteCount: Int) -> Void
+fn Swap<T>(ty: T, addr: Int, i: Int, j: Int) -> Void
 
 @intrinsic
-fn DropRange<T>(addr: Int, start: Int, end: Int) -> Void
+fn Shift<T>(ty: T, addr: Int, from: Int, to: Int, count: Int) -> Void
+
+@intrinsic
+fn Transfer<T>(ty: T, src: Int, dst: Int, count: Int) -> Void
+
+@intrinsic
+fn CopyBytes(src: Int, dst: Int, byteCount: Int) -> Void
+
+@intrinsic
+fn DropRange<T>(ty: T, addr: Int, start: Int, end: Int) -> Void
+
+@intrinsic
+fn CloneRange<T>(ty: T, src: Int, dst: Int, count: Int) -> Void
+
+@intrinsic
+fn SizeOf<T>(ty: T) -> Int

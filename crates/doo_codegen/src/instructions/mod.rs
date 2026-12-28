@@ -51,7 +51,6 @@ impl<'ctx> InstructionDispatcher<'ctx> {
                 Box::new(arithmetic::ArithmeticHandler),
                 Box::new(memory::MemoryHandler),
                 Box::new(control_flow::ControlFlowHandler),
-                Box::new(arrays::ArrayHandler),
                 Box::new(maps::MapHandler),
                 Box::new(composites::CompositeHandler),
                 Box::new(calls::CallHandler),

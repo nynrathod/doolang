@@ -19,7 +19,7 @@ impl Lower {
         receiver: &HirExpr,
         method: &str,
         args: &[HirExpr],
-        registry: &mut TypeRegistry,
+        _registry: &mut TypeRegistry,
     ) -> Option<TypeId> {
         // Check if receiver is a module identifier
         let module_name = match &receiver.kind {
@@ -56,13 +56,6 @@ impl Lower {
                 "abs" | "floor" | "ceil" | "round" | "sqrt" | "pow" | "sin" | "cos" | "tan"
                 | "log" | "exp" | "min" | "max" => Some(builtin::FLOAT),
                 "random" => Some(builtin::FLOAT),
-                _ => None,
-            },
-            "Array" => match method {
-                "new" => {
-                    // Array.new() returns Array[Any]
-                    Some(registry.register_array(builtin::ANY))
-                }
                 _ => None,
             },
             _ => None,
@@ -102,69 +95,8 @@ impl Lower {
     ) -> Option<TypeId> {
         let receiver_info = registry.get(receiver_type)?;
         match &receiver_info.kind {
-            TypeKind::Array { element } => {
-                self.infer_array_method_type(*element, method, args, registry)
-            }
             TypeKind::Map { key, value } => {
                 self.infer_map_method_type(*key, *value, method, args, registry)
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn infer_array_method_type(
-        &mut self,
-        elem_type: TypeId,
-        method: &str,
-        args: &mut [HirExpr],
-        registry: &mut TypeRegistry,
-    ) -> Option<TypeId> {
-        match method {
-            "len" | "indexOf" => Some(builtin::INT),
-            "isEmpty" | "contains" => Some(builtin::BOOL),
-            "join" => Some(builtin::STR),
-            "first" | "last" | "pop" => Some(elem_type),
-            "slice" => Some(registry.register_array(elem_type)),
-            "push" | "clear" | "sort" | "reverse" => Some(builtin::VOID),
-            "map" => {
-                let closure_return = args.get_mut(0).and_then(|arg| {
-                    self.apply_closure_signature(arg, &[elem_type], None, registry)
-                });
-                let out_elem = closure_return.unwrap_or(builtin::ANY);
-                Some(registry.register_array(out_elem))
-            }
-            "filter" => {
-                let _ = args.get_mut(0).and_then(|arg| {
-                    self.apply_closure_signature(arg, &[elem_type], Some(builtin::BOOL), registry)
-                });
-                Some(registry.register_array(elem_type))
-            }
-            "reduce" => {
-                let init_type = args
-                    .get(0)
-                    .and_then(|arg| {
-                        arg.type_id.or_else(|| match &arg.kind {
-                            HirExprKind::Const(ConstValue::Int(_)) => Some(builtin::INT),
-                            HirExprKind::Const(ConstValue::Float(_)) => Some(builtin::FLOAT),
-                            HirExprKind::Const(ConstValue::Bool(_)) => Some(builtin::BOOL),
-                            HirExprKind::Const(ConstValue::Str(_)) => Some(builtin::STR),
-                            _ => None,
-                        })
-                    })
-                    .unwrap_or(builtin::ANY);
-                let closure_return = args.get_mut(1).and_then(|arg| {
-                    self.apply_closure_signature(
-                        arg,
-                        &[init_type, elem_type],
-                        Some(init_type),
-                        registry,
-                    )
-                });
-                if init_type != builtin::ANY {
-                    Some(init_type)
-                } else {
-                    Some(closure_return.unwrap_or(builtin::ANY))
-                }
             }
             _ => None,
         }
