@@ -35,6 +35,33 @@ else
     bad "dev_test.doo"
 fi
 
+# ---------------------------------------------------------------- maps
+say "== map functional suite =="
+
+if OUT=$(doo run test_map.doo 2>/dev/null) && echo "$OUT" | grep -q "ALL MAP TESTS PASSED"; then
+    ok "test_map.doo"
+else
+    bad "test_map.doo"
+fi
+
+# The types/iteration/drop suites carry their exact expected output in
+# the EXPECT header comments — compare against the file itself.
+check_expect() { # file
+    GOT=$(doo run "$1" 2>/dev/null | grep -v "Compiled\|hint:")
+    WANT=$(grep "^//   " "$1" | sed 's/^\/\/   //')
+    if [ "$GOT" = "$WANT" ]; then
+        ok "$1 (exact output)"
+    else
+        bad "$1"
+        say "    got:  $(echo "$GOT" | head -2 | tr '\n' '|')"
+        say "    want: $(echo "$WANT" | head -2 | tr '\n' '|')"
+    fi
+}
+
+check_expect test_map_types.doo
+check_expect test_map_iter.doo
+check_expect test_map_drop.doo
+
 # ---------------------------------------------------------------- drop glue
 say "== drop-glue sequence (every destructor exactly once) =="
 
@@ -94,6 +121,32 @@ else
 fi
 
 # ---------------------------------------------------------------- runtime panics
+# ---------------------------------------------------------------- allocation counts (maps)
+say "== allocation counts (LD_PRELOAD malloc counter) =="
+
+# Build the counting shim once (needs cc; skipped silently otherwise).
+if [ ! -x ./libmalloccount.so ] && command -v cc >/dev/null 2>&1; then
+    cc -O2 -fPIC -shared -o libmalloccount.so alloc_map.c -ldl 2>/dev/null
+fi
+
+if [ -x ./libmalloccount.so ]; then
+    if doo build alloc_map.doo >/dev/null 2>&1 && [ -x ./output ]; then
+        MC=$(LD_PRELOAD=./libmalloccount.so ./output 2>&1 | grep -o 'MALLOC_COUNT=[0-9]*' | cut -d= -f2)
+        if [ -n "$MC" ] && [ "$MC" -le 15 ]; then
+            ok "alloc_map.doo (${MC} allocations for 3500 pre-sized ops — no per-op allocation)"
+        elif [ -n "$MC" ]; then
+            bad "alloc_map.doo (${MC} allocations — per-op allocation regression)"
+        else
+            bad "alloc_map.doo (counter produced no report)"
+        fi
+        rm -f ./output
+    else
+        bad "alloc_map.doo (build)"
+    fi
+else
+    say "  (skipped: no cc for the malloc-count shim)"
+fi
+
 say "== runtime panic tests (abort with message) =="
 
 check_panic() { # file, expected-message-substring
@@ -112,6 +165,9 @@ check_panic panic_slice_range.doo       "slice index starts at 3 but ends at 1"
 check_panic panic_capacity_negative.doo "capacity overflow"
 check_panic panic_capacity_overflow.doo "capacity overflow"
 check_panic panic_self_extend.doo       "cannot extend an array with itself"
+check_panic panic_map_missing_key.doo  "map: key not found"
+check_panic panic_map_capacity.doo      "capacity overflow"
+check_panic panic_map_nan_key.doo      "NaN keys are not supported"
 
 # ---------------------------------------------------------------- compile-fail
 say "== compile-fail tests (ownership / mutability / Copy) =="
@@ -131,37 +187,50 @@ check_fail fail_immutable_assign.doo "ASSIGN TO IMMUTABLE"
 check_fail fail_use_after_move.doo   "USE AFTER MOVE"
 check_fail fail_repeat_str.doo       "TYPE MISMATCH"
 check_fail fail_repeat_noncopy.doo   "TYPE MISMATCH"
+check_fail fail_map_key_no_protocol.doo "Eq+Hash requirements"
+check_fail fail_map_key_no_eq.doo        "Eq+Hash requirements"
 
 # ---------------------------------------------------------------- benchmark
 say "== benchmark (Doo vs Rust, 4x1M-element workloads) =="
 
 if [ "${1:-}" = "--bench" ] || [ "${1:-}" = "bench" ]; then
-    BENCHES="push iter map clone"
+    # Median-of-5 methodology: single runs jitter with scheduler noise;
+    # the median is the honest central estimate (audit requirement).
+    BENCHES="push iter map clone map_insert map_lookup map_remove map_strkeys map_iter map_clone"
     for b in $BENCHES; do
         doo build "bench_$b.doo" >/dev/null 2>&1 || { bad "bench_$b.doo (build)"; continue; }
         mv output ".bench_doo_$b"
-        S=$(date +%s%N)
-        ./.bench_doo_$b >/dev/null 2>&1
-        E=$(date +%s%N)
-        DOO_MS=$(( (E - S) / 1000000 ))
-        rm -f ".bench_doo_$b"
 
-        S=$(date +%s%N)
-        ./bench_rust/bench_rust "$b" >/dev/null 2>&1
-        E=$(date +%s%N)
-        RUST_MS=$(( (E - S) / 1000000 ))
+        DOO_RUNS=""
+        RUST_RUNS=""
+        for rep in 1 2 3 4 5; do
+            S=$(date +%s%N); ./.bench_doo_$b >/dev/null 2>&1; E=$(date +%s%N)
+            DOO_RUNS="$DOO_RUNS $(( (E - S) / 1000000 ))"
+            S=$(date +%s%N); ./bench_rust/bench_rust "$b" >/dev/null 2>&1; E=$(date +%s%N)
+            RUST_RUNS="$RUST_RUNS $(( (E - S) / 1000000 ))"
+        done
+        DOO_MS=$(echo $DOO_RUNS | tr ' ' '\n' | sort -n | sed -n 3p)
+        RUST_MS=$(echo $RUST_RUNS | tr ' ' '\n' | sort -n | sed -n 3p)
+        rm -f ".bench_doo_$b"
 
         RATIO="n/a"
         if [ "$RUST_MS" -gt 0 ]; then
             RATIO=$(awk "BEGIN{printf \"%.2f\", $DOO_MS / $RUST_MS}")
         fi
         say "  $b: doo ${DOO_MS}ms  rust ${RUST_MS}ms  ratio ${RATIO}x"
+        say "     doo runs:${DOO_RUNS}  rust runs:${RUST_RUNS}"
     done
 else
     if OUT=$(doo run bench_array.doo 2>/dev/null | norm) && [ "$OUT" = "1000000 499999500000 1999998 999999" ]; then
         ok "bench_array.doo (values match Rust)"
     else
         bad "bench_array.doo"
+        say "    got: $OUT"
+    fi
+    if OUT=$(doo run bench_map.doo 2>/dev/null | norm) && [ "$OUT" = "3999997 1499997500000 1499998500000 3999997 3499997 199999 ALL MAP BENCH DONE" ]; then
+        ok "bench_map.doo (values match Rust)"
+    else
+        bad "bench_map.doo"
         say "    got: $OUT"
     fi
     say "  (run with --bench for the timing comparison against Rust)"

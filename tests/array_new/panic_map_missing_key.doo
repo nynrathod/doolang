@@ -1,0 +1,7 @@
+// m[key] on a missing key panics with the std at() message — the
+// Rust HashMap Index behavior (the checked lookup is get()).
+fn main() -> Int {
+    let m = {"a": 1};
+    print(m["missing"]);
+    return 0;
+}

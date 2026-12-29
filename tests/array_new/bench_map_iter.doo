@@ -1,0 +1,13 @@
+// Full iteration over 1M entries (insertion order). Rust: map_iter.
+fn main() -> Int {
+    let mut m: Map<Int, Int> = Map.new();
+    for i in 0..1000000 {
+        m.set(i, i * 3);
+    };
+    let mut total = 0;
+    for _, v in m {
+        total = total + v;
+    };
+    print(total);
+    return 0;
+}

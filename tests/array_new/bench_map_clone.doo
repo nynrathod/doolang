@@ -1,0 +1,10 @@
+// Clone a 1M-entry map. Rust: map_clone.
+fn main() -> Int {
+    let mut m: Map<Int, Int> = Map.new();
+    for i in 0..1000000 {
+        m.set(i, i * 3);
+    };
+    let c = m.clone();
+    print(c.len() + c[999999]);
+    return 0;
+}

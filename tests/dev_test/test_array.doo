@@ -1,0 +1,341 @@
+struct Bag { items: [Int] }
+
+fn sumOf(items: [Int]) -> Int {
+    let mut total = 0;
+    for v in items { total = total + v; }
+    return total;
+}
+
+fn makeArr(n: Int) -> [Int] {
+    let mut result: [Int] = [];
+    for k in 0..n {
+        result.push(k * 10);
+    }
+    return result;
+}
+
+import std::Array
+import std::Ptr
+import std::Mem
+
+fn main() {
+
+    print("=== 1. Creation & Access ===");
+    let nums = [10, 20, 30, 40, 50];
+    let names = ["Alice", "Bob", "Charlie"];
+    let floats = [1.5, 2.5, 3.5];
+    let bools = [true, false, true];
+    let empty: [Int] = [];
+    let single = [42];
+
+    print("First:", nums[0]);
+    print("Last:", nums[4]);
+    print("Middle:", nums[2]);
+    print("Name:", names[1]);
+    print("Float:", floats[0]);
+    print("Bool:", bools[0]);
+    print("Single:", single[0]);
+    print("Count:", nums.len());
+    print("Empty count:", empty.len());
+    print("");
+
+    print("=== 2. Mutation ===");
+    let mut_arr = [1, 2, 3, 4, 5];
+    print("Before:", mut_arr[0]);
+    mut_arr[0] = 100;
+    mut_arr[4] = 500;
+    print("After [0]:", mut_arr[0]);
+    print("After [4]:", mut_arr[4]);
+    print("Unchanged [2]:", mut_arr[2]);
+    print("");
+
+    print("=== 3. Iteration ===");
+    for name in names {
+        print(name);
+    }
+    for i in 0..nums.len() {
+        print("Index:", i, "Value:", nums[i]);
+    }
+    print("");
+
+    print("=== 4. Push ===");
+    let growable = [1, 2, 3];
+    print("Before push:", growable.len());
+    growable.push(4);
+    growable.push(5);
+    print("After push x2:", growable.len());
+    print("New element:", growable[4]);
+    print("");
+
+    print("=== 5. Clone ===");
+    let original = [10, 20, 30];
+    let copied = original.clone();
+    original[0] = 999;
+    print("Original[0]:", original[0]);
+    print("Clone[0]:", copied[0]);
+    print("");
+
+    print("=== 6. Contains ===");
+    let fruits = ["apple", "banana", "cherry"];
+    print("Has banana:", fruits.contains("banana"));
+    print("Has grape:", fruits.contains("grape"));
+    print("");
+
+    print("=== 7. Nested Arrays ===");
+    let matrix = [[1, 2], [3, 4], [5, 6]];
+    print("Row 0 Col 1:", matrix[0][1]);
+    print("Row 2 Col 0:", matrix[2][0]);
+    print("");
+
+    print("=== 8. Array of Different Types ===");
+    let int_arr = [1, 2, 3];
+    let str_arr = ["x", "y", "z"];
+    let float_arr = [1.1, 2.2, 3.3];
+    let bool_arr = [true, false];
+    print("Int sum:", int_arr[0] + int_arr[1] + int_arr[2]);
+    print("Str:", str_arr[0], str_arr[1], str_arr[2]);
+    print("Float sum:", float_arr[0] + float_arr[1] + float_arr[2]);
+    print("Bool:", bool_arr[0], bool_arr[1]);
+    print("");
+
+    print("=== 9. Large Array ===");
+    let large = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000];
+    print("Count:", large.len());
+    print("First:", large[0]);
+    print("Last:", large[9]);
+    print("Middle:", large[5]);
+    print("");
+
+    print("=== 10. Iterate and Sum ===");
+    let values = [10, 20, 30, 40, 50];
+    let mut total = 0;
+    for v in values {
+        total = total + v;
+    }
+    print("Sum:", total);
+    print("");
+
+    print("=== 11. Iterate and Count ===");
+    let items = ["a", "b", "c", "d", "e"];
+    let mut count = 0;
+    for item in items {
+        count = count + 1;
+    }
+    print("Items counted:", count);
+    print("");
+
+    print("=== 12. Array in Conditional ===");
+    let data = [5, 10, 15, 20, 25];
+    let threshold = 15;
+    for d in data {
+        if d > threshold {
+            print("Above:", d);
+        }
+    }
+    print("");
+
+    print("=== 13. Modify While Iterating ===");
+    let nums2 = [1, 2, 3, 4, 5];
+    for i in 0..nums2.len() {
+        nums2[i] = nums2[i] * 10;
+    }
+    print("After x10:");
+    for n in nums2 {
+        print(n);
+    }
+    print("");
+
+    print("=== 14. isEmpty ===");
+    let empty2: [Int] = [];
+    let nonempty = [1, 2, 3];
+    print("Empty isEmpty:", empty2.isEmpty());
+    print("Nonempty isEmpty:", nonempty.isEmpty());
+    print("");
+
+    print("=== 15. Pop ===");
+    let stack = [10, 20, 30];
+    print("Before pop len:", stack.len());
+    let popped = stack.pop();
+    print("Popped:", popped);
+    print("After pop len:", stack.len());
+    print("Last now:", stack[stack.len() - 1]);
+    print("");
+
+    print("=== 16. First & Last ===");
+    let arr = [100, 200, 300];
+    print("First:", arr.first());
+    print("Last:", arr.last());
+    print("");
+
+    print("=== 17. IndexOf ===");
+    let search = [5, 10, 15, 20, 25];
+    print("Index of 15:", search.indexOf(15));
+    print("Index of 99:", search.indexOf(99));
+    print("");
+
+    print("=== 18. Clear ===");
+    let clearable = [1, 2, 3, 4, 5];
+    print("Before clear:", clearable.len());
+    clearable.clear();
+    print("After clear:", clearable.len());
+    print("");
+
+    print("=== 19. Capacity ===");
+    let captest = [1, 2, 3];
+    print("Capacity:", captest.capacity());
+    print("");
+
+    print("=== 20. Swap ===");
+    let swappable = [1, 2, 3, 4, 5];
+    print("Before swap [0]:", swappable[0]);
+    print("Before swap [4]:", swappable[4]);
+    swappable.swap(0, 4);
+    print("After swap [0]:", swappable[0]);
+    print("After swap [4]:", swappable[4]);
+    print("");
+
+    print("=== 21. Reverse ===");
+    let reversible = [1, 2, 3, 4, 5];
+    print("Before reverse:");
+    for r in reversible {
+        print(r);
+    }
+    reversible.reverse();
+    print("After reverse:");
+    for r in reversible {
+        print(r);
+    }
+    print("");
+
+    print("=== 22. Fill ===");
+    let fillable = [0, 0, 0, 0, 0];
+    fillable.fill(42);
+    print("After fill 42:");
+    for f in fillable {
+        print(f);
+    }
+    print("");
+
+    print("=== 23. Count Occurrences ===");
+    let duplicates = [1, 2, 3, 2, 4, 2, 5];
+    print("Count of 2:", duplicates.count(2));
+    print("Count of 99:", duplicates.count(99));
+    print("");
+
+   print("=== 24. get() with bounds ===");        // [std target]
+    let g = [10, 20, 30];
+    print("get(1):", g.get(1));
+    print("get(-1):", g.get(-1));
+    print("get(99):", g.get(99));
+
+    print("=== 25. insert / removeAt ===");        // [std target]
+    let mut ins = [1, 3];
+    ins.insert(1, 2);
+    ins.insert(0, 0);
+    ins.insert(ins.len(), 4);
+    print("inserted:", ins[0], ins[1], ins[2], ins[3]);
+    let rem = ins.removeAt(0);
+    print("removed:", rem, "first now:", ins[0]);
+
+    print("=== 26. slice ===");                    // [std target]
+    let sl = [1, 2, 3, 4, 5];
+    let mid = sl.slice(1, 4);
+    print("slice len:", mid.len(), "slice[0]:", mid[0]);
+
+    print("=== 27. extend ===");                   // [std target]
+    let mut ex = [1, 2];
+    ex.extend([3, 4]);
+    print("extended len:", ex.len());
+
+    print("=== 28. set() method ===");             // [works today]
+    let mut st = [1, 2, 3];
+    st.set(1, 99);
+    print("set:", st[1]);
+
+    // print("=== 29. map (U != T) ===");             // [std target — monomorphization]
+    // let m = [1, 2, 3, 4];
+    // let dbl = m.map(|n| n * 2);
+    // print("map[0]:", dbl[0]);
+    // let flags = m.map(|n| n > 2);                  // [Int] -> [Bool]
+    // print("flags[0]:", flags[0], "flags[2]:", flags[2]);
+
+    // print("=== 30. filter ===");                   // [std target]
+    // let evens = [1, 2, 3, 4, 5, 6].filter(|n| n % 2 == 0);
+    // print("evens len:", evens.len(), "evens[0]:", evens[0]);
+
+    // print("=== 31. reduce ===");                   // [std target — Str accumulator]
+    // print("sum:", [1, 2, 3, 4].reduce(|acc, n| acc + n, 0));
+    // print("joined:", ["a", "b", "c"].reduce(|acc, w| acc + w, ""));
+
+    // print("=== 32. forEach ===");                  // [std target]
+    // [10, 20, 30].forEach(|n| print("item:", n));
+
+    // print("=== 33. find / every / some ===");      // [std target]
+    // let d = [5, 12, 9, 20];
+    // print("find:", d.find(|n| n > 10));
+    // print("every:", d.every(|n| n < 100));
+    // print("some:", d.some(|n| n > 15));
+    // let e33: [Int] = [];
+    // print("every empty:", e33.every(|n| n > 0));
+    // print("some empty:", e33.some(|n| n > 0));
+
+    print("=== 34. Empty boundaries ===");         // [KNOWN BUGS — crashes today, intentional]
+    let emp: [Int] = [];
+    print("pop empty:", emp.pop());       // today: len = -1 (unguarded gep)
+    print("first empty:", emp.first());   // today: unguarded load
+    print("last empty:", emp.last());
+
+    print("=== 35. Empty queries ===");            // [works today]
+    print("indexOf:", emp.indexOf(1));
+    print("contains:", emp.contains(1));
+    print("count:", emp.count(1));
+
+    print("=== 36. count on Str ===");             // [KNOWN BUG — returns 0 today]
+    print("count a:", ["a", "b", "a", "a"].count("a"));   // expect 3
+
+    print("=== 37. Realloc stress ===");
+    let mut big: [Int] = [];
+    for i in 0..1000 {
+        big.push(i);
+    }
+    print("big len:", big.len(), "big[999]:", big[999]);
+
+    print("=== 38. Clear then push ===");          // [works today]
+    let mut pc = [1, 2, 3];
+    pc.clear();
+    pc.push(7);
+    print("after clear push:", pc[0], "len:", pc.len());
+
+    print("=== 39. Deep clone nested ===");        // [reveals clone depth]
+    let mut a1 = [[1, 2], [3, 4]];
+    let a2 = a1.clone();
+    a1[0][0] = 99;
+    print("orig:", a1[0][0], "clone:", a2[0][0]);  // expect 99 / 1
+
+    print("=== 40. Array in struct field ===");    // [works today — FieldSet write-back]
+    let mut bag = Bag { items: [1, 2] };
+    bag.items.push(3);
+    print("bag len:", bag.items.len(), "bag[2]:", bag.items[2]);
+
+    print("=== 41. Array as fn arg (borrow) ==="); // [the real memory-model test]
+    let arg = [1, 2, 3];
+    print("sum:", sumOf(arg));
+    print("still usable:", arg[0]);                // borrow ⇒ still valid
+
+    print("=== 42. Array from fn ===");            // [ownership transfer]
+    let made = makeArr(3);
+    print("made len:", made.len(), "made[2]:", made[2]);
+
+		    print("=== 43. Std Array (pure std path) ===");
+    let arr = [];
+    print("empty:", arr.isEmpty());
+    arr.push(10);
+    arr.push(20);
+    arr.push(30);
+    print("len:", arr.len());
+       print("capacity:", arr.capacity());
+    print("cap >= 4:", arr.capacity() >= 4);
+    print("");
+
+    print("=== ALL TESTS COMPLETE ===");
+}

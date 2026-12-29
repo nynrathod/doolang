@@ -1,0 +1,7 @@
+// Map.withCapacity's checked capacity bound — the same overflow
+// policy as Array.
+fn main() -> Int {
+    let m: Map<Int, Int> = Map.withCapacity(9223372036854775807);
+    print(m.len());
+    return 0;
+}

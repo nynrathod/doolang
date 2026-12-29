@@ -1,0 +1,109 @@
+// Map iteration — every for-in pattern, in insertion order.
+//
+// EXPECT output (every line, in order):
+//   key,value:
+//   a = 1
+//   b = 2
+//   c = 3
+//   key only:
+//   a
+//   b
+//   c
+//   value only:
+//   1
+//   2
+//   3
+//   wildcard pair:  3
+//   summed:  6
+//   after remove:
+//   a = 1
+//   c = 3
+//   new insert appends:
+//   a = 1
+//   c = 3
+//   d = 4
+//   empty:  0
+//   keys array:  3   a   c   d
+//   values array:  3   1   3   4
+//   retain:
+//   b = 2
+//   clear:  0
+//   ALL ITER DONE
+
+fn main() -> Int {
+    let m = {"a": 1, "b": 2, "c": 3};
+
+    // Full pair iteration, in insertion order.
+    print("key,value:");
+    for key, value in m {
+        print(key, "=", value);
+    };
+
+    // Key-only pattern.
+    print("key only:");
+    for key, _ in m {
+        print(key);
+    };
+
+    // Value-only pattern.
+    print("value only:");
+    for _, value in m {
+        print(value);
+    };
+
+    // Fully wildcard pattern still walks every entry.
+    let mut count = 0;
+    for _, _ in m {
+        count = count + 1;
+    };
+    print("wildcard pair: ", count);
+
+    // Summing values across the iteration.
+    let mut sum = 0;
+    for _, v in m {
+        sum = sum + v;
+    };
+    print("summed: ", sum);
+
+    // Removal keeps the relative order of the remaining entries.
+    m.remove("b");
+    print("after remove:");
+    for key, value in m {
+        print(key, "=", value);
+    };
+
+    // A later insert appends at the end.
+    m.set("d", 4);
+    print("new insert appends:");
+    for key, value in m {
+        print(key, "=", value);
+    };
+
+    // Iterating an empty map runs zero iterations.
+    let mut emptyCount = 0;
+    for _, _ in Map.new() {
+        emptyCount = emptyCount + 1;
+    };
+    print("empty: ", emptyCount);
+
+    // keys()/values() arrays mirror the iteration order.
+    let ks = m.keys();
+    print("keys array: ", ks.len(), " ", ks[0], " ", ks[1], " ", ks[2]);
+    let vs = m.values();
+    print("values array: ", vs.len(), " ", vs[0], " ", vs[1], " ", vs[2]);
+
+    // retain keeps the entries the closure accepts.
+    let r = {"a": 1, "b": 2, "c": 3};
+    r.retain((k: Str, v: Int) -> Bool => v == 2);
+    print("retain:");
+    for key, value in r {
+        print(key, "=", value);
+    };
+
+    // clear empties the map; iteration then does nothing.
+    r.clear();
+    print("clear: ", r.len());
+
+    print("ALL ITER DONE");
+    return 0;
+}

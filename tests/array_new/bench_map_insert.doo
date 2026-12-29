@@ -1,0 +1,9 @@
+// 1M Int->Int inserts (growth included). Rust: bench_rust map_insert.
+fn main() -> Int {
+    let mut m: Map<Int, Int> = Map.new();
+    for i in 0..1000000 {
+        m.set(i, i * 3);
+    };
+    print(m.len() + m[999999]);
+    return 0;
+}

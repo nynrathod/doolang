@@ -1,0 +1,64 @@
+// Map drop-glue sequence — every value drops exactly once, at the
+// right moment (the same proof style as test_array_drop.doo).
+//
+// The map owns its values: set moves in, replace/remove/retain/clear/
+// drop release exactly once, and a clone owns its own copies.
+//
+// EXPECT output (every line, in order):
+//   E 1
+//   E 2
+//   D 1
+//   E 3
+//   E 4
+//   E 5
+//   D 3
+//   E 6
+//   E 7
+//   END
+//   D 2
+//   D 3
+//   D 2
+
+struct Track {
+    id: Int,
+}
+
+impl Track {
+    fn drop(self) -> Void {
+        print("D", self.id);
+    }
+}
+
+fn main() -> Int {
+    // Two values move into the map; nothing drops yet.
+    print("E 1");
+    let mut m: Map<Int, Track> = Map.new();
+    m.set(1, Track { id: 1 });
+    m.set(2, Track { id: 2 });
+    print("E 2");
+
+    // Replacing a key drops the old value exactly once.
+    m.set(1, Track { id: 3 });
+    print("E 3");
+
+    // A clone owns deep copies; both maps stay alive.
+    let c = m.clone();
+    print("E 4");
+
+    // remove moves the value out to the caller; it drops when the
+    // caller's binding dies (at scope end), not here.
+    let r = m.remove(2);
+    print("E 5");
+
+    // retain drops the filtered value immediately.
+    m.retain((k: Int, v: Track) -> Bool => v.id != 3);
+    print("E 6");
+
+    // clear on the now-empty map drops nothing.
+    m.clear();
+    print("E 7");
+
+    print("END");
+    // Scope end: r's removed value, then the clone's two copies.
+    return 0;
+}
