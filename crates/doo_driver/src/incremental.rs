@@ -123,22 +123,21 @@ impl CompilationCache {
         }
     }
 
-    /// Hash the current compiler binary by reading its header bytes + file size.
-    /// Different builds produce different binary content, making this reliable
-    /// across WSL/Windows filesystem boundaries (unlike mtime).
+    /// Hash the current compiler binary.
+    ///
+    /// The FULL binary content is hashed. A header-only sample missed
+    /// small code changes landing past the first pages (observed: a
+    /// monomorphizer fix produced a byte-identical first 8KB and the
+    /// same size, so stale artifacts kept running). Reading a few MB
+    /// once per compile is negligible next to codegen.
     fn current_compiler_hash() -> u64 {
         use std::io::Read;
         if let Ok(exe) = std::env::current_exe() {
             if let Ok(mut f) = std::fs::File::open(&exe) {
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                // Read first 8KB of binary (PE/ELF header + code start)
-                let mut buf = [0u8; 8192];
-                let n = f.read(&mut buf).unwrap_or(0);
-                // Append file size for additional discrimination
-                let mut data = Vec::with_capacity(n + 8);
-                data.extend_from_slice(&buf[..n]);
-                data.extend_from_slice(&len.to_le_bytes());
-                return Self::hash_bytes(&data);
+                let mut data = Vec::new();
+                if f.read_to_end(&mut data).is_ok() {
+                    return Self::hash_bytes(&data);
+                }
             }
         }
         0

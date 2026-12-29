@@ -28,7 +28,13 @@ pub struct Parser {
 impl Parser {
     /// Create a new parser from a lexer. Pre-tokenizes the entire input.
     pub fn new(source: &str, file_id: u32) -> Self {
-        let lexer = Lexer::new(source, file_id);
+        Self::new_with_span_offset(source, file_id, 0)
+    }
+
+    /// Create a parser whose token spans are offset by `span_base` —
+    /// see `Lexer::new_with_span_offset` (global program span space).
+    pub fn new_with_span_offset(source: &str, file_id: u32, span_base: u32) -> Self {
+        let lexer = Lexer::new_with_span_offset(source, file_id, span_base);
         let mut tokens: Vec<Token> = lexer.collect();
 
         // Architectural Invariant: The parser requires a trailing `Eof` token

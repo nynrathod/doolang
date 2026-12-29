@@ -339,6 +339,10 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     let t = Instant::now();
     let mut program = program;
     let mut loader = ModuleLoader::new();
+    // Imported modules parse into the GLOBAL span space: their spans
+    // start past the main file's. This makes every span in the merged
+    // program identify its file unambiguously.
+    loader.set_span_base(source.len() as u32);
     let import_resolution = resolve_imports(&program, &mut loader, &project_root)?;
 
     // Collect import errors (previously silently dropped)
@@ -380,18 +384,31 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     program.items.extend(import_resolution.items);
 
     // Register all imported module sources in the session's SourceMap.
-    // The loader assigns file_ids starting from 1, and SourceMap.add_file()
-    // returns sequential indices. We must add them in file_id order so
-    // indices match.
+    // The loader assigns file_ids starting from 1 (0 is the main
+    // file), and SourceMap.add_file() returns sequential indices — we
+    // add in file_id order so indices match. Each module was parsed
+    // with a GLOBAL span base (offset past the main file and every
+    // earlier module); add_file derives the same bases from the
+    // cumulative layout, and the assert proves they agree.
     let mut imported = loader.imported_sources().to_vec();
-    imported.sort_by_key(|(fid, _, _)| *fid);
-    for (expected_id, name, src) in &imported {
+    imported.sort_by_key(|(fid, _, _, _)| *fid);
+    for (expected_id, name, src, expected_base) in &imported {
         let actual_id = session.source_map.borrow_mut().add_file(name, src);
         debug_assert_eq!(
             actual_id,
             doo_core::FileId(*expected_id),
             "file_id mismatch for {}",
             name
+        );
+        let (_, local) = session
+            .source_map
+            .borrow()
+            .resolve_global_span(doo_core::Span::new(*expected_base, *expected_base))
+            .expect("span base must resolve");
+        debug_assert_eq!(
+            local.start, 0,
+            "span base mismatch for {} (expected {})",
+            name, expected_base
         );
     }
     timings.push(("Import resolution", t.elapsed()));

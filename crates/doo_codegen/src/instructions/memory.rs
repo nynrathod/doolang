@@ -607,36 +607,8 @@ pub(crate) fn clone_struct<'ctx>(
     // Get or create struct type
     let struct_type = ctx.lookup_struct_type(struct_name)?;
 
-    // CRITICAL: Use LLVM's size_of() IntValue DIRECTLY as malloc argument.
-    // DO NOT extract via get_zero_extended_constant() — it fails on ConstantExpr
-    // (sizeof returns ConstantExpr, not ConstantInt), causing fallback to
-    // fields.len() * 8 which is WRONG when fields contain enums (16 bytes, not 8).
-    // This was the root cause of heap buffer overflow crashes in JSON tests.
-    let struct_size_val = struct_type.size_of().unwrap_or_else(|| {
-        // Fallback: compute size accounting for enum fields (16 bytes each)
-        let mut offset: u64 = 0;
-        for (_, type_id) in fields.iter() {
-            let field_size = match ctx.get_type_kind(*type_id) {
-                Some(doo_core::types::TypeKind::Enum { .. }) => 16, // { i32, ptr }
-                _ => 8, // Int, Float, Bool, Str(ptr), Array(ptr), Map(ptr), Struct(ptr)
-            };
-            // Align to 8 bytes
-            offset = (offset + 7) & !7;
-            offset += field_size;
-        }
-        // Pad to 8-byte alignment and ensure minimum 16 bytes
-        let padded = ((offset + 7) & !7).max(16);
-        i64_type.const_int(padded, false)
-    });
-
-    // Get or declare malloc
-    let malloc_fn = ctx
-        .module
-        .get_function(ffi_names::MALLOC)
-        .unwrap_or_else(|| {
-            let fn_ty = ptr_type.fn_type(&[i64_type.into()], false);
-            ctx.module.add_function(ffi_names::MALLOC, fn_ty, None)
-        });
+    // The clone's size — used to zero the fresh slot.
+    let struct_size_val = struct_type.size_of()?;
 
     // Handle null pointer case — needed for optional/error fields that can be null.
     // Returns const_null on null path (preserving original semantics), then passes
@@ -656,14 +628,10 @@ pub(crate) fn clone_struct<'ctx>(
     // Clone block: do the actual cloning
     ctx.builder.position_at_end(clone_block);
 
-    // Allocate new struct using LLVM-computed size
-    let dst_ptr = ctx
-        .builder
-        .build_call(malloc_fn, &[struct_size_val.into()], "clone_struct")
-        .ok()?
-        .try_as_basic_value()
-        .basic()?
-        .into_pointer_value();
+    // The clone lives in a fresh STACK slot — struct values are never
+    // heap-boxed (the value ABI). After LLVM's SROA this disappears
+    // entirely; no malloc, no free.
+    let dst_ptr = ctx.alloca_in_entry_block(struct_type, "clone_struct")?;
 
     // Zero-initialize to prevent garbage in unset struct fields
     let memset_fn = ctx
@@ -829,9 +797,17 @@ pub(crate) fn clone_array<'ctx>(
         .build_call(fn_val, &[src_ptr.into()], "std_clone_arr")
         .ok()?
         .try_as_basic_value()
-        .basic()?
-        .into_pointer_value();
-    Some(out)
+        .basic()?;
+    // The std clone returns the Array by value (aggregate); put it in
+    // a fresh stack slot and hand out the slot pointer.
+    if out.is_struct_value() {
+        let struct_ty = out.into_struct_value().get_type();
+        let slot = ctx.alloca_in_entry_block(struct_ty, "std_clone_slot")?;
+        ctx.builder.build_store(slot, out).ok();
+        Some(slot)
+    } else {
+        Some(out.into_pointer_value())
+    }
 }
 
 /// Clone a map by allocating new memory and copying key-value pairs.
@@ -1188,7 +1164,10 @@ pub(crate) fn emit_drop_legacy<'ctx>(ctx: &mut CodegenContext<'ctx>, var_name: &
                 .iter()
                 .map(|f| (f.name.resolve().to_string(), f.type_id))
                 .collect();
-            drop_struct_box(ctx, ptr, type_id, &struct_name, &field_pairs);
+            // A named struct value travels as a pointer to its STACK
+            // slot — drop the fields and run the user drop, never free
+            // the slot itself.
+            drop_struct_slot(ctx, ptr, type_id, &struct_name, &field_pairs);
         }
 
         Some(TypeKind::Array { element }) => {
@@ -1344,6 +1323,9 @@ fn drop_struct_box<'ctx>(
     struct_name: &str,
     fields: &[(String, doo_core::types::TypeId)],
 ) {
+    // BOX semantics: the bytes were heap-allocated by a container
+    // boundary (struct field, enum payload, tuple element) — release
+    // the box after the drops.
     if let Some(ty) = ty {
         if let Some(fn_name) = struct_drop_fn_name(ctx, ty, struct_name) {
             if let Some(f) = ctx.module.get_function(&fn_name) {
@@ -1353,15 +1335,41 @@ fn drop_struct_box<'ctx>(
             }
         }
     }
-    drop_struct(ctx, box_ptr, struct_name, fields);
+    drop_struct(ctx, box_ptr, struct_name, fields, true);
 }
 
-/// Drop a struct by dropping each field, then freeing the struct memory.
+/// Drop a struct VALUE in its stack slot: the user `drop` method when
+/// declared, else the generic field drops. The slot itself is an
+/// alloca — never freed. (Struct values live in stack slots since the
+/// value ABI change; only container boundaries box them, and those
+/// go through `drop_struct_box`.)
+fn drop_struct_slot<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    slot_ptr: inkwell::values::PointerValue<'ctx>,
+    ty: Option<doo_core::types::TypeId>,
+    struct_name: &str,
+    fields: &[(String, doo_core::types::TypeId)],
+) {
+    if let Some(ty) = ty {
+        if let Some(fn_name) = struct_drop_fn_name(ctx, ty, struct_name) {
+            if let Some(f) = ctx.module.get_function(&fn_name) {
+                let _ = ctx.builder.build_call(f, &[slot_ptr.into()], "drop_struct_user");
+                return;
+            }
+        }
+    }
+    drop_struct(ctx, slot_ptr, struct_name, fields, false);
+}
+
+/// Drop a struct by dropping each field. `free_self` releases the
+/// struct's own memory — only when that memory is a heap box; a stack
+/// slot is never freed.
 fn drop_struct<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     ptr: inkwell::values::PointerValue<'ctx>,
     struct_name: &str,
     fields: &[(String, doo_core::types::TypeId)],
+    free_self: bool,
 ) {
     // Null check
     let is_null = match ctx.builder.build_is_null(ptr, "struct_is_null") {
@@ -1500,9 +1508,11 @@ fn drop_struct<'ctx>(
         }
     }
 
-    // Free the struct itself
-    let free_fn = get_or_declare_free(ctx);
-    let _ = ctx.builder.build_call(free_fn, &[ptr.into()], "");
+    // Free the struct itself — box allocations only, never slots.
+    if free_self {
+        let free_fn = get_or_declare_free(ctx);
+        let _ = ctx.builder.build_call(free_fn, &[ptr.into()], "");
+    }
     let _ = ctx.builder.build_unconditional_branch(continue_block);
 
     // Continue block
@@ -1698,7 +1708,10 @@ fn drop_array<'ctx>(
                             .iter()
                             .map(|f| (f.name.resolve().to_string(), f.type_id))
                             .collect();
-                        drop_struct(ctx, elem_ptr_val, &sname, &pairs);
+                        // Buffer elements are stored inline — the
+                        // element pointer addresses the buffer, never
+                        // a heap box to free.
+                        drop_struct(ctx, elem_ptr_val, &sname, &pairs, false);
                     }
                     Some(TypeKind::Array { element }) => {
                         drop_array(ctx, elem_ptr_val, *element);
@@ -2119,7 +2132,10 @@ pub(crate) fn emit_drop_range_glue<'ctx>(
     start: inkwell::values::IntValue<'ctx>,
     end: inkwell::values::IntValue<'ctx>,
 ) -> Option<()> {
-    let elem = ctx.get_llvm_type(ty);
+    // The element's MEMORY representation: struct elements are inline
+    // aggregates — the stride must be the aggregate size, not the
+    // pointer value representation (8 bytes).
+    let elem = ctx.get_llvm_memory_type(ty);
     let sz = elem.size_of()?;
     let base = ctx
         .builder
@@ -2233,27 +2249,23 @@ pub(crate) fn emit_drop_at<'ctx>(
         }
 
         TypeKind::Array { element } => {
-            // The element slot holds the nested Array box pointer: load
-            // it, then run the std drop specialization.
-            if let Ok(elem_val) = ctx.builder.build_load(ctx.ptr_type(), ptr, "dr_arr") {
-                drop_std_array_at(ctx, elem_val.into_pointer_value(), *element);
-            }
+            // Elements are stored INLINE in the buffer: `ptr` already
+            // addresses the nested Array's slot — run the std drop
+            // specialization on it directly.
+            drop_std_array_at(ctx, ptr, *element);
         }
 
         TypeKind::Struct { def } => {
-            // The element slot holds the boxed struct pointer: load
-            // it, then run the user drop method if present (which
-            // replaces the generic field glue), else the generic
-            // field drop — either way the box is released.
-            if let Ok(elem_val) = ctx.builder.build_load(ctx.ptr_type(), ptr, "dr_struct") {
-                let box_ptr = elem_val.into_pointer_value();
-                let fields: Vec<(String, doo_core::types::TypeId)> = def
-                    .fields
-                    .iter()
-                    .map(|f| (f.name.resolve().to_string(), f.type_id))
-                    .collect();
-                drop_struct_box(ctx, box_ptr, Some(ty), def.name.resolve(), &fields);
-            }
+            // Elements are stored INLINE in the buffer: `ptr` addresses
+            // the element itself. Run the user drop method if present
+            // (which replaces the generic field glue), else the generic
+            // field drop. The element slot is never freed.
+            let fields: Vec<(String, doo_core::types::TypeId)> = def
+                .fields
+                .iter()
+                .map(|f| (f.name.resolve().to_string(), f.type_id))
+                .collect();
+            drop_struct_slot(ctx, ptr, Some(ty), def.name.resolve(), &fields);
         }
         _ => {}
     }
@@ -2266,7 +2278,10 @@ pub(crate) fn emit_clone_range_glue<'ctx>(
     dst: inkwell::values::IntValue<'ctx>,
     count: inkwell::values::IntValue<'ctx>,
 ) -> Option<()> {
-    let elem = ctx.get_llvm_type(ty);
+    // The element's MEMORY representation: struct/collection
+    // elements are inline aggregates — the stride must be the
+    // aggregate size.
+    let elem = ctx.get_llvm_memory_type(ty);
     let sz = elem.size_of()?;
     let kind = ctx.get_type_kind(ty);
 
@@ -2364,28 +2379,29 @@ pub(crate) fn emit_clone_range_glue<'ctx>(
                 .map(|p| p.into())
                 .unwrap_or(v)
         }
+        // Struct and `[T]` elements are stored INLINE: `src_elem`
+        // addresses the value itself. Clone it into a fresh slot, then
+        // load the aggregate back out and store it inline at the
+        // destination.
         Some(TypeKind::Struct { def }) => {
-            let v = ctx
-                .builder
-                .build_load(ctx.ptr_type(), src_elem, "cr_st")
-                .ok()?;
+            let struct_ty = elem.into_struct_type();
             let fields: Vec<(String, doo_core::types::TypeId)> = def
                 .fields
                 .iter()
                 .map(|f| (f.name.resolve().to_string(), f.type_id))
                 .collect();
-            clone_struct(ctx, v.into_pointer_value(), def.name.resolve(), &fields)
-                .map(|p| p.into())
-                .unwrap_or(v)
+            let cloned_slot =
+                clone_struct(ctx, src_elem, def.name.resolve(), &fields)?;
+            ctx.builder
+                .build_load(struct_ty, cloned_slot, "cr_st_load")
+                .ok()?
         }
         Some(TypeKind::Array { element }) => {
-            let v = ctx
-                .builder
-                .build_load(ctx.ptr_type(), src_elem, "cr_ar")
-                .ok()?;
-            clone_array(ctx, v.into_pointer_value(), *element)
-                .map(|p| p.into())
-                .unwrap_or(v)
+            let struct_ty = elem.into_struct_type();
+            let cloned_slot = clone_array(ctx, src_elem, *element)?;
+            ctx.builder
+                .build_load(struct_ty, cloned_slot, "cr_ar_load")
+                .ok()?
         }
         _ => ctx.builder.build_load(elem, src_elem, "cr_v").ok()?,
     };

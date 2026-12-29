@@ -45,6 +45,13 @@ pub struct Monomorphizer<'a> {
     struct_specializations: FxHashMap<(String, Vec<TypeId>), (String, TypeId)>,
 
     concrete_function_names: FxHashSet<String>,
+    /// Every known function's return type (generic templates map to
+    /// their generic return; specializations to the substituted one).
+    /// HIR inference leaves calls to user functions untyped in some
+    /// shapes (`let made = makeArr(3)`), and indexing/borrowing the
+    /// result then needs the callee's signature — the authority for
+    /// what the call produces.
+    function_return_types: FxHashMap<String, Option<TypeId>>,
 }
 
 impl<'a> Monomorphizer<'a> {
@@ -59,6 +66,7 @@ impl<'a> Monomorphizer<'a> {
             binding_types: FxHashMap::default(),
             struct_specializations: FxHashMap::default(),
             concrete_function_names: FxHashSet::default(),
+            function_return_types: FxHashMap::default(),
         }
     }
 
@@ -140,6 +148,43 @@ impl<'a> Monomorphizer<'a> {
                 })
             }
             TypeKind::Struct { def } => {
+                // A struct instantiation with RECORDED type args
+                // (including deferred ones — Array<U> inside generic
+                // code): substitute each arg; when they all become
+                // concrete, resolve to the matching specialization.
+                if let Some((origin, args)) = self.registry.struct_type_args(tid) {
+                    if !args.is_empty() {
+                        let substituted: Vec<TypeId> = args
+                            .iter()
+                            .map(|&a| self.substitute_type_id(a, type_map))
+                            .collect();
+                        if substituted != args {
+                            // No TypeParam may survive; ANY is allowed —
+                            // it resolves to the Array__Any form (the
+                            // unresolved-element instantiation), matching
+                            // the pre-deferred behavior for inference-
+                            // driven specializations.
+                            let all_concrete = substituted.iter().all(|t| {
+                                !matches!(
+                                    self.registry.get(*t).map(|i| &i.kind),
+                                    Some(TypeKind::TypeParam { .. })
+                                )
+                            });
+                            if all_concrete {
+                                if let Some(gs) = self.generic_structs.get(&origin).cloned() {
+                                    let (_, new_tid) =
+                                        self.get_or_create_struct_specialization(
+                                            &gs, &substituted,
+                                        );
+                                    return new_tid;
+                                }
+                                // Fall through if the origin generic is
+                                // unknown here.
+                            }
+                        }
+                        return tid;
+                    }
+                }
                 // A generic struct referenced from a specialized context
                 // (e.g. the `self` parameter of _method_Array_push):
                 // substitute its type parameters through the map and
@@ -285,6 +330,20 @@ impl<'a> Monomorphizer<'a> {
             (TypeKind::Array { element: a }, TypeKind::Array { element: b }) => {
                 self.unify_type_param(a, b, out);
             }
+            // Function vs function: unify params AND the return — this
+            // is how `map<U>(self, f: (T) -> U)` binds U from the
+            // closure's declared return type. Without it, U falls back
+            // to Any and the result array is specialized for the wrong
+            // element type.
+            (
+                TypeKind::Function { sig: decl_sig },
+                TypeKind::Function { sig: actual_sig },
+            ) if decl_sig.params.len() == actual_sig.params.len() => {
+                for (x, y) in decl_sig.params.iter().zip(actual_sig.params.iter()) {
+                    self.unify_type_param(*x, *y, out);
+                }
+                self.unify_type_param(decl_sig.return_type, actual_sig.return_type, out);
+            }
             (TypeKind::Map { key: k1, value: v1 }, TypeKind::Map { key: k2, value: v2 }) => {
                 self.unify_type_param(k1, k2, out);
                 self.unify_type_param(v1, v2, out);
@@ -308,7 +367,28 @@ impl<'a> Monomorphizer<'a> {
             // type arguments — push(self: Array<T>) called with
             // self: Array__Int binds T=Int. Reads the registry — the
             // single source of truth for generic instantiation.
-            (TypeKind::Struct { def: decl_def }, TypeKind::Struct { .. }) => {
+            (
+                TypeKind::Struct { def: decl_def },
+                TypeKind::Struct { .. },
+            ) => {
+                // Two recorded instantiations of the SAME origin (a
+                // deferred Array__T decl vs an Array__Int actual, or
+                // two deferred forms) unify pairwise on their args —
+                // the param flows through the args.
+                if let (Some((decl_origin, decl_args)), Some((act_origin, act_args))) = (
+                    self.registry.struct_type_args(decl),
+                    self.registry.struct_type_args(actual),
+                ) {
+                    if decl_origin == act_origin
+                        && decl_args.len() == act_args.len()
+                        && !decl_args.is_empty()
+                    {
+                        for (x, y) in decl_args.iter().zip(act_args.iter()) {
+                            self.unify_type_param(*x, *y, out);
+                        }
+                        return;
+                    }
+                }
                 if let Some((generic_name, type_args)) = self.registry.struct_type_args(actual) {
                     if generic_name == decl_def.name.resolve() {
                         if let Some(gs) = self.generic_structs.get(&generic_name) {
@@ -328,6 +408,21 @@ impl<'a> Monomorphizer<'a> {
             }
 
             (TypeKind::Struct { def: decl_def }, TypeKind::Array { element }) => {
+                // A recorded Array instantiation — including DEFERRED
+                // ones from generic-code annotations (`a: Array<T>` in
+                // the std templates resolves to a deferred Array__T
+                // instantiation) — bridges with the `[T]` kind by
+                // unifying its element arg with the actual element.
+                if let Some((origin, args)) = self.registry.struct_type_args(decl) {
+                    if origin == doo_core::constants::STD_ARRAY_TYPE {
+                        if let Some(&arg0) = args.first() {
+                            if element != doo_core::types::builtin::ANY {
+                                self.unify_type_param(arg0, element, out);
+                            }
+                            return;
+                        }
+                    }
+                }
                 if decl_def.name.resolve() == doo_core::constants::STD_ARRAY_TYPE {
                     if let Some(gs) = self
                         .generic_structs
@@ -438,6 +533,8 @@ impl<'a> Monomorphizer<'a> {
         for item in program.items.drain(..) {
             match item {
                 HirItem::Function(ref f) if !f.type_params.is_empty() => {
+                    self.function_return_types
+                        .insert(f.name.clone(), f.return_type);
                     self.generic_functions.insert(f.name.clone(), f.clone());
                 }
                 HirItem::Struct(ref s) if !s.type_params.is_empty() => {
@@ -445,6 +542,8 @@ impl<'a> Monomorphizer<'a> {
                 }
                 other => {
                     if let HirItem::Function(f) = &other {
+                        self.function_return_types
+                            .insert(f.name.clone(), f.return_type);
                         self.concrete_function_names.insert(f.name.clone());
                     }
                     concrete_items.push(other);
@@ -566,25 +665,37 @@ impl<'a> Monomorphizer<'a> {
                 // Index targets are stores, not reads: a[i] = v rewrites
                 // to an IndexSet lang-item call before generic processing,
                 // so the target is never lowered as an IndexGet read.
-                let mut rewrite: Option<HirStmt> = None;
-                if let HirExprKind::Index { object, index } = &target.kind {
-                    if self.receiver_array_elem(object).is_some() {
-                        let mut call_args = vec![(**object).clone(), (**index).clone()];
-                        call_args.push(value.clone());
-                        let span = target.span;
-                        if let Some(call) = self.spec_call(
-                            "IndexSet",
-                            call_args,
-                            span,
-                            Some(doo_core::types::builtin::VOID),
-                        ) {
-                            rewrite = Some(HirStmt::new(HirStmtKind::Expr(call), span));
+                if matches!(target.kind, HirExprKind::Index { .. }) {
+                    // Process the stored value FIRST — it may contain
+                    // index reads of its own (`a[i] = a[i] * 10`) that
+                    // must specialize to IndexGet calls before the
+                    // store is built, or they reach MIR as raw Index
+                    // nodes and fail with an unresolved generic.
+                    self.process_expr(value);
+                    if let HirExprKind::Index { object, index } = &mut target.kind {
+                        // Concretize the object too: for nested targets
+                        // (`a[i][j] = v`) it is itself an Index read that
+                        // must become an IndexGet call — its array-typed
+                        // result is what IndexSet receives. Skipping this
+                        // leaves the target as a read of a read and the
+                        // store silently lands in a dead temp.
+                        self.process_expr(&mut **object);
+                        self.process_expr(&mut **index);
+                        if self.receiver_array_elem(object).is_some() {
+                            let call_args = vec![(**object).clone(), (**index).clone(), value.clone()];
+                            let span = target.span;
+                            if let Some(call) = self.spec_call(
+                                "IndexSet",
+                                call_args,
+                                span,
+                                Some(doo_core::types::builtin::VOID),
+                            ) {
+                                let stmt_span = target.span;
+                                *stmt = HirStmt::new(HirStmtKind::Expr(call), stmt_span);
+                                return;
+                            }
                         }
                     }
-                }
-                if let Some(new_stmt) = rewrite {
-                    *stmt = new_stmt;
-                    return;
                 }
                 self.process_expr(target);
                 self.process_expr(value);
@@ -679,6 +790,20 @@ impl<'a> Monomorphizer<'a> {
                                 }
                             }
                         }
+                    } else if expr.type_id.is_none()
+                        || expr.type_id == Some(doo_core::types::builtin::ANY)
+                    {
+                        // Non-generic call: the callee's declared return
+                        // type is the authority when HIR inference left
+                        // the call untyped. Without this, `let made =
+                        // makeArr(3); made[2]` loses the element type
+                        // and the index never specializes.
+                        if let Some(ret) = self.function_return_types.get(name).copied().flatten()
+                        {
+                            if ret != doo_core::types::builtin::ANY {
+                                expr.type_id = Some(ret);
+                            }
+                        }
                     }
                 }
             }
@@ -714,6 +839,14 @@ impl<'a> Monomorphizer<'a> {
             } => {
                 if method == "__set" && args.len() == 2 {
                     if self.receiver_array_elem(receiver).is_some() {
+                        // Process children first so receiver/arg type_ids
+                        // are concretized — the stored value may itself
+                        // contain index reads (`a[i] = a[i] * 10`) that
+                        // must specialize before the store is built.
+                        self.process_expr(receiver);
+                        for arg in args.iter_mut() {
+                            self.process_expr(arg);
+                        }
                         let mut call_args = vec![(**receiver).clone()];
                         call_args.extend(args.iter().cloned());
                         if let Some(call) = self.spec_call(
@@ -1180,13 +1313,23 @@ impl<'a> Monomorphizer<'a> {
             *ret = self.substitute_type_id(*ret, &type_map);
         }
 
+        // Record the specialization's concrete return type so any call
+        // that later targets the mangled name resolves types from it.
+        self.function_return_types
+            .insert(mangled.clone(), specialized.return_type);
+
         // Substitute error type
         if let Some(ref mut err) = specialized.error_type {
             *err = self.substitute_type_id(*err, &type_map);
         }
 
-        // Substitute types in the body
-        self.substitute_stmts(&mut specialized.body, &type_map);
+        // Substitute types in the body. The (already substituted)
+        // return type rides along: a generic-struct literal whose
+        // declared type is still the GENERIC (`let r: Array<U> =
+        // Array { ... }` — U is a type param, so the annotation
+        // resolves to the generic) takes its element type from the
+        // function's return — the result IS the returned value.
+        self.substitute_stmts_ret(&mut specialized.body, &type_map, specialized.return_type);
 
         // Cache and store
         self.specializations.insert(key, mangled.clone());
@@ -1202,11 +1345,111 @@ impl<'a> Monomorphizer<'a> {
         }
     }
 
+    /// Body substitution that also knows the function's substituted
+    /// return type (see the call site for why a result literal needs
+    /// it).
+    fn substitute_stmts_ret(
+        &mut self,
+        stmts: &mut [HirStmt],
+        type_map: &FxHashMap<TypeId, TypeId>,
+        return_type: Option<TypeId>,
+    ) {
+        for stmt in stmts {
+            self.substitute_stmt_with_ret(stmt, type_map, return_type);
+        }
+    }
+
     fn substitute_stmt(&mut self, stmt: &mut HirStmt, type_map: &FxHashMap<TypeId, TypeId>) {
+        self.substitute_stmt_with_ret(stmt, type_map, None)
+    }
+
+    fn substitute_stmt_with_ret(
+        &mut self,
+        stmt: &mut HirStmt,
+        type_map: &FxHashMap<TypeId, TypeId>,
+        return_type: Option<TypeId>,
+    ) {
         match &mut stmt.kind {
             HirStmtKind::Let { value, type_id, .. } => {
                 if let Some(ref mut tid) = type_id {
                     *tid = self.substitute_type_id(*tid, type_map);
+                }
+                // Annotation is the authority for a generic-struct
+                // literal. `let r: Array<U> = Array { ... }` inside a
+                // method specialized with T→Track, U→Int must rewrite
+                // the literal to Array__Int — the declared element
+                // type, not the ambient first param (which produced
+                // Array__Track and a corrupt result buffer). Runs
+                // BEFORE the ambient expr walk so the literal's name
+                // is still the generic name here.
+                let binding_tid = *type_id;
+                if let HirExprKind::Struct { name, .. } = &value.kind {
+                    let generic_name = name.clone();
+                    if let (Some(binding), Some(generic_struct)) = (
+                        binding_tid,
+                        self.generic_structs.get(&generic_name).cloned(),
+                    ) {
+                        if !generic_struct.type_params.is_empty() {
+                            // The annotation is (or substitutes to) an
+                            // instantiation of this generic — its recorded
+                            // type args, substituted through the ambient
+                            // map, give the literal's specialization.
+                            // Source 1: the annotation's recorded type
+                            // arguments (an instantiation like
+                            // Array<Int>).
+                            // Source 2: the function's return type —
+                            // the generic annotation (`Array<U>` with U
+                            // a type param resolves to the GENERIC) and
+                            // the result is what the function returns.
+                            let recorded = self.registry.struct_type_args(binding);
+                            let return_origin = return_type
+                                .and_then(|r| self.registry.struct_type_args(r));
+                            let effective: Option<(String, Vec<TypeId>)> =
+                                match (&recorded, &return_origin) {
+                                    (Some((o, a)), _) if o == &generic_name => {
+                                        Some((o.clone(), a.clone()))
+                                    }
+                                    (None, Some((o, a))) if o == &generic_name => {
+                                        Some((o.clone(), a.clone()))
+                                    }
+                                    _ => None,
+                                };
+                            if let Some((_origin, args)) = effective {
+                                {
+                                    let substituted: Vec<TypeId> = args
+                                        .iter()
+                                        .map(|a| self.substitute_type_id(*a, type_map))
+                                        .collect();
+                                    let is_unbound = |t: &TypeId| {
+                                        *t == doo_core::types::builtin::ANY
+                                            || self
+                                                .registry
+                                                .get(*t)
+                                                .map(|i| {
+                                                    matches!(
+                                                        &i.kind,
+                                                        TypeKind::TypeParam { .. }
+                                                    )
+                                                })
+                                                .unwrap_or(false)
+                                    };
+                                    if substituted.iter().all(|t| !is_unbound(t)) {
+                                        let (mangled, new_tid) = self
+                                            .get_or_create_struct_specialization(
+                                                &generic_struct,
+                                                &substituted,
+                                            );
+                                        if let HirExprKind::Struct { name, .. } =
+                                            &mut value.kind
+                                        {
+                                            *name = mangled;
+                                        }
+                                        value.type_id = Some(new_tid);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 self.substitute_expr(value, type_map);
             }
@@ -1232,9 +1475,9 @@ impl<'a> Monomorphizer<'a> {
                 ..
             } => {
                 self.substitute_expr(condition, type_map);
-                self.substitute_stmts(then_block, type_map);
+                self.substitute_stmts_ret(then_block, type_map, return_type);
                 if let Some(else_stmts) = else_block {
-                    self.substitute_stmts(else_stmts, type_map);
+                    self.substitute_stmts_ret(else_stmts, type_map, return_type);
                 }
             }
             HirStmtKind::While {
@@ -1243,8 +1486,8 @@ impl<'a> Monomorphizer<'a> {
                 increment,
             } => {
                 self.substitute_expr(condition, type_map);
-                self.substitute_stmts(body, type_map);
-                self.substitute_stmts(increment, type_map);
+                self.substitute_stmts_ret(body, type_map, return_type);
+                self.substitute_stmts_ret(increment, type_map, return_type);
             }
             HirStmtKind::Return(exprs) => {
                 for e in exprs {

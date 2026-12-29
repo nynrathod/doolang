@@ -536,6 +536,28 @@ impl Parser {
             } else {
                 elements.push(self.parse_expression()?);
             }
+            // `[value; count]` — repeat construction. Rust's vec![v; n]:
+            // one growable array with `count` initialized copies of
+            // `value`. Desugars here to the std constructor call
+            // `Array.repeat(value, count)` — ordinary static-method
+            // syntax, no compiler Array codegen anywhere.
+            if self.check(TokenKind::Semi) && elements.len() == 1 {
+                self.advance();
+                let count = self.parse_expression()?;
+                let end_span = self.expect(TokenKind::RBracket)?;
+                let call_span = span.merge(end_span);
+                return Ok(Expr::new(
+                    ExprKind::MethodCall {
+                        object: Box::new(Expr::new(
+                            ExprKind::Ident("Array".to_string()),
+                            span,
+                        )),
+                        method: "repeat".to_string(),
+                        args: vec![elements.remove(0), count],
+                    },
+                    call_span,
+                ));
+            }
             if !self.check(TokenKind::RBracket) {
                 self.expect(TokenKind::Comma)?;
             }

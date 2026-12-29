@@ -26,7 +26,10 @@ impl DiagnosticEmitter {
     }
 
     pub fn emit(&mut self, err: &CompilerError, source_map: &SourceMap) -> io::Result<()> {
-        let ctx = source_map.span_context(err.file_id, err.span);
+        let (file_id, local_span) = source_map
+            .resolve_global_span(err.span)
+            .unwrap_or((err.file_id, err.span));
+        let ctx = source_map.span_context(file_id, local_span);
 
         self.write_severity_label(err.severity)?;
         self.set_color(Color::White, true)?;
@@ -104,14 +107,20 @@ impl DiagnosticEmitter {
         let mut by_file: std::collections::BTreeMap<&str, Vec<&CompilerError>> =
             std::collections::BTreeMap::new();
         for err in errors {
-            let filename = source_map.filename(err.file_id);
+            let (fid, _) = source_map
+                .resolve_global_span(err.span)
+                .unwrap_or((err.file_id, err.span));
+            let filename = source_map.filename(fid);
             by_file.entry(filename).or_default().push(err);
         }
 
         for (filename, file_errors) in &by_file {
             writeln!(self.stream, "{}", filename)?;
             for err in file_errors {
-                let ctx = source_map.span_context(err.file_id, err.span);
+                let (fid, local_span) = source_map
+                    .resolve_global_span(err.span)
+                    .unwrap_or((err.file_id, err.span));
+                let ctx = source_map.span_context(fid, local_span);
                 write!(self.stream, "  ")?;
                 self.write_severity_label_short(err.severity)?;
                 self.set_color(Color::White, false)?;
@@ -138,7 +147,10 @@ impl DiagnosticEmitter {
     }
 
     pub fn emit_detailed(&mut self, err: &CompilerError, source_map: &SourceMap) -> io::Result<()> {
-        let ctx = source_map.span_context(err.file_id, err.span);
+        let (file_id, local_span) = source_map
+            .resolve_global_span(err.span)
+            .unwrap_or((err.file_id, err.span));
+        let ctx = source_map.span_context(file_id, local_span);
         let line_num = ctx.line;
 
         self.write_severity_label(err.severity)?;
@@ -157,7 +169,7 @@ impl DiagnosticEmitter {
         writeln!(self.stream, "  |")?;
 
         if line_num > 1 {
-            let prev = source_map.line_text(err.file_id, line_num - 1);
+            let prev = source_map.line_text(file_id, line_num - 1);
             write!(self.stream, "{:>3} | ", line_num - 1)?;
             writeln!(self.stream, "{}", prev)?;
         }
@@ -173,7 +185,7 @@ impl DiagnosticEmitter {
         self.reset_color()?;
         writeln!(self.stream, " {}", err.message)?;
 
-        let next = source_map.line_text(err.file_id, line_num + 1);
+        let next = source_map.line_text(file_id, line_num + 1);
         if !next.is_empty() {
             write!(self.stream, "{:>3} | ", line_num + 1)?;
             writeln!(self.stream, "{}", next)?;

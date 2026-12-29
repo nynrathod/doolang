@@ -26,7 +26,11 @@ impl Lower {
                 if let Some(const_expr) = self.known_consts.get(name).cloned() {
                     return self.lower_expr(&const_expr);
                 }
-                HirExprKind::Local { name: name.clone() }
+                // Hygienic reference: the scope stack maps source names
+                // to the (possibly renamed) HIR binding names.
+                HirExprKind::Local {
+                    name: self.resolve_name(name),
+                }
             }
 
             ExprKind::Binary { left, op, right } => HirExprKind::BinOp {
@@ -178,10 +182,20 @@ impl Lower {
                 message: Box::new(self.lower_expr(message)),
             },
 
-            ExprKind::Closure { params, body, .. } => HirExprKind::Closure {
-                params: params.iter().map(|(n, _)| (n.clone(), None)).collect(),
-                body: Box::new(self.lower_expr(body)),
-            },
+            ExprKind::Closure { params, body, .. } => {
+                // The closure body is its own scope; its params bind inside.
+                self.push_scope();
+                let hir_params = params
+                    .iter()
+                    .map(|(n, _)| (self.define_binding(n), None))
+                    .collect();
+                let lowered = self.lower_expr(body);
+                self.pop_scope();
+                HirExprKind::Closure {
+                    params: hir_params,
+                    body: Box::new(lowered),
+                }
+            }
 
             ExprKind::Match { values, arms } => {
                 let lowered_values: Vec<HirExpr> =
@@ -281,12 +295,14 @@ impl Lower {
                 // `None` is the empty Optional literal: the engine's
                 // optional values are raw words where zero (or a null
                 // pointer) means absent — exactly what `??` tests.
-                if name == "None" && !self.var_types.contains_key(name) {
+                if name == "None" && !self.var_types.contains_key(&self.resolve_name(name)) {
                     return HirExpr::new(HirExprKind::Const(ConstValue::Int(0)), expr.span);
                 }
-                // Look up the variable type if tracked
-                let kind = HirExprKind::Local { name: name.clone() };
-                if let Some(&type_id) = self.var_types.get(name) {
+                // Hygienic reference: the scope stack maps source names
+                // to the (possibly renamed) HIR binding names.
+                let hir_name = self.resolve_name(name);
+                let kind = HirExprKind::Local { name: hir_name.clone() };
+                if let Some(&type_id) = self.var_types.get(&hir_name) {
                     return HirExpr::with_type(kind, type_id, expr.span);
                 }
                 kind
@@ -658,25 +674,48 @@ impl Lower {
                 // Save var_types before lowering closure body.
                 // Closure-local variables (e.g., `let s = a + b;`) must NOT leak into
                 // subsequent closures that reuse the same name (e.g., `(s) => s.len()`).
+                // The body is its own scope; its params bind inside it.
                 let saved_var_types = self.var_types.clone();
+                self.push_scope();
+                let hir_params: Vec<(String, Option<TypeId>)> = params
+                    .iter()
+                    .map(|(n, t)| {
+                        (
+                            self.define_binding(n),
+                            t.as_ref().map(|tt| self.resolve_type_expr(tt, registry)),
+                        )
+                    })
+                    .collect();
                 let mut body_hir = self.lower_expr_typed(body, registry);
+                self.pop_scope();
                 // Restore var_types — closure-scoped bindings are discarded
                 self.var_types = saved_var_types;
                 if let Some(ret_type) = return_type {
                     body_hir.type_id = Some(self.resolve_type_expr(ret_type, registry));
                 }
-                HirExprKind::Closure {
-                    params: params
+                let closure_sig = FunctionSig {
+                    params: hir_params
                         .iter()
-                        .map(|(n, t)| {
-                            (
-                                n.clone(),
-                                t.as_ref().map(|tt| self.resolve_type_expr(tt, registry)),
-                            )
-                        })
-                        .collect(),
-                    body: Box::new(body_hir),
-                }
+                        .map(|(_, t)| t.unwrap_or(doo_core::types::builtin::ANY))
+                        .collect::<Vec<_>>(),
+                    return_type: body_hir
+                        .type_id
+                        .unwrap_or(doo_core::types::builtin::ANY),
+                    error_type: None,
+                    is_closure: true,
+                };
+                let closure_type_id = registry.register_function(closure_sig);
+                // Early return: the closure's own type is its function
+                // signature, so generic call inference can unify type
+                // params against the declared return.
+                return HirExpr::with_type(
+                    HirExprKind::Closure {
+                        params: hir_params,
+                        body: Box::new(body_hir),
+                    },
+                    closure_type_id,
+                    expr.span,
+                );
             }
 
             ExprKind::Match { values, arms } => {

@@ -131,6 +131,7 @@ impl Lower {
     }
 
     pub(crate) fn lower_function(&mut self, f: &FunctionDecl) -> HirFunction {
+        self.begin_function_scope(&f.params.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
         let params = f
             .params
             .iter()
@@ -144,6 +145,7 @@ impl Lower {
             .collect();
 
         let body = f.body.iter().map(|stmt| self.lower_stmt(stmt)).collect();
+        self.end_function_scope();
 
         let decorators = f
             .decorators
@@ -178,6 +180,7 @@ impl Lower {
         for (_i, _stmt) in f.body.iter().enumerate() {}
         // Clear variable types for new function scope
         self.var_types.clear();
+        self.begin_function_scope(&f.params.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
 
         // Register type parameters as placeholders in the registry
         for tp in &f.type_params {
@@ -227,6 +230,7 @@ impl Lower {
             .iter()
             .map(|stmt| self.lower_stmt_typed(stmt, registry))
             .collect();
+        self.end_function_scope();
 
         let decorators = f
             .decorators

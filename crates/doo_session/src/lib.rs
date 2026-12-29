@@ -275,38 +275,21 @@ impl CompileSession {
         };
 
         let mut session = session;
-        session.load_stdlib()?;
+        // NOTE: std sources are NOT pre-registered here. The module
+        // loader parses and registers every imported file (with global
+        // span bases) after import resolution — pre-registering here
+        // would double-add files and shift every file id, breaking the
+        // loader's id assignment and the FileId::DUMMY = main file
+        // fallback.
+        let _ = &mut session;
         Ok(session)
     }
 
-    /// Load standard library source files into the source map.
-    ///
-    /// Searches for .doo files in the stdlib directory and registers
-    /// them with the SourceMap for diagnostic rendering.
-    /// Silently succeeds if no stdlib directory is found — single-file
-    /// scripts do not require a stdlib.
-    pub fn load_stdlib(&mut self) -> Result<(), CompilerError> {
-        if self.stdlib_path.as_os_str().is_empty() || !self.stdlib_path.exists() {
-            return Ok(());
-        }
-
-        let std_files = collect_doo_files(&self.stdlib_path);
-
-        let mut sm = self.source_map.borrow_mut();
-        for file_path in std_files {
-            let display_name = file_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown.doo")
-                .to_string();
-
-            if let Ok(source) = std::fs::read_to_string(&file_path) {
-                let file_id = sm.add_file(&display_name, &source);
-                self.file_id_map.insert(file_path, file_id);
-            }
-        }
-
-        Ok(())
+    /// Standard library path this session resolved (the loader reads
+    /// .doo sources from it; nothing registers them into the SourceMap
+    /// here — see the note in `new`).
+    pub fn stdlib_dir(&self) -> &std::path::Path {
+        &self.stdlib_path
     }
 
     /// Load the package dependency graph from doo.toml.

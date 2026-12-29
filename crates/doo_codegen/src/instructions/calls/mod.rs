@@ -55,6 +55,12 @@ impl<'ctx> InstructionHandler<'ctx> for CallHandler {
                         let result = cs.try_as_basic_value().basic();
                         match result {
                             Some(val) => {
+                                // Struct returns arrive as LLVM aggregates.
+                                // Materialize into a stack slot immediately:
+                                // every consumer of a struct value works
+                                // through a slot pointer (field access,
+                                // receivers, args, drops). Never a heap box.
+                                let val = materialize_struct_result(ctx, val);
                                 if let Some(dest_name) = dest {
                                     let dest_str = resolve(*dest_name);
                                     ctx.set_temp(&dest_str, val);
@@ -77,6 +83,26 @@ impl<'ctx> InstructionHandler<'ctx> for CallHandler {
             }
             _ => None,
         }
+    }
+}
+
+/// An aggregate call result (struct returned by value) is stored into
+/// a fresh stack slot; the value flowing onward is the slot pointer —
+/// the same representation a struct literal or a struct local has.
+fn materialize_struct_result<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    val: BasicValueEnum<'ctx>,
+) -> BasicValueEnum<'ctx> {
+    if !val.is_struct_value() {
+        return val;
+    }
+    let struct_ty = val.into_struct_value().get_type();
+    match ctx.alloca_in_entry_block(struct_ty, "struct_ret_slot") {
+        Some(slot) => {
+            ctx.builder.build_store(slot, val).ok();
+            slot.into()
+        }
+        None => val,
     }
 }
 

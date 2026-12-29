@@ -438,15 +438,54 @@ impl TypeRegistry {
         }
 
         // Inside generic code the arguments may themselves be type
-        // parameters (e.g. `Array<T>` in Array.doo's own methods): no
-        // specialization — resolve to the generic type itself.
+        // parameters (e.g. `Array<T>` in Array.doo's own methods, or
+        // `Array<U>` for a method's U-param result). Collapsing to the
+        // generic loses WHICH param the instantiation names — and with
+        // it, return-type substitution (map<U>'s Array<U> result would
+        // re-specialize against the wrong ambient param). Instead the
+        // instantiation is registered as a DEFERRED specialization
+        // whose recorded args still name the type params, so a later
+        // substitute with {U → Int} resolves it to Array__Int.
         if arg_tids.iter().any(|&a| {
             matches!(
                 self.types.get(&a).map(|i| &i.kind),
                 Some(TypeKind::TypeParam { .. })
             )
         }) {
-            return Some(generic_id);
+            let deferred_name = format!(
+                "{}__{}",
+                generic_name,
+                arg_tids
+                    .iter()
+                    .map(|&t| self.display_name(t))
+                    .collect::<Vec<_>>()
+                    .join("_")
+            );
+            if let Some(existing) = self.lookup(&deferred_name) {
+                return Some(existing);
+            }
+            let generic_info = match self.types.get(&generic_id) {
+                Some(i) => i,
+                None => return Some(generic_id),
+            };
+            let mut new_def = match &generic_info.kind {
+                TypeKind::Struct { def } => def.clone(),
+                _ => return Some(generic_id),
+            };
+            new_def.name = Symbol::intern(&deferred_name);
+            // Fields substitute by param name — a TypeParam arg maps to
+            // itself, so the fields keep the generic shape.
+            let mut subst: FxHashMap<String, TypeId> = FxHashMap::default();
+            for (p, &a) in params.iter().zip(arg_tids.iter()) {
+                subst.insert(p.clone(), a);
+            }
+            for field in &mut new_def.fields {
+                field.type_id = self.substitute_params_by_name(field.type_id, &subst);
+            }
+            let spec_id = self.define_struct(new_def);
+            self.struct_type_args
+                .insert(spec_id, (generic_name.to_string(), arg_tids.to_vec()));
+            return Some(spec_id);
         }
 
         let mut subst: FxHashMap<String, TypeId> = FxHashMap::default();

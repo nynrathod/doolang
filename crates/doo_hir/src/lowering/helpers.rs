@@ -31,7 +31,14 @@ impl Lower {
     pub(crate) fn pattern_to_expr(&mut self, pattern: &Pattern) -> HirExpr {
         match &pattern.kind {
             PatternKind::Ident(name) => {
-                HirExpr::new(HirExprKind::Local { name: name.clone() }, pattern.span)
+                // Assignment targets resolve through the scope stack like
+                // any reference (hygienic binding names).
+                HirExpr::new(
+                    HirExprKind::Local {
+                        name: self.resolve_name(name),
+                    },
+                    pattern.span,
+                )
             }
             PatternKind::Wildcard => HirExpr::new(
                 HirExprKind::Local {

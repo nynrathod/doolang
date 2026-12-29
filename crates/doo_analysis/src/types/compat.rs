@@ -109,7 +109,18 @@ pub fn types_compatible(a: TypeId, b: TypeId, registry: &TypeRegistry) -> bool {
         std_array_family_element(a, registry),
         std_array_family_element(b, registry),
     ) {
+        let is_typeparam = |t: Option<TypeId>| match t {
+            Some(tid) => matches!(
+                registry.get(tid).map(|i| &i.kind),
+                Some(TypeKind::TypeParam { .. })
+            ),
+            None => false,
+        };
         return match (elem_a, elem_b) {
+            // A deferred element (still a type param — generic code,
+            // e.g. Array<U> inside Array.doo) is polymorphic: it
+            // accepts any concrete element.
+            (ea, eb) if is_typeparam(ea) || is_typeparam(eb) => true,
             (Some(ea), Some(eb)) => types_compatible(ea, eb, registry),
             // The unspecialized generic side accepts any element type.
             _ => true,

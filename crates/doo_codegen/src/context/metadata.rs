@@ -2,6 +2,14 @@
 
 use doo_core::types::{TypeId, TypeKind};
 
+/// The Array<T> specialization struct name for an element's display
+/// name — the same formula the monomorphizer's
+/// `get_or_create_struct_specialization` uses, so a `[T]` TypeId and
+/// the corresponding Array__<T> struct resolve to one LLVM layout.
+pub(crate) fn array_spec_name(elem_display: String) -> String {
+    doo_core::constants::mangle_specialization(doo_core::constants::STD_ARRAY_TYPE, &[elem_display])
+}
+
 use super::CodegenContext;
 use rustc_hash::FxHashMap;
 
@@ -166,10 +174,16 @@ impl<'ctx> CodegenContext<'ctx> {
     /// Returns None if the TypeId doesn't refer to a struct.
     pub fn get_struct_name_from_type_id(&self, type_id: TypeId) -> Option<String> {
         let type_info = self.type_registry.get(type_id)?;
-        if let TypeKind::Struct { def } = &type_info.kind {
-            Some(def.name.resolve().to_string())
-        } else {
-            None
+        match &type_info.kind {
+            TypeKind::Struct { def } => Some(def.name.resolve().to_string()),
+            // The `[T]` syntax kind and `Array<T>` specializations are
+            // ONE type (the purity decision): a `[T]` TypeId names the
+            // same specialization the monomorphizer creates, via the
+            // same name formula — one layout, one truth.
+            TypeKind::Array { element } => Some(array_spec_name(
+                self.type_registry.display_name(*element),
+            )),
+            _ => None,
         }
     }
 

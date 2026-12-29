@@ -108,3 +108,47 @@ pub const DOO_NULL_TO_STR: &str = "doo_null_to_str";
 
 /// Free a string allocated by doo_int_to_str / doo_float_to_str / etc.
 pub const DOO_STR_FREE: &str = "doo_str_free";
+
+// ============================================================================
+// Tier A Symbol Classification
+// ============================================================================
+
+/// True when `name` is a Tier A runtime ABI symbol — the external
+/// functions the HIR lowering desugars surface syntax into (print,
+/// to-string conversions, allocation, panics, runtime). These are
+/// program-level names, exactly like user functions and statics:
+/// they are never owned local values, so the ownership analyzer
+/// must never move-track them. One list, one truth — add new Tier A
+/// symbols here and nowhere else.
+pub fn is_tier_a_runtime_symbol(name: &str) -> bool {
+    matches!(
+        name,
+        DOO_PRINT_STR
+            | DOO_PRINTLN
+            | DOO_FLUSH
+            | DOO_INT_TO_STR
+            | DOO_FLOAT_TO_STR
+            | DOO_BOOL_TO_STR
+            | DOO_NULL_TO_STR
+            | DOO_STR_FREE
+            | DOO_ALLOC
+            | DOO_FREE
+            | DOO_REALLOC
+            | "doo_abort"
+            | DOO_SPAWN
+            | DOO_SPAWN_DETACH
+            | DOO_SPAWN_BLOCKING
+            | DOO_SCOPE_CREATE
+            | DOO_SCOPE_SPAWN
+            | DOO_SCOPE_WAIT
+            | DOO_SCOPE_FREE
+            | DOO_TASK_AWAIT
+            | DOO_TASK_CANCEL
+            | DOO_TASK_FREE
+            | DOO_RUNTIME_INIT
+            | DOO_RUNTIME_BLOCK_ON
+            | DOO_SLEEP
+            | DOO_SLEEP_ASYNC
+            | DOO_TIMEOUT
+    )
+}

@@ -12,6 +12,63 @@ use doo_mir::sym::resolve;
 use doo_mir::{MirInstr, MirInstrKind, MirOperand};
 use inkwell::values::BasicValueEnum;
 
+/// Box a struct-typed field value for inline storage in a container
+/// that outlives the value's frame (a struct field, tuple element,
+/// enum payload, or Option word).
+///
+/// Struct VALUES travel as slot pointers (stack allocas); a container
+/// storing one must own bytes that survive the source frame, so the
+/// aggregate is copied into a heap box. The owning drop path frees
+/// the box. Non-struct values pass through untouched.
+pub(crate) fn box_struct_field_value<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    val: BasicValueEnum<'ctx>,
+    field_ty_id: Option<doo_core::types::TypeId>,
+) -> BasicValueEnum<'ctx> {
+    let Some(tid) = field_ty_id else {
+        return val;
+    };
+    if !ctx.is_struct_type_id(tid) {
+        return val;
+    }
+    // The value must be a slot pointer; load the aggregate.
+    if !val.is_pointer_value() {
+        return val;
+    }
+    let Some(name) = ctx.get_struct_name_from_type_id(tid) else {
+        return val;
+    };
+    let Some(struct_ty) = ctx.get_or_build_struct_type(&name) else {
+        return val;
+    };
+    let Ok(agg) = ctx
+        .builder
+        .build_load(struct_ty, val.into_pointer_value(), "field_load")
+    else {
+        return val;
+    };
+    let Some(size) = struct_ty.size_of() else {
+        return val;
+    };
+    let ptr_type = ctx.ptr_type();
+    let malloc_fn = ctx
+        .module
+        .get_function(ffi_names::MALLOC)
+        .unwrap_or_else(|| {
+            let fn_ty = ptr_type.fn_type(&[ctx.context.i64_type().into()], false);
+            ctx.module.add_function(ffi_names::MALLOC, fn_ty, None)
+        });
+    if let Some(call) = ctx.builder.build_call(malloc_fn, &[size.into()], "field_box").ok() {
+        if let Some(BasicValueEnum::PointerValue(box_ptr)) =
+            call.try_as_basic_value().basic()
+        {
+            ctx.builder.build_store(box_ptr, agg).ok();
+            return box_ptr.into();
+        }
+    }
+    val
+}
+
 /// Composite instruction handler.
 pub struct CompositeHandler;
 
@@ -496,69 +553,41 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                     };
                 let struct_type = ctx.get_struct_type(&sname, &field_types);
 
-                // CRITICAL: Use LLVM's size_of() IntValue DIRECTLY as malloc argument.
-                // DO NOT extract via get_zero_extended_constant() — it fails on ConstantExpr
-                // (sizeof returns ConstantExpr, not ConstantInt), causing wrong fallback sizes.
-                // This was the root cause of heap buffer overflow for structs with enum fields.
-                let i64_type = ctx.context.i64_type();
-                let struct_size_val = struct_type.size_of().unwrap_or_else(|| {
-                    // Fallback: compute size accounting for enum fields (16 bytes each)
-                    let mut offset: u64 = 0;
-                    if let Some(field_type_ids) = ctx.get_struct_field_types(&sname) {
-                        for type_id in &field_type_ids {
-                            let field_size = match ctx.get_type_kind(*type_id) {
-                                Some(doo_core::types::TypeKind::Enum { .. }) => 16,
-                                _ => 8,
-                            };
-                            offset = (offset + 7) & !7;
-                            offset += field_size;
-                        }
-                    } else {
-                        offset = (fields.len() as u64) * 8;
-                    }
-                    let padded = ((offset + 7) & !7).max(16);
-                    i64_type.const_int(padded, false)
-                });
-                let ptr_type = ctx.ptr_type();
-
-                // Get or declare malloc for heap allocation
-                let malloc_fn = ctx
-                    .module
-                    .get_function(doo_core::constants::ffi_names::MALLOC)
-                    .unwrap_or_else(|| {
-                        let fn_ty = ptr_type.fn_type(&[i64_type.into()], false);
-                        ctx.module
-                            .add_function(doo_core::constants::ffi_names::MALLOC, fn_ty, None)
-                    });
-
-                // Heap allocate the struct (so Drop can free it)
-                let struct_ptr = ctx
-                    .builder
-                    .build_call(malloc_fn, &[struct_size_val.into()], &dest_str)
-                    .ok()?
-                    .try_as_basic_value()
-                    .basic()?
-                    .into_pointer_value();
-
-                // Get field type IDs for proper boxing
-                let _field_type_ids = ctx.get_struct_field_types(&sname);
-
-                // Store field values using P06-remapped physical indices
-                // (remap computed by get_struct_type during struct creation)
+                // Build the aggregate value directly — no allocation yet.
+                // Field values are assembled in declaration order using
+                // P06-remapped physical indices so the literal and
+                // get_struct_type's layout always agree.
+                let field_type_ids = ctx.get_struct_field_types(&sname).unwrap_or_default();
+                let mut struct_val = struct_type.get_undef();
                 for (logical_i, (_, value)) in fields.iter().enumerate() {
-                    let physical_i = ctx.physical_field_index(&sname, logical_i);
+                    let physical_i = ctx.physical_field_index(&sname, logical_i) as u32;
+                    let field_ty_id = field_type_ids.get(logical_i).copied();
                     if let Some(val) = operand_to_value(ctx, value) {
-                        if let Ok(ptr) = ctx.builder.build_struct_gep(
-                            struct_type,
-                            struct_ptr,
-                            physical_i as u32,
-                            "field_ptr",
-                        ) {
-                            // Store value directly - enum struct types are now stored by value
-                            ctx.builder.build_store(ptr, val).ok();
+                        // Struct-typed fields store a BOXED copy: the
+                        // field's lifetime is the struct's (it can
+                        // outlive the frame the value came from), and
+                        // the owning drop path frees the box. Scalar
+                        // fields store inline as before.
+                        let stored = box_struct_field_value(ctx, val, field_ty_id);
+                        if let Ok(s) =
+                            ctx.builder
+                                .build_insert_value(struct_val, stored, physical_i, "sf")
+                        {
+                            struct_val = s.into_struct_value();
                         }
                     }
                 }
+
+                // The struct's SLOT: a stack alloca in the entry block.
+                // Struct values travel as slot pointers (the value ABI);
+                // the bytes live here — never on the heap. After LLVM's
+                // SROA + inlining, non-escaping slots are promoted to
+                // SSA registers — Rust's codegen for aggregates.
+                let Some(struct_ptr) = ctx.alloca_in_entry_block(struct_type, &dest_str) else {
+                    return None;
+                };
+                let stored_val: BasicValueEnum<'ctx> = struct_val.into();
+                ctx.builder.build_store(struct_ptr, stored_val).ok();
 
                 // Track that this dest variable holds a struct of this type
                 ctx.set_temp_struct_type(&dest_str, &sname);

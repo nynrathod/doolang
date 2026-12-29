@@ -49,7 +49,11 @@ fn witness_type(ctx: &CodegenContext<'_>, args: &[MirOperand], idx: usize) -> Op
 }
 
 fn elem_llvm<'ctx>(ctx: &CodegenContext<'ctx>, ty: TypeId) -> Option<BasicTypeEnum<'ctx>> {
-    Some(ctx.get_llvm_type(ty))
+    // The element's MEMORY representation: struct elements live inline
+    // in the buffer (24-byte Array descriptors, 16-byte Points), so
+    // gep math and sizeof must use the aggregate type, not the pointer
+    // value representation.
+    Some(ctx.get_llvm_memory_type(ty))
 }
 
 fn int_val<'ctx>(
@@ -130,6 +134,17 @@ fn emit_read<'ctx>(
         .ok()?;
     let elem_ptr = unsafe { ctx.builder.build_gep(elem, base, &[index], "read_elem") }.ok()?;
     let val = ctx.builder.build_load(elem, elem_ptr, "read_val").ok()?;
+    // A struct element loads as an aggregate — materialize it into a
+    // stack slot so the value travels as a slot pointer like every
+    // other struct value.
+    let val = if val.is_struct_value() {
+        let struct_ty = val.into_struct_value().get_type();
+        let slot = ctx.alloca_in_entry_block(struct_ty, "read_slot")?;
+        ctx.builder.build_store(slot, val).ok();
+        slot.into()
+    } else {
+        val
+    };
     if let Some(d) = dest {
         ctx.set_temp(&resolve(*d), val);
         ctx.set_variable_type(&resolve(*d), ty);
@@ -151,7 +166,19 @@ fn emit_write<'ctx>(
         .build_int_to_ptr(addr, ctx.ptr_type(), "write_base")
         .ok()?;
     let elem_ptr = unsafe { ctx.builder.build_gep(elem, base, &[index], "write_elem") }.ok()?;
-    let store_val = coerce(ctx, value, elem);
+    // Struct elements store inline: the value operand is a slot
+    // pointer — load the aggregate out of it first.
+    let store_val = if elem.is_struct_type() && value.is_pointer_value() {
+        ctx.builder
+            .build_load(
+                elem.into_struct_type(),
+                value.into_pointer_value(),
+                "write_agg",
+            )
+            .unwrap_or(value)
+    } else {
+        coerce(ctx, value, elem)
+    };
     ctx.builder.build_store(elem_ptr, store_val).ok()?;
     Some(dummy(ctx))
 }

@@ -63,9 +63,15 @@ pub struct ModuleLoader {
     debug: bool,
     /// Next file_id to assign (main.doo is 0, imports start at 1)
     next_file_id: u32,
-    /// Registered source files: (file_id, display_name, source_content)
+    /// Next global span base: file N's spans start at the total length
+    /// of the main file plus every previously parsed module. This puts
+    /// every module's spans in one program-wide offset space, so any
+    /// span identifies its file unambiguously (see
+    /// `Lexer::new_with_span_offset`).
+    next_span_base: u32,
+    /// Registered source files: (file_id, display_name, source_content, span_base)
     /// These must be added to SourceMap after import resolution.
-    imported_sources: Vec<(u32, String, String)>,
+    imported_sources: Vec<(u32, String, String, u32)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -90,6 +96,7 @@ impl ModuleLoader {
             project_root: None,
             debug: env::var("DOO_DEBUG").is_ok(),
             next_file_id: 1, // 0 is reserved for main.doo
+            next_span_base: 0,
             imported_sources: Vec::new(),
         }
     }
@@ -99,6 +106,13 @@ impl ModuleLoader {
     /// directs the loader to also search upward from that directory.
     pub fn set_project_root(&mut self, root: PathBuf) {
         self.project_root = Some(root);
+    }
+
+    /// Set the starting global span base: the main file's length.
+    /// Imported module spans then continue past the main file's span
+    /// space (see `Lexer::new_with_span_offset`).
+    pub fn set_span_base(&mut self, base: u32) {
+        self.next_span_base = base;
     }
 
     /// Create a module loader with debug enabled.
@@ -253,14 +267,14 @@ impl ModuleLoader {
         let source = fs::read_to_string(&module_file)
             .map_err(|e| format!("Failed to read {}: {}", module_file.display(), e))?;
 
-        let file_id = self.allocate_file_id(
+        let (file_id, span_base) = self.allocate_file_id(
             module_file
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(module_key),
             &source,
         );
-        let mut parser = Parser::new(&source, file_id);
+        let mut parser = Parser::new_with_span_offset(&source, file_id, span_base);
         let program = parser.parse_program().map_err(|e| {
             let msg = e
                 .first()
@@ -289,19 +303,25 @@ impl ModuleLoader {
         self.cache.clear();
     }
 
-    /// Allocate a unique file_id for an imported module and register its source.
-    /// Returns the assigned file_id.
-    fn allocate_file_id(&mut self, display_name: &str, source: &str) -> u32 {
+    /// Allocate a unique file_id and global span base for an imported
+    /// module and register its source. Returns (file_id, span_base).
+    fn allocate_file_id(&mut self, display_name: &str, source: &str) -> (u32, u32) {
         let file_id = self.next_file_id;
         self.next_file_id += 1;
-        self.imported_sources
-            .push((file_id, display_name.to_string(), source.to_string()));
-        file_id
+        let span_base = self.next_span_base;
+        self.next_span_base = self.next_span_base.saturating_add(source.len() as u32);
+        self.imported_sources.push((
+            file_id,
+            display_name.to_string(),
+            source.to_string(),
+            span_base,
+        ));
+        (file_id, span_base)
     }
 
     /// Get all imported source files for registration in the SourceMap.
-    /// Returns (file_id, display_name, source) triples sorted by file_id.
-    pub fn imported_sources(&self) -> &[(u32, String, String)] {
+    /// Returns (file_id, display_name, source, span_base) tuples sorted by file_id.
+    pub fn imported_sources(&self) -> &[(u32, String, String, u32)] {
         &self.imported_sources
     }
 }
@@ -831,8 +851,8 @@ pub fn resolve_imports(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("module.doo");
-        let file_id = loader.allocate_file_id(module_display_name, &source);
-        let mut parser = Parser::new(&source, file_id);
+        let (file_id, span_base) = loader.allocate_file_id(module_display_name, &source);
+        let mut parser = Parser::new_with_span_offset(&source, file_id, span_base);
         let module_program = match parser.parse_program() {
             Ok(p) => p,
             Err(e) => {

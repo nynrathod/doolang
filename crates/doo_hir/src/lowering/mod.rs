@@ -54,6 +54,13 @@ pub struct Lower {
     pub(crate) known_consts: FxHashMap<String, ast::Expr>,
     /// Type variable table for Hindley-Milner style type inference (Phase 18/19).
     pub(crate) type_var_table: constraints::TypeVarTable,
+    /// Every binding name already used in the function being lowered
+    /// (params + lets + loop patterns + closure params), at ANY scope.
+    /// MIR locals are function-wide by NAME: two same-name bindings in
+    /// sibling/nested scopes with different types would collapse into
+    /// one MIR local (one type for both). Hygienic renaming fixes the
+    /// collision at the source — each rebinding gets a unique HIR name.
+    pub(crate) bound_names: FxHashSet<String>,
 
     pub(crate) array_literal_counter: usize,
 }
@@ -89,6 +96,7 @@ impl Lower {
             known_consts: FxHashMap::default(),
             type_var_table: constraints::TypeVarTable::new(),
             array_literal_counter: 0,
+            bound_names: FxHashSet::default(),
         }
     }
 
@@ -107,6 +115,43 @@ impl Lower {
     /// Pop the current scope from the scope stack.
     pub fn pop_scope(&mut self) {
         self.scope_stack.pop();
+    }
+
+    /// Begin a function: reset binding tracking and seed with the
+    /// parameter names (params are never renamed — they are the
+    /// function's ABI).
+    pub(crate) fn begin_function_scope(&mut self, param_names: &[String]) {
+        self.bound_names.clear();
+        self.scope_stack.clear();
+        self.push_scope();
+        for p in param_names {
+            self.bound_names.insert(p.clone());
+        }
+    }
+
+    /// End the function's binding scope.
+    pub(crate) fn end_function_scope(&mut self) {
+        self.scope_stack.clear();
+        self.bound_names.clear();
+    }
+
+    /// Register a binding hygienically and return its HIR name.
+    ///
+    /// MIR locals are function-wide by NAME, so a rebinding of an
+    /// already-bound name (anywhere in the function — sibling scope,
+    /// later statement, loop pattern) MUST get a unique HIR name, or
+    /// the two bindings collapse into one MIR local and the later
+    /// type overwrites the earlier. The rename is recorded in the
+    /// current scope so references within it resolve correctly.
+    pub(crate) fn define_binding(&mut self, ast_name: &str) -> String {
+        let hir_name = if self.bound_names.contains(ast_name) {
+            format!("{}__{}", ast_name, self.unique_suffix())
+        } else {
+            ast_name.to_string()
+        };
+        self.bound_names.insert(hir_name.clone());
+        self.define_name(ast_name, hir_name.clone());
+        hir_name
     }
 
     /// Define a name in the current scope.
@@ -493,7 +538,7 @@ mod tests {
 
     #[test]
     fn test_lower_function() {
-        let hir = parse_and_lower("fn add(a: Int, b: Int) -> Int { return a + b }");
+        let hir = parse_and_lower("fn add(a: Int, b: Int) -> Int { return a + b; }");
         assert_eq!(hir.items.len(), 1);
         if let HirItem::Function(f) = &hir.items[0] {
             assert_eq!(f.name, "add");
@@ -517,7 +562,7 @@ mod tests {
 
     #[test]
     fn test_desugar_compound_assign() {
-        let hir = parse_and_lower("fn test() { let mut x = 1\n x += 2 }");
+        let hir = parse_and_lower("fn test() { let mut x = 1;\n x += 2; }");
         if let HirItem::Function(f) = &hir.items[0] {
             // Second statement should be desugared assignment
             assert_eq!(f.body.len(), 2);
@@ -537,7 +582,7 @@ mod tests {
 
     #[test]
     fn test_desugar_increment() {
-        let hir = parse_and_lower("fn test() { let mut x = 0\n x++ }");
+        let hir = parse_and_lower("fn test() { let mut x = 0;\n x++; }");
         if let HirItem::Function(f) = &hir.items[0] {
             assert_eq!(f.body.len(), 2);
             if let HirStmtKind::Assign { value, .. } = &f.body[1].kind {
@@ -557,7 +602,7 @@ mod tests {
     #[test]
     fn test_desugar_infinite_for_loop() {
         // Note: New parser requires pattern; infinite loop uses wildcard or ident + no iterable
-        let hir = parse_and_lower("fn test() { for _ { break } }");
+        let hir = parse_and_lower("fn test() { for _ { break; } }");
         if let HirItem::Function(f) = &hir.items[0] {
             assert_eq!(f.body.len(), 1);
             if let HirStmtKind::While {
@@ -580,7 +625,7 @@ mod tests {
 
     #[test]
     fn test_desugar_range_for_loop() {
-        let hir = parse_and_lower("fn test() { for i in 0..10 { print(i) } }");
+        let hir = parse_and_lower("fn test() { for i in 0..10 { print(i); } }");
         if let HirItem::Function(f) = &hir.items[0] {
             assert_eq!(f.body.len(), 1);
             // Desugared to block expression containing: let __idx = 0; while __idx < 10 { ... }
@@ -607,7 +652,7 @@ mod tests {
 
     #[test]
     fn test_desugar_inclusive_range_for_loop() {
-        let hir = parse_and_lower("fn test() { for i in 0..=5 { print(i) } }");
+        let hir = parse_and_lower("fn test() { for i in 0..=5 { print(i); } }");
         if let HirItem::Function(f) = &hir.items[0] {
             if let HirStmtKind::Expr(expr) = &f.body[0].kind {
                 if let HirExprKind::Block { stmts, .. } = &expr.kind {
@@ -628,7 +673,7 @@ mod tests {
 
     #[test]
     fn test_desugar_array_for_loop() {
-        let hir = parse_and_lower("fn test() { let arr = [1, 2, 3]\n for x in arr { print(x) } }");
+        let hir = parse_and_lower("fn test() { let arr = [1, 2, 3];\n for x in arr { print(x); } }");
         if let HirItem::Function(f) = &hir.items[0] {
             assert_eq!(f.body.len(), 2); // let arr; for x in arr
                                          // Second statement is desugared for loop
@@ -671,7 +716,7 @@ mod tests {
     #[test]
     fn test_desugar_indexed_array_for_loop() {
         let hir = parse_and_lower(
-            "fn test() { let arr = [10, 20, 30]\n for i, x in arr { print(i, x) } }",
+            "fn test() { let arr = [10, 20, 30];\n for i, x in arr { print(i, x); } }",
         );
         if let HirItem::Function(f) = &hir.items[0] {
             if let HirStmtKind::Expr(expr) = &f.body[1].kind {

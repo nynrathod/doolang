@@ -1027,6 +1027,17 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
             return;
         }
 
+        // Tier A runtime symbols (doo_print_str, doo_int_to_str, ...)
+        // are program-level names too: surface syntax desugars into
+        // calls to them, and one statement (e.g. `print(a, b)`) can
+        // contain several such calls. They are never owned locals —
+        // never move-track them.
+        if doo_core::constants::ffi_names::is_tier_a_runtime_symbol(name) {
+            self.results
+                .record(name, use_span, OwnershipDecision::Borrow);
+            return;
+        }
+
         // Rule 1 — Copy: bitwise copy, source stays valid. Always.
         let ty = self.results.var_type(name);
         let copy = ty.map(|t| is_copy(t, self.registry)).unwrap_or(false);

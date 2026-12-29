@@ -247,8 +247,12 @@ impl From<BorrowError> for CompilerError {
 
 impl From<OwnershipError> for CompilerError {
     fn from(e: OwnershipError) -> Self {
-        // OwnershipError has a generic message; determine the code from message content
-        let code = if e.message.contains("immutable") || e.message.contains("not mutable") {
+        // OwnershipError has a generic message; determine the code from message content.
+        // The message text is owned by the analyzer (ownership/mod.rs) —
+        // these prefixes must stay in sync with it.
+        let code = if e.message.contains("use after move") {
+            ErrorCode::UseAfterMove
+        } else if e.message.contains("immutable") || e.message.contains("not mutable") {
             ErrorCode::AssignToImmutable
         } else {
             // Fallback to generic — ownership errors are mostly auto-handled by the compiler

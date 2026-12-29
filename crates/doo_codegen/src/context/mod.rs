@@ -322,22 +322,22 @@ impl<'ctx> CodegenContext<'ctx> {
         } else if type_id == builtin::STR {
             self.context.ptr_type(AddressSpace::default()).into()
         } else {
-            // Structs flow as POINTERS in the ABI — the struct's data
-            // lives on the heap, the value IS the pointer. Function
-            // params, returns, and FieldGet/FieldSet all use ptr
-            // consistently; mutations through the pointer persist to
-            // the caller (mut self semantics). Function values
-            // (closures) are pointers to the { fn_ptr, env_ptr }
-            // closure struct ClosureCreate emits — one representation
-            // across params, returns, fields, and ClosureCall. Every
-            // other type keeps the uniform i64 default.
+            // Descriptor-carrying values flow as POINTERS in the ABI:
+            // structs (pointers to their stack slots) and collections
+            // (`[T]` — the std Array specialization, same slot
+            // representation; one type, one representation). Function
+            // values (closures) are pointers to the { fn_ptr, env_ptr }
+            // closure struct ClosureCreate emits. Every other type
+            // keeps the uniform i64 default.
             let is_ptr_like = self
                 .type_registry
                 .get(type_id)
                 .map(|info| {
                     matches!(
                         info.kind,
-                        TypeKind::Struct { .. } | TypeKind::Function { .. }
+                        TypeKind::Struct { .. }
+                            | TypeKind::Array { .. }
+                            | TypeKind::Function { .. }
                     )
                 })
                 .unwrap_or(false);
@@ -351,6 +351,45 @@ impl<'ctx> CodegenContext<'ctx> {
 
     pub fn get_struct_type(&self, _name: &str, fields: &[BasicTypeEnum<'ctx>]) -> StructType<'ctx> {
         self.context.struct_type(fields, false)
+    }
+
+    /// Is this TypeId a named struct (user or std generic
+    /// specialization) or the `[T]` collection kind? All of these
+    /// are descriptor-carrying values: they travel as pointers to
+    /// stack slots and their memory representation is an LLVM
+    /// aggregate. Tuple/enum literal structs are NOT this.
+    pub fn is_struct_type_id(&self, type_id: TypeId) -> bool {
+        self.type_registry
+            .get(type_id)
+            .map(|info| {
+                matches!(
+                    info.kind,
+                    TypeKind::Struct { .. } | TypeKind::Array { .. }
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    /// The LLVM MEMORY representation of a type: the byte layout used
+    /// where the value's CONTENT is stored — struct returns, elements
+    /// of generic buffers (`Ptr.*` witnesses), and memcpy sizing.
+    ///
+    /// Structs map to their named LLVM aggregate type; everything
+    /// else matches `get_llvm_type`. This is the second half of the
+    /// value ABI: a struct VALUE travels as a pointer to its slot
+    /// (`get_llvm_type` — ptr), but the bytes AT that slot are the
+    /// aggregate (`get_llvm_memory_type`). Slots live in stack
+    /// allocas — never heap — so passing or returning a struct never
+    /// allocates.
+    pub fn get_llvm_memory_type(&self, type_id: TypeId) -> BasicTypeEnum<'ctx> {
+        if self.is_struct_type_id(type_id) {
+            if let Some(name) = self.get_struct_name_from_type_id(type_id) {
+                if let Some(ty) = self.get_or_build_struct_type(&name) {
+                    return ty.into();
+                }
+            }
+        }
+        self.get_llvm_type(type_id)
     }
 
     /// Register a struct's LLVM type in the name-keyed layout cache —

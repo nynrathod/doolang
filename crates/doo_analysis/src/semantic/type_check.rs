@@ -16,6 +16,7 @@
 /// - Method calls: resolved impl signature must match arguments
 /// - Recursive types: must use Box to break infinite size
 use crate::types::compat::{check_recursive_type, types_compatible};
+use crate::ownership::is_copy;
 use doo_core::types::{builtin, TypeId, TypeKind, TypeRegistry};
 use doo_core::Span;
 use doo_thir::{
@@ -465,6 +466,31 @@ impl<'a> TypeChecker<'a> {
                 self.check_expr(func);
                 for a in args {
                     self.check_expr(a);
+                }
+                // `[value; count]` desugars (parser) to Array.repeat and
+                // monomorphization resolves it to _method_Array_repeat__T.
+                // Memory model D4: repeating a NON-Copy value would
+                // duplicate ownership `count` times — Doo never infers
+                // Clone, so repeat construction requires Copy elements.
+                if let ThirExprKind::Var(fname) = &func.kind {
+                    let repeat_base = doo_core::constants::mangle_method(
+                        doo_core::constants::STD_ARRAY_TYPE,
+                        "repeat",
+                    );
+                    if fname.starts_with(&repeat_base) {
+                        if let Some(arg) = args.first() {
+                            if !is_copy(arg.ty, self.registry) {
+                                self.errors.push(TypeError::new(
+                                    TypeErrorKind::Mismatch {
+                                        expected: "a Copy value (repeat copies its element; clone it explicitly for a non-Copy type)"
+                                            .to_string(),
+                                        found: self.type_name(arg.ty),
+                                    },
+                                    arg.span,
+                                ));
+                            }
+                        }
+                    }
                 }
             }
 

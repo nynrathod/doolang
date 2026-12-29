@@ -92,10 +92,21 @@ pub struct Lexer<'a> {
 impl<'a> Lexer<'a> {
     /// Create a new lexer for the given source code.
     pub fn new(source: &'a str, file_id: u32) -> Self {
+        Self::new_with_span_offset(source, file_id, 0)
+    }
+
+    /// Create a lexer whose spans are offset by `span_base`.
+    ///
+    /// In a whole-program compilation every module's spans live in one
+    /// GLOBAL offset space (file N's spans start at the total length of
+    /// files 0..N), so a span identifies its file unambiguously. The
+    /// base is added once, here at the source of every span — there is
+    /// exactly one span-construction point.
+    pub fn new_with_span_offset(source: &'a str, file_id: u32, span_base: u32) -> Self {
         Self {
             bytes: source.as_bytes(),
             pos: 0,
-            byte_offset: 0,
+            byte_offset: span_base,
             file_id,
         }
     }

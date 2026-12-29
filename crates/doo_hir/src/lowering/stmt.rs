@@ -35,8 +35,10 @@ impl Lower {
             } => {
                 // Check if this is a tuple pattern - if so, use TupleLet
                 if let PatternKind::Tuple(patterns) = &pattern.kind {
-                    let names: Vec<String> =
-                        patterns.iter().map(|p| self.pattern_to_name(p)).collect();
+                    let names: Vec<String> = patterns
+                        .iter()
+                        .map(|p| self.define_binding(&self.pattern_to_name(p)))
+                        .collect();
                     let type_ids: Vec<Option<TypeId>> = vec![None; names.len()];
                     HirStmtKind::TupleLet {
                         names,
@@ -45,7 +47,8 @@ impl Lower {
                         mutable: *mutable,
                     }
                 } else {
-                    let name = self.pattern_to_name(pattern);
+                    let ast_name = self.pattern_to_name(pattern);
+                    let name = self.define_binding(&ast_name);
                     HirStmtKind::Let {
                         name,
                         type_id: None,
@@ -137,9 +140,17 @@ impl Lower {
                 then_block,
                 else_branch,
             } => {
+                // Each branch is its own scope.
+                self.push_scope();
                 let then_stmts = then_block.iter().map(|s| self.lower_stmt(s)).collect();
+                self.pop_scope();
                 let else_stmts = else_branch.as_ref().map(|eb| match eb {
-                    ElseBranch::Block(stmts) => stmts.iter().map(|s| self.lower_stmt(s)).collect(),
+                    ElseBranch::Block(stmts) => {
+                        self.push_scope();
+                        let lowered = stmts.iter().map(|s| self.lower_stmt(s)).collect();
+                        self.pop_scope();
+                        lowered
+                    }
                     ElseBranch::ElseIf(if_stmt) => {
                         vec![self.lower_stmt(if_stmt)]
                     }
@@ -165,8 +176,11 @@ impl Lower {
             } => self.lower_for_loop(pattern, iterable.as_ref(), body, stmt.span),
 
             StmtKind::Block(stmts) => {
-                // Lower block as expression statement
+                // Lower block as expression statement — in its own scope,
+                // so bindings inside shadow and disappear at the end.
+                self.push_scope();
                 let lowered: Vec<_> = stmts.iter().map(|s| self.lower_stmt(s)).collect();
+                self.pop_scope();
                 // Always wrap in Block to preserve scope boundaries
                 HirStmtKind::Expr(HirExpr::new(
                     HirExprKind::Block {
@@ -268,10 +282,15 @@ impl Lower {
                 ok_pattern,
                 error_var,
             } => {
-                let ok_names = self.pattern_to_names(ok_pattern);
+                let ok_names = self
+                    .pattern_to_names(ok_pattern)
+                    .into_iter()
+                    .map(|n| self.define_binding(&n))
+                    .collect::<Vec<_>>();
+                let error_name = self.define_binding(error_var);
                 HirStmtKind::ManualErrorExtract {
                     ok_names,
-                    error_name: error_var.clone(),
+                    error_name,
                     expr: self.lower_expr(expr),
                 }
             }
@@ -302,8 +321,10 @@ impl Lower {
             } => {
                 // Check if this is a tuple pattern
                 if let PatternKind::Tuple(patterns) = &pattern.kind {
-                    let names: Vec<String> =
-                        patterns.iter().map(|p| self.pattern_to_name(p)).collect();
+                    let names: Vec<String> = patterns
+                        .iter()
+                        .map(|p| self.define_binding(&self.pattern_to_name(p)))
+                        .collect();
                     let value_hir = self.lower_expr_typed(value, registry);
 
                     // Try to get element types from the value's tuple type
@@ -329,7 +350,11 @@ impl Lower {
                         mutable: *mutable,
                     }
                 } else {
-                    let name = self.pattern_to_name(pattern);
+                    // Hygienic binding: a rebinding of an already-bound
+                    // name gets a unique HIR name (MIR locals are
+                    // function-wide by name).
+                    let ast_name = self.pattern_to_name(pattern);
+                    let name = self.define_binding(&ast_name);
                     let value_hir = self.lower_expr_typed(value, registry);
                     let annotated_type_id = type_ann
                         .as_ref()
@@ -444,15 +469,23 @@ impl Lower {
                 then_block,
                 else_branch,
             } => {
+                // Each branch is its own scope.
+                self.push_scope();
                 let then_stmts = then_block
                     .iter()
                     .map(|s| self.lower_stmt_typed(s, registry))
                     .collect();
+                self.pop_scope();
                 let else_stmts = else_branch.as_ref().map(|eb| match eb {
-                    ElseBranch::Block(stmts) => stmts
-                        .iter()
-                        .map(|s| self.lower_stmt_typed(s, registry))
-                        .collect(),
+                    ElseBranch::Block(stmts) => {
+                        self.push_scope();
+                        let lowered = stmts
+                            .iter()
+                            .map(|s| self.lower_stmt_typed(s, registry))
+                            .collect();
+                        self.pop_scope();
+                        lowered
+                    }
                     ElseBranch::ElseIf(if_stmt) => vec![self.lower_stmt_typed(if_stmt, registry)],
                 });
 
@@ -470,10 +503,14 @@ impl Lower {
             } => self.lower_for_loop_typed(pattern, iterable.as_ref(), body, stmt.span, registry),
 
             StmtKind::Block(stmts) => {
+                // The block is its own scope: bindings inside shadow and
+                // disappear at the end.
+                self.push_scope();
                 let lowered: Vec<_> = stmts
                     .iter()
                     .map(|s| self.lower_stmt_typed(s, registry))
                     .collect();
+                self.pop_scope();
                 // Always wrap in Block to preserve scope boundaries
                 HirStmtKind::Expr(HirExpr::new(
                     HirExprKind::Block {
@@ -595,10 +632,15 @@ impl Lower {
                 ok_pattern,
                 error_var,
             } => {
-                let ok_names = self.pattern_to_names(ok_pattern);
+                let ok_names = self
+                    .pattern_to_names(ok_pattern)
+                    .into_iter()
+                    .map(|n| self.define_binding(&n))
+                    .collect::<Vec<_>>();
+                let error_name = self.define_binding(error_var);
                 HirStmtKind::ManualErrorExtract {
                     ok_names,
-                    error_name: error_var.clone(),
+                    error_name,
                     expr: self.lower_expr_typed(expr, registry),
                 }
             }

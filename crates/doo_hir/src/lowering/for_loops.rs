@@ -208,19 +208,25 @@ impl Lower {
         // Check if pattern is tuple (i, x) or single (x)
         let (index_var, elem_var) = match &pattern.kind {
             PatternKind::Tuple(patterns) if patterns.len() == 2 => {
-                let idx = self.pattern_to_name(&patterns[0]);
-                let elem = self.pattern_to_name(&patterns[1]);
+                let idx = self.define_binding(&self.pattern_to_name(&patterns[0]));
+                let elem = self.define_binding(&self.pattern_to_name(&patterns[1]));
                 (Some(idx), elem)
             }
-            _ => (None, self.pattern_to_name(pattern)),
+            _ => (None, self.define_binding(&self.pattern_to_name(pattern))),
         };
 
-        let internal_idx = format!("__{}_idx", elem_var);
-        let internal_arr = format!("__{}_arr", elem_var);
-        let internal_len = format!("__{}_len", elem_var);
+        // Unique internal names — two loops over the same pattern
+        // variable must not collide (same policy as map lowering).
+        let uid = self.unique_suffix();
+        let internal_idx = format!("__{}_idx{}", elem_var, uid);
+        let internal_arr = format!("__{}_arr{}", elem_var, uid);
+        let internal_len = format!("__{}_len{}", elem_var, uid);
 
-        // Lower body statements
+        // Lower body statements in the loop's own scope: the pattern
+        // bindings live only inside the body.
+        self.push_scope();
         let mut body_stmts: Vec<_> = body.iter().map(|s| self.lower_stmt(s)).collect();
+        self.pop_scope();
 
         // Prepend index assignment if pattern has index: let i = __idx
         if let Some(idx_name) = &index_var {
@@ -329,18 +335,32 @@ impl Lower {
 
         // Build desugared block:
         // {
-        //     let __arr = array
+        //     let __arr = &array      (borrow — the iterable stays owned
+        //                             by its original binding, Part III §4)
         //     let __len = __arr.len()
         //     let __idx = 0
         //     while __idx < __len { ... }
         // }
+        //
+        // The hidden binding BORROWS the iterable: for-in only reads
+        // (length + indexed element loads), so per the fixed algorithm
+        // (Copy → Borrow → Move → Drop) the use is a borrow, never a
+        // move. Moving here made `for x in a { ... }` invalidate `a`,
+        // which contradicts the memory model — iteration does not
+        // consume.
         let arr_init = HirStmt::new(
             HirStmtKind::Let {
                 name: internal_arr.clone(),
                 type_id: None,
-                value: self.lower_expr(array_expr),
+                value: HirExpr::new(
+                    HirExprKind::Borrow {
+                        expr: Box::new(self.lower_expr(array_expr)),
+                        mutable: false,
+                    },
+                    span,
+                ),
                 mutable: false,
-                ownership: Ownership::Owned,
+                ownership: Ownership::Borrowed { mutable: false },
             },
             span,
         );
@@ -427,11 +447,11 @@ impl Lower {
         // Check if pattern is tuple (key, value) or single (key)
         let (key_var, value_var) = match &pattern.kind {
             PatternKind::Tuple(patterns) if patterns.len() == 2 => {
-                let key = self.pattern_to_name(&patterns[0]);
-                let val = self.pattern_to_name(&patterns[1]);
+                let key = self.define_binding(&self.pattern_to_name(&patterns[0]));
+                let val = self.define_binding(&self.pattern_to_name(&patterns[1]));
                 (key, Some(val))
             }
-            _ => (self.pattern_to_name(pattern), None),
+            _ => (self.define_binding(&self.pattern_to_name(pattern)), None),
         };
 
         // Generate unique internal variable names to avoid conflicts with multiple loops
@@ -562,7 +582,7 @@ impl Lower {
 
         // Build desugared block:
         // {
-        //     let __map = map
+        //     let __map = &map       (borrow — iteration reads only)
         //     let __keys = __map.keys()
         //     let __idx = 0
         //     while __idx < __keys.len() { ... }
@@ -571,9 +591,15 @@ impl Lower {
             HirStmtKind::Let {
                 name: internal_map.clone(),
                 type_id: None,
-                value: self.lower_expr(map_expr),
+                value: HirExpr::new(
+                    HirExprKind::Borrow {
+                        expr: Box::new(self.lower_expr(map_expr)),
+                        mutable: false,
+                    },
+                    span,
+                ),
                 mutable: false,
-                ownership: Ownership::Owned,
+                ownership: Ownership::Borrowed { mutable: false },
             },
             span,
         );
@@ -829,16 +855,19 @@ impl Lower {
         // Check if pattern is tuple (i, x) or single (x)
         let (index_var, elem_var) = match &pattern.kind {
             PatternKind::Tuple(patterns) if patterns.len() == 2 => {
-                let idx = self.pattern_to_name(&patterns[0]);
-                let elem = self.pattern_to_name(&patterns[1]);
+                let idx = self.define_binding(&self.pattern_to_name(&patterns[0]));
+                let elem = self.define_binding(&self.pattern_to_name(&patterns[1]));
                 (Some(idx), elem)
             }
-            _ => (None, self.pattern_to_name(pattern)),
+            _ => (None, self.define_binding(&self.pattern_to_name(pattern))),
         };
 
-        let internal_idx = format!("__{}_idx", elem_var);
-        let internal_arr = format!("__{}_arr", elem_var);
-        let internal_len = format!("__{}_len", elem_var);
+        // Unique internal names — two loops over the same pattern
+        // variable must not collide (same policy as map lowering).
+        let uid = self.unique_suffix();
+        let internal_idx = format!("__{}_idx{}", elem_var, uid);
+        let internal_arr = format!("__{}_arr{}", elem_var, uid);
+        let internal_len = format!("__{}_len{}", elem_var, uid);
 
         // Lower the array expression to get its type
         let lowered_arr = self.lower_expr_typed(array_expr, registry);
@@ -852,11 +881,14 @@ impl Lower {
             })
         });
 
-        // Lower body statements
+        // Lower body statements in the loop's own scope: the pattern
+        // bindings live only inside the body.
+        self.push_scope();
         let mut body_stmts: Vec<_> = body
             .iter()
             .map(|s| self.lower_stmt_typed(s, registry))
             .collect();
+        self.pop_scope();
 
         // Prepend index assignment if pattern has index: let i = __idx
         if let Some(idx_name) = &index_var {
@@ -1008,14 +1040,24 @@ impl Lower {
             span,
         );
 
-        // Build desugared block
+        // Build desugared block. The hidden binding BORROWS the
+        // iterable (see the untyped variant for the rationale): the
+        // loop only reads, so the use is a borrow per Part III §4 and
+        // the source stays valid after the loop.
         let arr_init = HirStmt::new(
             HirStmtKind::Let {
                 name: internal_arr.clone(),
                 type_id: arr_type,
-                value: lowered_arr,
+                value: HirExpr::with_type(
+                    HirExprKind::Borrow {
+                        expr: Box::new(lowered_arr),
+                        mutable: false,
+                    },
+                    arr_type.unwrap_or(builtin::ANY),
+                    span,
+                ),
                 mutable: false,
-                ownership: Ownership::Owned,
+                ownership: Ownership::Borrowed { mutable: false },
             },
             span,
         );
@@ -1118,6 +1160,22 @@ impl Lower {
             }
             _ => (self.pattern_to_name(pattern), None),
         };
+
+        // Hygienic iteration bindings: map bodies bind key/value in
+        // their own scope; rebinding an already-bound name gets a
+        // unique HIR name (MIR locals are function-wide by name).
+        let (orig_key_var, orig_value_var) = (
+            self.define_binding(&orig_key_var),
+            orig_value_var.as_deref().map(|v| self.define_binding(v)),
+        );
+
+        // Hygienic iteration bindings: map bodies bind key/value in
+        // their own scope; rebinding an already-bound name gets a
+        // unique HIR name (MIR locals are function-wide by name).
+        let (orig_key_var, orig_value_var) = (
+            self.define_binding(&orig_key_var),
+            orig_value_var.as_deref().map(|v| self.define_binding(v)),
+        );
 
         // Generate unique internal variable names to avoid conflicts with multiple loops
         let uid = self.unique_suffix();
@@ -1285,14 +1343,22 @@ impl Lower {
             span,
         );
 
-        // Build desugared block - use the already lowered map expression
+        // Build desugared block - use the already lowered map expression,
+        // wrapped in a borrow: iteration reads only (Part III §4).
         let map_init = HirStmt::new(
             HirStmtKind::Let {
                 name: internal_map.clone(),
                 type_id: map_type_early,
-                value: lowered_map_early.clone(),
+                value: HirExpr::with_type(
+                    HirExprKind::Borrow {
+                        expr: Box::new(lowered_map_early.clone()),
+                        mutable: false,
+                    },
+                    map_type_early.unwrap_or(builtin::ANY),
+                    span,
+                ),
                 mutable: false,
-                ownership: Ownership::Owned,
+                ownership: Ownership::Borrowed { mutable: false },
             },
             span,
         );
@@ -1564,15 +1630,23 @@ impl Lower {
             span,
         );
 
-        // Build desugared block using the already-lowered map expression
+        // Build desugared block using the already-lowered map expression,
+        // wrapped in a borrow: iteration reads only (Part III §4).
         let map_type = lowered_map.type_id;
         let map_init = HirStmt::new(
             HirStmtKind::Let {
                 name: internal_map.clone(),
                 type_id: map_type,
-                value: lowered_map.clone(),
+                value: HirExpr::with_type(
+                    HirExprKind::Borrow {
+                        expr: Box::new(lowered_map.clone()),
+                        mutable: false,
+                    },
+                    map_type.unwrap_or(builtin::ANY),
+                    span,
+                ),
                 mutable: false,
-                ownership: Ownership::Owned,
+                ownership: Ownership::Borrowed { mutable: false },
             },
             span,
         );

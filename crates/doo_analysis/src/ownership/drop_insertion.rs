@@ -19,6 +19,7 @@
 
 use crate::{Decision, OwnershipResults};
 use doo_core::Span;
+use doo_hir::types::Ownership;
 use doo_hir::{HirExpr, HirExprKind, HirFunction, HirItem, HirProgram, HirStmt, HirStmtKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -151,14 +152,21 @@ impl<'a> DropInserter<'a> {
                 name,
                 value,
                 type_id,
+                ownership,
                 ..
             } => {
+                // Borrow bindings never own the underlying value — they
+                // are compiler-synthesized aliases (for-in iterables).
+                // Dropping them would double-free alongside the real
+                // owner's drop. (Ownership::Borrowed is only produced by
+                // desugaring today; user code has no borrow syntax.)
+                let is_borrow = matches!(ownership, Ownership::Borrowed { .. });
                 // Copy types have no destructor (Part IV §5). Unknown types
                 // stay conservative (dropped), matching prior behavior.
                 let ty_needs_drop = type_id
                     .map(|t| needs_drop(t, self.registry))
                     .unwrap_or(true);
-                if ty_needs_drop {
+                if ty_needs_drop && !is_borrow {
                     self.needs_drop.insert(name.clone());
                 }
                 self.declaration_order.push(name.clone());

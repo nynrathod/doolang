@@ -44,7 +44,30 @@ fn convert_return_value<'ctx>(
     };
 
     // Get the expected LLVM type
-    let expected_llvm_type = ctx.get_llvm_type(expected_type);
+    let expected_llvm_type = if ctx.is_struct_type_id(expected_type) {
+        // Struct returns use the aggregate memory representation —
+        // the operand arrives as a slot pointer and is returned by
+        // value (loaded out of the slot). Never heap-boxed.
+        ctx.get_llvm_memory_type(expected_type)
+    } else {
+        ctx.get_llvm_type(expected_type)
+    };
+
+    // Struct return: the operand is a pointer to the value's slot —
+    // load the aggregate and return it by value.
+    if ctx.is_struct_type_id(expected_type) && val.is_pointer_value() {
+        if let Some(name) = ctx.get_struct_name_from_type_id(expected_type) {
+            if let Some(struct_ty) = ctx.get_or_build_struct_type(&name) {
+                if let Ok(loaded) = ctx.builder.build_load(
+                    struct_ty,
+                    val.into_pointer_value(),
+                    "ret_struct_load",
+                ) {
+                    return loaded;
+                }
+            }
+        }
+    }
 
     // Get the expected type kind for semantic decisions
     let expected_kind = ctx.get_type_kind(expected_type);
@@ -699,10 +722,18 @@ impl<'ctx> CodegenBuilder<'ctx> {
                 param_types.push(llvm_type.into());
             }
 
-            // Use actual return type (default to i64 if none specified)
+            // Use actual return type (default to i64 if none specified).
+            // Struct returns use the aggregate memory representation,
+            // same as ordinary functions.
             let return_llvm_type = func
                 .return_type
-                .map(|t| ctx.get_llvm_type(t))
+                .map(|t| {
+                    if ctx.is_struct_type_id(t) {
+                        ctx.get_llvm_memory_type(t)
+                    } else {
+                        ctx.get_llvm_type(t)
+                    }
+                })
                 .unwrap_or_else(|| ctx.context.i64_type().into());
 
             let fn_type = return_llvm_type.fn_type(&param_types, false);
@@ -741,6 +772,12 @@ impl<'ctx> CodegenBuilder<'ctx> {
         // Build return type
         // If function has an error_type, it returns a Result struct { i64, ptr }
         // Using ptr for the payload field preserves pointer provenance through LLVM O3.
+        //
+        // Struct returns use the AGGREGATE type (the value's memory
+        // representation): the callee loads the aggregate out of the
+        // operand's slot and returns it by value; LLVM lowers this per
+        // the target (registers for small aggregates, sret-style memory
+        // above that). A struct is never heap-boxed to be returned.
         let return_type = if func.error_type.is_some() {
             // Result type: { i64 tag, ptr payload }
             let result_struct_type = ctx.context.struct_type(
@@ -754,7 +791,13 @@ impl<'ctx> CodegenBuilder<'ctx> {
             );
             Some(result_struct_type.into())
         } else {
-            func.return_type.map(|t| ctx.get_llvm_type(t))
+            func.return_type.map(|t| {
+                if ctx.is_struct_type_id(t) {
+                    ctx.get_llvm_memory_type(t)
+                } else {
+                    ctx.get_llvm_type(t)
+                }
+            })
         };
 
         // For FFI functions, use external linkage and register symbol

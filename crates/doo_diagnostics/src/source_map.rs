@@ -10,6 +10,15 @@ struct SourceFile {
     name: String,
     source: String,
     line_index: LineIndex,
+    /// First GLOBAL span offset owned by this file. Files are laid out
+    /// end to end in one program-wide span space: file N's spans start
+    /// at the total length of files 0..N. The lexer of every module
+    /// offsets its spans by the same base (see
+    /// `Lexer::new_with_span_offset`), so a raw span identifies its
+    /// file unambiguously — the whole-program analyses (types,
+    /// ownership, borrow) can stay span-keyed without per-node file
+    /// tags.
+    span_base: u32,
 }
 
 /// Maps file IDs → source content for error rendering.
@@ -27,12 +36,42 @@ impl SourceMap {
         let source = source.into();
         let line_index = LineIndex::new(&source);
         let id = self.files.len() as u32;
+        let span_base = self
+            .files
+            .last()
+            .map(|f| f.span_base.saturating_add(f.source.len() as u32))
+            .unwrap_or(0);
         self.files.push(SourceFile {
             name: name.into(),
             source,
             line_index,
+            span_base,
         });
         FileId(id)
+    }
+
+    /// Resolve a GLOBAL span to its (file, local span). The loader's
+    /// parse-time bases and this map's bases are the same numbers —
+    /// a mismatch is a compiler bug, caught by debug assertions at
+    /// registration time.
+    pub fn resolve_global_span(&self, span: Span) -> Option<(FileId, Span)> {
+        // Files are sorted by span_base ascending (insertion order);
+        // find the last file whose base is <= span.start.
+        let idx = self.files.partition_point(|f| f.span_base <= span.start);
+        let file = idx.checked_sub(1).and_then(|i| self.files.get(i))?;
+        let base = file.span_base;
+        let len = file.source.len() as u32;
+        let local_start = span.start.saturating_sub(base);
+        if local_start >= len && !(idx == 1 && local_start == 0 && len == 0) {
+            // Past this file's end and it is the last file — the span
+            // does not belong to any registered file.
+            return None;
+        }
+        let local = Span::new(
+            local_start,
+            span.end.saturating_sub(base).min(len),
+        );
+        Some((FileId(idx as u32 - 1), local))
     }
 
     pub fn filename(&self, file_id: FileId) -> &str {

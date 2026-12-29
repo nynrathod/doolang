@@ -471,6 +471,7 @@ dependencies = [
  "doo_session",
  "doo_thir",
  "inkwell",
+ "libc",
  "rustc-hash 1.1.0",
  "serde",
  "serde_json",

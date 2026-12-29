@@ -1,7 +1,3 @@
-import std::Core
-import std::Ptr
-import std::Mem
-
 // One Array. Values are { data, len, cap } boxes; the compiler's
 // [T] type kind resolves its methods, indexing, construction, and
 // drop to the calls below. The compiler implements NONE of them.
@@ -85,6 +81,25 @@ impl Array<T> {
                 result.data = result.allocElems(n);
                 result.cap = n;
             };
+        };
+        return result;
+    }
+
+    // `[value; count]` desugars here (parser → Array.repeat). One
+    // growable array with `count` initialized elements and capacity
+    // for all of them — no reallocation on construction.
+    //
+    // The element type must be Copy: repeating a non-Copy value would
+    // duplicate ownership `count` times, and Doo never infers Clone.
+    // The type checker rejects non-Copy repeats at the call site.
+    fn repeat(val: T, n: Int) -> Array<T> {
+        if n < 0 {
+            Panic("repeat count is negative: " + n);
+        };
+        let mut result = Array.withCapacity(n);
+        for _ in 0..n {
+            Ptr.Write(T, result.data, result.len, val);
+            result.len = result.len + 1;
         };
         return result;
     }
@@ -548,10 +563,13 @@ impl Array<T> {
     }
 
     // Consuming map with exact preallocation — the one allocation
-    // iter().map().collect() performs.
+    // iter().map().collect() performs. The result's Array<U>
+    // annotation is load-bearing: the monomorphizer specializes the
+    // generic-struct literal from the declared type (U), not the
+    // ambient receiver param (T).
     fn map<U>(mut self, f: (T) -> U) -> Array<U> {
         let n = self.len;
-        let mut result = Array { data: 0, len: 0, cap: 0 };
+        let mut result: Array<U> = Array { data: 0, len: 0, cap: 0 };
         if n > 0 {
             result.data = result.allocElems(n);
             result.cap = n;
@@ -639,4 +657,3 @@ impl Array<T> {
         self.cap = 0;
     }
 }
-
