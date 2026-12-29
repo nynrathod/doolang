@@ -1,0 +1,7 @@
+fn main() -> Int {
+    let mut a: [Int] = [];
+    for i in 0..1000000 {
+        a.push(i);
+    }
+    return a.len();
+}

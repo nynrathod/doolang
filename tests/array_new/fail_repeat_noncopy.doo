@@ -1,0 +1,8 @@
+struct Track { id: Int, }
+impl Track { fn drop(mut self) -> Void { println(self.id); } }
+
+fn main() -> Int {
+    let a = [Track { id: 1 }; 3];
+    return a.len();
+}
+// (see fail_repeat_str.doo for the Copy rule)

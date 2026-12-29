@@ -1,0 +1,8 @@
+// Runtime panic: a slice range whose start is greater than its end
+// aborts, matching the Rust slice-index rules.
+
+fn main() -> Int {
+    let a = [1, 2, 3];
+    let s = a.slice(3, 1);
+    return s.len();
+}

@@ -1,0 +1,28 @@
+// The four 1M-element workloads in one run (suite entry point).
+// map consumes its receiver (Ownership: Copy → Borrow → Move → Drop),
+// so the clone phase rebuilds its own array.
+
+fn main() -> Int {
+    let mut a: [Int] = [];
+    for i in 0..1000000 {
+        a.push(i);
+    }
+    println(a.len());
+
+    let mut total = 0;
+    for v in a {
+        total = total + v;
+    }
+    println(total);
+
+    let doubled = a.map((n: Int) -> Int => n * 2);
+    println(doubled[999999]);
+
+    let mut c: [Int] = [];
+    for i in 0..1000000 {
+        c.push(i);
+    }
+    let b = c.clone();
+    println(b[999999]);
+    return 0;
+}

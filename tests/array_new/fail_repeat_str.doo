@@ -1,0 +1,8 @@
+// Compile-fail: repeating a non-Copy Str would duplicate ownership
+// (the array drop would release one buffer len times) — repeat
+// requires Copy elements; clone it explicitly instead.
+
+fn main() -> Int {
+    let a = ["x"; 4];
+    return a.len();
+}

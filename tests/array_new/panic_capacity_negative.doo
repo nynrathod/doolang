@@ -1,0 +1,7 @@
+// Runtime panic: a negative capacity aborts through the std RawVec
+// role (capacity overflow), never an unchecked allocation.
+
+fn main() -> Int {
+    let a = Array.withCapacity(-5);
+    return a.capacity();
+}

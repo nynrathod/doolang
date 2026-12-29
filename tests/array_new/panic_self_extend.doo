@@ -1,0 +1,8 @@
+// Runtime panic: extending an array with itself is rejected — the
+// bitwise element move would overlap its own source.
+
+fn main() -> Int {
+    let mut a = [1, 2];
+    a.extend(a);
+    return a.len();
+}
