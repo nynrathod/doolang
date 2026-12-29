@@ -733,15 +733,10 @@ impl<'a> Tokenizer<'a> {
 
         let text = std::str::from_utf8(&self.bytes[ident_start..self.pos]).unwrap_or("");
 
-        // Check for keywords
-        if let Some(kw) = Keyword::from_str(text) {
-            return Token {
-                kind: TokenKind::Keyword(kw),
-                span: Span::new(start, self.pos as u32),
-            };
-        }
-
-        // Check for boolean literals
+        // Boolean literals first: `true`/`false` are Literal(Bool)
+        // tokens to macro code (the documented TokenStream contract),
+        // even though the Keyword table also lists them — the keyword
+        // path would make Literal::Bool unreachable.
         match text {
             "true" => {
                 return Token {
@@ -756,6 +751,14 @@ impl<'a> Tokenizer<'a> {
                 };
             }
             _ => {}
+        }
+
+        // Check for keywords
+        if let Some(kw) = Keyword::from_str(text) {
+            return Token {
+                kind: TokenKind::Keyword(kw),
+                span: Span::new(start, self.pos as u32),
+            };
         }
 
         Token {
@@ -1057,7 +1060,9 @@ mod tests {
     fn test_from_str_struct_definition() {
         let source = "struct User { Name: Str; Age: Int }";
         let stream = TokenStream::from_str(source);
-        assert!(stream.len() > 3);
+        // struct + User + one Brace Group (delimited contents are a
+        // single Group tree, not flat tokens).
+        assert_eq!(stream.len(), 3);
         let result = stream.to_string();
         assert!(result.contains("struct"));
         assert!(result.contains("User"));

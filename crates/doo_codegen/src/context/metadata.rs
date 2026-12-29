@@ -10,6 +10,17 @@ pub(crate) fn array_spec_name(elem_display: String) -> String {
     doo_core::constants::mangle_specialization(doo_core::constants::STD_ARRAY_TYPE, &[elem_display])
 }
 
+/// The Map<K, V> specialization struct name for display names — the
+/// same formula the monomorphizer's `get_or_create_struct_specialization`
+/// uses, so a `{K: V}` TypeId and the corresponding Map__K_V struct
+/// resolve to one LLVM layout.
+pub(crate) fn map_spec_name(key_display: String, value_display: String) -> String {
+    doo_core::constants::mangle_specialization(
+        doo_core::constants::STD_MAP_TYPE,
+        &[key_display, value_display],
+    )
+}
+
 use super::CodegenContext;
 use rustc_hash::FxHashMap;
 
@@ -182,6 +193,12 @@ impl<'ctx> CodegenContext<'ctx> {
             // same name formula — one layout, one truth.
             TypeKind::Array { element } => Some(array_spec_name(
                 self.type_registry.display_name(*element),
+            )),
+            // Same for `{K: V}` / Map<K, V>: the syntax kind names the
+            // Map__<K>_<V> specialization.
+            TypeKind::Map { key, value } => Some(map_spec_name(
+                self.type_registry.display_name(*key),
+                self.type_registry.display_name(*value),
             )),
             _ => None,
         }

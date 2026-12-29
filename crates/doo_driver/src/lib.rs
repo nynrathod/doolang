@@ -212,12 +212,37 @@ pub fn run_command_with_compiler(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
+    // The cached exe name carries the COMPILER BUILD hash: the cache
+    // manifest holds one global compiler hash, but the exe is
+    // per-program — without this, one program's recompile refreshes
+    // the manifest hash and every OTHER program's stale binary
+    // (built by the previous compiler) would look fresh. Tying the
+    // exe name to the build makes a compiler change miss the cache
+    // for every program in the directory.
+    let compiler_build = incremental::CompilationCache::current_compiler_hash();
     let cached_exe_name = if cfg!(windows) {
-        format!("cached_{}.exe", input_stem)
+        format!("cached_{}_{:016x}.exe", input_stem, compiler_build)
     } else {
-        format!("cached_{}", input_stem)
+        format!("cached_{}_{:016x}", input_stem, compiler_build)
     };
     let cached_exe_path = cache_dir.join(&cached_exe_name);
+    // Sweep stale exes from previous compiler builds (different hash
+    // suffix) so the cache directory doesn't grow one binary per
+    // rebuild.
+    if let Ok(entries) = fs::read_dir(&cache_dir) {
+        let stale_prefix = if cfg!(windows) {
+            format!("cached_{}_", input_stem)
+        } else {
+            format!("cached_{}_", input_stem)
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(&stale_prefix) && name != cached_exe_name {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 
     // Discover all .doo files in the project directory
     let doo_files = discover_doo_sources(&run_root);
@@ -228,9 +253,15 @@ pub fn run_command_with_compiler(
         c
     });
 
-    // Hash all source files and check for changes
+    // Hash all source files and check for changes. The std library
+    // sources are inputs too — a std change must invalidate a cached
+    // binary exactly like a project change (the cache is only a
+    // "nothing the program depends on moved" shortcut).
     for f in &doo_files {
         let _ = cache.needs_rebuild(f);
+    }
+    for f in discover_doo_sources(&stdlib_root(&run_root)) {
+        let _ = cache.needs_rebuild(&f);
     }
 
     let mut used_cache = false;
@@ -736,6 +767,33 @@ fn cleanup_temp(output_name: &str) {
 }
 
 /// Recursively discover all .doo source files in a project directory.
+/// Resolve the std library directory for cache hashing: the
+/// explicit `DOO_STDLIB_PATH` override, else walk up from the project
+/// root for `library/std` (the repository layout). Toolchain-layout
+/// resolution (next to the compiler binary) is handled by the module
+/// loader at compile time — a std that the loader finds but this
+/// walk misses can only happen with a relocated binary, and the
+/// compiler-hash check still catches binary/std mismatches.
+fn stdlib_root(project_root: &Path) -> PathBuf {
+    if let Ok(p) = env::var("DOO_STDLIB_PATH") {
+        let p = PathBuf::from(p);
+        if p.join("Array.doo").exists() {
+            return p;
+        }
+    }
+    let mut current = project_root.to_path_buf();
+    for _ in 0..10 {
+        let lib_std = current.join("library").join("std");
+        if lib_std.join("Array.doo").exists() {
+            return lib_std;
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    PathBuf::new()
+}
+
 fn discover_doo_sources(root: &Path) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let mut queue = std::collections::VecDeque::new();

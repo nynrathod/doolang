@@ -217,34 +217,13 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
 
         HirExprKind::BinOp { op, lhs, rhs } => {
             if *op == HirBinOp::In {
-                // Syntax: `value in container` -> lhs=value, rhs=container
-                let value = builder.build_expr(lhs);
-                let container = builder.build_expr(rhs);
-                let dest = builder.new_temp();
-
-                // Check container type from rhs (the actual container)
-                let kind = builder.infer_container_kind(rhs);
-                match kind {
-                    Some(ContainerKind::Map) => {
-                        let (key_type, val_type) = rhs
-                            .type_id
-                            .and_then(|t| builder.map_types_from_type_id(t))
-                            .unwrap_or((builtin::ANY, builtin::ANY));
-                        builder.emit(
-                            MirInstrKind::MapHas {
-                                dest,
-                                map: container,
-                                key: value,
-                                key_type,
-                                val_type,
-                            },
-                            span,
-                        );
-                    }
-                    _ => {}
-                }
-
-                MirOperand::Temp(dest)
+                // `value in container` desugars in the monomorphizer to
+                // the std membership call (Array.contains / Map.has).
+                // Reaching MIR unconverted is a compiler bug.
+                doo_core::doo_fatal!(
+                    "`in` operator reached MIR unconverted — desugar missing"
+                );
+                unreachable!("`in` operator reached MIR unconverted");
             } else {
                 let l = builder.build_expr(lhs);
                 let r = builder.build_expr(rhs);
@@ -346,6 +325,73 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
         }
 
         HirExprKind::Call { func, args } => {
+            // Reserved Option constructors (lowered from the `Some(x)`
+            // / `None` language expressions). The MIR-level tag pair
+            // {tag: i64, payload} makes Some(0) distinct from None.
+            if let HirExprKind::Global { name } = &func.kind {
+                if name == "__Some" && args.len() == 1 {
+                    let value = builder.build_expr(&args[0]);
+                    let dest = builder.new_temp();
+                    builder.emit(
+                        MirInstrKind::WrapSome {
+                            dest,
+                            value: value.clone(),
+                            inner_type: args[0].type_id.or_else(|| match &value {
+                                MirOperand::Temp(t) => builder.get_temp_type(*t),
+                                MirOperand::Local(t) => builder.get_local_type(&resolve(*t)),
+                                _ => None,
+                            }),
+                        },
+                        span,
+                    );
+                    // The Option's inner type: the payload's type.
+                    // Only tag the temp when the registry already
+                    // knows the Optional (registration needs &mut;
+                    // the pipeline registers Option types during type
+                    // resolution).
+                    let inner = args[0].type_id.or_else(|| match &value {
+                        MirOperand::Temp(t) => builder.get_temp_type(*t),
+                        MirOperand::Local(t) => builder.get_local_type(&resolve(*t)),
+                        _ => None,
+                    });
+                    if let Some(inner) = inner {
+                        if let Some(tid) = builder.type_registry.lookup_optional(inner) {
+                            builder.set_temp_type(dest, tid);
+                        }
+                    }
+                    return MirOperand::Temp(dest);
+                }
+                if name == "__None" && args.is_empty() {
+                    let dest = builder.new_temp();
+                    // The inner type comes from the enclosing function's
+                    // declared return type when it is an Option; the
+                    // zeroed payload of a word-sized inner is layout-
+                    // identical for any word type, so the fallback is
+                    // safe.
+                    let inner = builder.current_return_type.and_then(|tid| {
+                        builder.type_registry.get(tid).and_then(|info| {
+                            if let TypeKind::Optional { inner } = &info.kind {
+                                Some(*inner)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    builder.emit(
+                        MirInstrKind::WrapNone {
+                            dest,
+                            inner_type: inner,
+                        },
+                        span,
+                    );
+                    if let Some(inner) = inner {
+                        if let Some(tid) = builder.type_registry.lookup_optional(inner) {
+                            builder.set_temp_type(dest, tid);
+                        }
+                    }
+                    return MirOperand::Temp(dest);
+                }
+            }
             // Check if this is a closure variable call (e.g., `action(item)` where `action` is a closure)
             // If func is a Local/Global whose type is a Function, emit ClosureCall instead of Call
             let is_closure_call = match &func.kind {
@@ -564,61 +610,9 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
             method,
             args,
         } => {
-            if method == "__set" && args.len() == 2 {
-                let recv_kind = builder.infer_container_kind(receiver);
-                let recv = builder.build_expr(receiver);
-                let idx = builder.build_expr(&args[0]);
-                let val = builder.build_expr(&args[1]);
-                match recv_kind {
-                    Some(ContainerKind::Map) => {
-                        let (key_type, val_type) = receiver
-                            .type_id
-                            .and_then(|t| builder.map_types_from_type_id(t))
-                            .unwrap_or((builtin::ANY, builtin::ANY));
-                        builder.emit(
-                            MirInstrKind::MapSet {
-                                map: recv,
-                                key: idx,
-                                value: val,
-                                key_type,
-                                val_type,
-                            },
-                            span,
-                        );
-                        return MirOperand::Const(MirConst::Nil);
-                    }
-                    _ => {}
-                }
-            }
-
-            // Centralized membership operations:
-            // - map.has(key) -> MirInstrKind::MapHas
-            // - array.contains(value) -> MirInstrKind::ArrayContains
-            if method == "has" && args.len() == 1 {
-                if matches!(
-                    builder.infer_container_kind(receiver),
-                    Some(ContainerKind::Map)
-                ) {
-                    let (key_type, val_type) = receiver
-                        .type_id
-                        .and_then(|t| builder.map_types_from_type_id(t))
-                        .unwrap_or((builtin::ANY, builtin::ANY));
-                    let recv = builder.build_expr(receiver);
-                    let key = builder.build_expr(&args[0]);
-                    let dest = builder.new_temp();
-                    builder.emit(
-                        MirInstrKind::MapHas {
-                            dest,
-                            map: recv,
-                            key,
-                            key_type,
-                            val_type,
-                        },
-                        span,
-                    );
-                    return MirOperand::Temp(dest);
-                }
-            }
+            // `__set` and `has` on containers desugar in the
+            // monomorphizer to the std IndexSet / has library calls —
+            // map mutation reaches MIR only through those calls.
 
             // Check if receiver is a module-like name (uppercase first char = static module call)
             // Modules like JSON, Math, File, etc. don't exist as local variables.
@@ -897,43 +891,16 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
         }
 
         HirExprKind::Index { object, index } => {
-            match builder.infer_container_kind(object) {
-                Some(ContainerKind::Map) => {
-                    let container_type = object.type_id.or_else(|| {
-                        if let HirExprKind::Local { name } = &object.kind {
-                            builder.get_local_type(name)
-                        } else {
-                            None
-                        }
-                    });
-                    let (key_type, val_type) = container_type
-                        .and_then(|t| builder.map_types_from_type_id(t))
-                        .unwrap_or((builtin::ANY, builtin::ANY));
-                    let map = builder.build_expr(object);
-                    let key = builder.build_expr(index);
-                    let dest = builder.new_temp();
-                    builder.emit(
-                        MirInstrKind::MapGet {
-                            dest,
-                            map,
-                            key,
-                            key_type,
-                            val_type,
-                        },
-                        span,
-                    );
-                    MirOperand::Temp(dest)
-                }
-                _ => {
-                    doo_core::doo_fatal!(
-                        "array index reached MIR unconverted at span {}..{} (receiver type: {:?})",
-                        expr.span.start,
-                        expr.span.end,
-                        object.type_id
-                    );
-                    unreachable!("array index reached MIR unconverted");
-                }
-            }
+            // All indexing (arrays via IndexGet, maps via MapIndexGet)
+            // desugars in the monomorphizer to std lang-item calls.
+            let _ = (object, index);
+            doo_core::doo_fatal!(
+                "index reached MIR unconverted at span {}..{} (receiver type: {:?})",
+                expr.span.start,
+                expr.span.end,
+                object.type_id
+            );
+            unreachable!("index reached MIR unconverted");
         }
 HirExprKind::Array(elements) => {
             let _ = elements;
@@ -943,30 +910,13 @@ HirExprKind::Array(elements) => {
             unreachable!("array literal reached MIR unconverted");
         }
         HirExprKind::Map(entries) => {
-            let ents: Vec<_> = entries
-                .iter()
-                .map(|(k, v)| (builder.build_expr(k), builder.build_expr(v)))
-                .collect();
-            let dest = builder.new_temp();
-
-            let (key_type, val_type) = expr
-                .type_id
-                .and_then(|t| builder.map_types_from_type_id(t))
-                .unwrap_or((builtin::ANY, builtin::ANY));
-            builder.emit(
-                MirInstrKind::MapCreate {
-                    dest,
-                    entries: ents,
-                    key_type,
-                    val_type,
-                },
-                span,
+            // Map literals desugar in HIR lowering to Map.new() + set()
+            // calls — reaching MIR as a Map node is a compiler bug.
+            let _ = entries;
+            doo_core::doo_fatal!(
+                "map literal reached MIR unconverted — HIR lowering conversion missing"
             );
-            // Propagate map type to temp for type inference in later operations
-            if let Some(map_type) = expr.type_id {
-                builder.set_temp_type(dest, map_type);
-            }
-            MirOperand::Temp(dest)
+            unreachable!("map literal reached MIR unconverted");
         }
 
         HirExprKind::Tuple(elements) => {
@@ -996,6 +946,11 @@ HirExprKind::Array(elements) => {
                 },
                 span,
             );
+            // The literal's type — downstream ownership glue (the
+            // coalesce fallback drop) reads the temp's type.
+            if let Some(type_id) = expr.type_id {
+                builder.set_temp_type(dest, type_id);
+            }
             MirOperand::Temp(dest)
         }
 

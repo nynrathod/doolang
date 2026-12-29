@@ -423,83 +423,11 @@ pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
                 }
 
                 HirExprKind::Index { object, index } => {
-                    // For index assignment like `arr[i] = value` or `map[key] = value`
+                    // Index assignment like `arr[i] = value` or `map[key] = value`.
+                    // Both desugar in the monomorphizer to std IndexSet calls.
                     let array_operand = builder.build_expr(object);
                     let index_operand = builder.build_expr(index);
-
-                    // Determine if this is a Map or Array:
-                    // 1. First check container_kinds cache (most reliable for inferred types)
-                    // 2. Then try HIR type_id or infer from expression
-                    // 3. Then look up from locals
-                    let is_map = if let HirExprKind::Local { name } = &object.kind {
-                        // Check container_kinds cache first
-                        if let Some(kind) = builder.container_kinds.get(name).copied() {
-                            matches!(kind, super::ContainerKind::Map)
-                        } else {
-                            // Fall back to type registry lookup
-                            builder
-                                .get_local_type(name)
-                                .and_then(|t| builder.type_registry.get(t))
-                                .map(|info| matches!(info.kind, TypeKind::Map { .. }))
-                                .unwrap_or(false)
-                        }
-                    } else {
-                        // For non-local objects (e.g., field access like self.Users),
-                        // recursively infer the type
-                        builder
-                            .infer_hir_expr_type(object)
-                            .and_then(|t| builder.type_registry.get(t))
-                            .map(|info| matches!(info.kind, TypeKind::Map { .. }))
-                            .unwrap_or(false)
-                    };
-
-                    // Get container type for extracting key/value types
-                    // Use the recursive infer method for all expression kinds
-                    let container_type = builder.infer_hir_expr_type(object);
-
-                    if is_map {
-                        // Map set: map[key] = value
-                        let (key_type, val_type) = container_type
-                            .and_then(|t| builder.type_registry.get(t))
-                            .and_then(|info| {
-                                if let TypeKind::Map { key, value } = &info.kind {
-                                    Some((*key, *value))
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or((builtin::ANY, builtin::ANY));
-
-                        builder.emit(
-                            MirInstrKind::MapSet {
-                                map: array_operand.clone(),
-                                key: index_operand,
-                                value: val_operand,
-                                key_type,
-                                val_type,
-                            },
-                            span,
-                        );
-
-                        // CRITICAL: If the map is a field, write back the potentially
-                        // reallocated pointer. MapSet may realloc the map, updating
-                        // the temp, but the original field still points to old memory.
-                        if let HirExprKind::Field {
-                            object: field_obj,
-                            field,
-                        } = &object.kind
-                        {
-                            let obj_operand = builder.build_expr(field_obj);
-                            builder.emit(
-                                MirInstrKind::FieldSet {
-                                    object: obj_operand,
-                                    field: sym(field),
-                                    value: array_operand,
-                                },
-                                span,
-                            );
-                        }
-                    } else {
+                    {
                         // Array set: arr[index] = value
                         let mut call_args = vec![array_operand];
                         call_args.push(index_operand);

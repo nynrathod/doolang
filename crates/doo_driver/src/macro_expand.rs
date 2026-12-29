@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn test_expand_macros_no_decorators() {
-        let source = "fn foo() { print(1) }";
+        let source = "fn foo() { print(1); }";
         let mut parser = Parser::new(source, 0);
         let program = parser.parse_program().unwrap();
 

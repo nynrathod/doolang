@@ -427,12 +427,11 @@ impl Lower {
     ///
     /// Desugars to:
     /// ```text
-    /// let __map = map
-    /// let __keys = __map.keys()
+    /// let __map = map              (borrow)
     /// let __idx = 0
-    /// while __idx < __keys.len() {
-    ///     let key = __keys[__idx]
-    ///     let value = __map.get(key)
+    /// while __idx < __map.len() {
+    ///     let key = __map.keyAt(__idx)
+    ///     let value = __map.valueAt(__idx)
     ///     body
     ///     __idx = __idx + 1
     /// }
@@ -457,13 +456,15 @@ impl Lower {
         // Generate unique internal variable names to avoid conflicts with multiple loops
         let uid = self.unique_suffix();
         let internal_map = format!("__{}map{}", key_var, uid);
-        let internal_keys = format!("__{}keys{}", key_var, uid);
         let internal_idx = format!("__{}idx{}", key_var, uid);
 
         // Lower body statements
         let mut body_stmts: Vec<_> = body.iter().map(|s| self.lower_stmt(s)).collect();
 
-        // Prepend: let key = __keys[__idx]
+        // Prepend: let key = __map.keyAt(__idx) — direct entry access,
+        // O(1) per element: no keys() snapshot allocation, no hashing,
+        // no per-element lookup (the keys() design hashed every key
+        // twice per iteration).
         body_stmts.insert(
             0,
             HirStmt::new(
@@ -471,19 +472,20 @@ impl Lower {
                     name: key_var.clone(),
                     type_id: None,
                     value: HirExpr::new(
-                        HirExprKind::Index {
-                            object: Box::new(HirExpr::new(
+                        HirExprKind::MethodCall {
+                            receiver: Box::new(HirExpr::new(
                                 HirExprKind::Local {
-                                    name: internal_keys.clone(),
+                                    name: internal_map.clone(),
                                 },
                                 span,
                             )),
-                            index: Box::new(HirExpr::new(
+                            method: "keyAt".to_string(),
+                            args: vec![HirExpr::new(
                                 HirExprKind::Local {
                                     name: internal_idx.clone(),
                                 },
                                 span,
-                            )),
+                            )],
                         },
                         span,
                     ),
@@ -494,7 +496,7 @@ impl Lower {
             ),
         );
 
-        // Prepend: let value = __map.get(key) if we have a value variable
+        // Prepend: let value = __map.valueAt(__idx) if we have a value variable
         if let Some(val_name) = &value_var {
             body_stmts.insert(
                 1,
@@ -503,19 +505,20 @@ impl Lower {
                         name: val_name.clone(),
                         type_id: None,
                         value: HirExpr::new(
-                            HirExprKind::Index {
-                                object: Box::new(HirExpr::new(
+                            HirExprKind::MethodCall {
+                                receiver: Box::new(HirExpr::new(
                                     HirExprKind::Local {
                                         name: internal_map.clone(),
                                     },
                                     span,
                                 )),
-                                index: Box::new(HirExpr::new(
+                                method: "valueAt".to_string(),
+                                args: vec![HirExpr::new(
                                     HirExprKind::Local {
-                                        name: key_var.clone(),
+                                        name: internal_idx.clone(),
                                     },
                                     span,
-                                )),
+                                )],
                             },
                             span,
                         ),
@@ -553,7 +556,7 @@ impl Lower {
             span,
         );
 
-        // Condition: __idx < __keys.len()
+        // Condition: __idx < __map.len()
         let condition = HirExpr::new(
             HirExprKind::BinOp {
                 op: HirBinOp::Lt,
@@ -567,7 +570,7 @@ impl Lower {
                     HirExprKind::MethodCall {
                         receiver: Box::new(HirExpr::new(
                             HirExprKind::Local {
-                                name: internal_keys.clone(),
+                                name: internal_map.clone(),
                             },
                             span,
                         )),
@@ -583,9 +586,8 @@ impl Lower {
         // Build desugared block:
         // {
         //     let __map = &map       (borrow — iteration reads only)
-        //     let __keys = __map.keys()
         //     let __idx = 0
-        //     while __idx < __keys.len() { ... }
+        //     while __idx < __map.len() { key = __map.keyAt(__idx); ... }
         // }
         let map_init = HirStmt::new(
             HirStmtKind::Let {
@@ -600,27 +602,6 @@ impl Lower {
                 ),
                 mutable: false,
                 ownership: Ownership::Borrowed { mutable: false },
-            },
-            span,
-        );
-
-        let keys_init = HirStmt::new(
-            HirStmtKind::Let {
-                name: internal_keys,
-                type_id: None,
-                value: HirExpr::new(
-                    HirExprKind::MethodCall {
-                        receiver: Box::new(HirExpr::new(
-                            HirExprKind::Local { name: internal_map },
-                            span,
-                        )),
-                        method: "keys".to_string(),
-                        args: vec![],
-                    },
-                    span,
-                ),
-                mutable: false,
-                ownership: Ownership::Owned,
             },
             span,
         );
@@ -647,7 +628,7 @@ impl Lower {
 
         HirStmtKind::Expr(HirExpr::new(
             HirExprKind::Block {
-                stmts: vec![map_init, keys_init, idx_init, while_stmt],
+                stmts: vec![map_init, idx_init, while_stmt],
                 expr: None,
             },
             span,
@@ -1180,7 +1161,6 @@ impl Lower {
         // Generate unique internal variable names to avoid conflicts with multiple loops
         let uid = self.unique_suffix();
         let internal_map = format!("__{}map{}", orig_key_var, uid);
-        let internal_keys = format!("__{}keys{}", orig_key_var, uid);
         let internal_idx = format!("__{}idx{}", orig_key_var, uid);
 
         // Also make the iteration variables unique to avoid type conflicts
@@ -1206,31 +1186,55 @@ impl Lower {
             })
             .collect();
 
-        // Prepend: let key = __keys[__idx]
+        // Prepend: let key = __map.keyAt(__idx) — direct entry access,
+        // O(1) per element: no keys() snapshot, no re-hashing per
+        // iteration.
+        let key_at_call = HirExpr::new(
+            HirExprKind::MethodCall {
+                receiver: Box::new(match map_type_early {
+                    Some(t) => HirExpr::with_type(
+                        HirExprKind::Local {
+                            name: internal_map.clone(),
+                        },
+                        t,
+                        span,
+                    ),
+                    None => HirExpr::new(
+                        HirExprKind::Local {
+                            name: internal_map.clone(),
+                        },
+                        span,
+                    ),
+                }),
+                method: "keyAt".to_string(),
+                args: vec![HirExpr::with_type(
+                    HirExprKind::Local {
+                        name: internal_idx.clone(),
+                    },
+                    builtin::INT,
+                    span,
+                )],
+            },
+            span,
+        );
+        let key_init_value = if let Some(map_ty) = map_type_early {
+            if let Some(key_ty) =
+                self.infer_method_call_type(map_ty, "keyAt", &mut [], registry)
+            {
+                HirExpr::with_type(key_at_call.kind, key_ty, span)
+            } else {
+                key_at_call
+            }
+        } else {
+            key_at_call
+        };
         body_stmts.insert(
             0,
             HirStmt::new(
                 HirStmtKind::Let {
                     name: key_var.clone(),
                     type_id: None,
-                    value: HirExpr::new(
-                        HirExprKind::Index {
-                            object: Box::new(HirExpr::new(
-                                HirExprKind::Local {
-                                    name: internal_keys.clone(),
-                                },
-                                span,
-                            )),
-                            index: Box::new(HirExpr::with_type(
-                                HirExprKind::Local {
-                                    name: internal_idx.clone(),
-                                },
-                                builtin::INT,
-                                span,
-                            )),
-                        },
-                        span,
-                    ),
+                    value: key_init_value,
                     mutable: false,
                     ownership: Ownership::Owned,
                 },
@@ -1238,40 +1242,54 @@ impl Lower {
             ),
         );
 
-        // Prepend: let value = __map[key] if we have a value variable
+        // Prepend: let value = __map.valueAt(__idx) if we have a value variable
         if let Some(val_name) = &value_var {
+            let value_at_call = HirExpr::new(
+                HirExprKind::MethodCall {
+                    receiver: Box::new(match map_type_early {
+                        Some(t) => HirExpr::with_type(
+                            HirExprKind::Local {
+                                name: internal_map.clone(),
+                            },
+                            t,
+                            span,
+                        ),
+                        None => HirExpr::new(
+                            HirExprKind::Local {
+                                name: internal_map.clone(),
+                            },
+                            span,
+                        ),
+                    }),
+                    method: "valueAt".to_string(),
+                    args: vec![HirExpr::with_type(
+                        HirExprKind::Local {
+                            name: internal_idx.clone(),
+                        },
+                        builtin::INT,
+                        span,
+                    )],
+                },
+                span,
+            );
+            let value_init_value = if let Some(map_ty) = map_type_early {
+                if let Some(val_ty) =
+                    self.infer_method_call_type(map_ty, "valueAt", &mut [], registry)
+                {
+                    HirExpr::with_type(value_at_call.kind, val_ty, span)
+                } else {
+                    value_at_call
+                }
+            } else {
+                value_at_call
+            };
             body_stmts.insert(
                 1,
                 HirStmt::new(
                     HirStmtKind::Let {
                         name: val_name.clone(),
                         type_id: None,
-                        value: HirExpr::new(
-                            HirExprKind::Index {
-                                object: Box::new(match map_type_early {
-                                    Some(t) => HirExpr::with_type(
-                                        HirExprKind::Local {
-                                            name: internal_map.clone(),
-                                        },
-                                        t,
-                                        span,
-                                    ),
-                                    None => HirExpr::new(
-                                        HirExprKind::Local {
-                                            name: internal_map.clone(),
-                                        },
-                                        span,
-                                    ),
-                                }),
-                                index: Box::new(HirExpr::new(
-                                    HirExprKind::Local {
-                                        name: key_var.clone(),
-                                    },
-                                    span,
-                                )),
-                            },
-                            span,
-                        ),
+                        value: value_init_value,
                         mutable: false,
                         ownership: Ownership::Owned,
                     },
@@ -1313,7 +1331,7 @@ impl Lower {
             span,
         );
 
-        // Condition: __idx < __keys.len()
+        // Condition: __idx < __map.len()
         let condition = HirExpr::with_type(
             HirExprKind::BinOp {
                 op: HirBinOp::Lt,
@@ -1326,12 +1344,21 @@ impl Lower {
                 )),
                 rhs: Box::new(HirExpr::with_type(
                     HirExprKind::MethodCall {
-                        receiver: Box::new(HirExpr::new(
-                            HirExprKind::Local {
-                                name: internal_keys.clone(),
-                            },
-                            span,
-                        )),
+                        receiver: Box::new(match map_type_early {
+                            Some(t) => HirExpr::with_type(
+                                HirExprKind::Local {
+                                    name: internal_map.clone(),
+                                },
+                                t,
+                                span,
+                            ),
+                            None => HirExpr::new(
+                                HirExprKind::Local {
+                                    name: internal_map.clone(),
+                                },
+                                span,
+                            ),
+                        }),
                         method: "len".to_string(),
                         args: vec![],
                     },
@@ -1363,55 +1390,6 @@ impl Lower {
             span,
         );
 
-        let keys_init = HirStmt::new(
-            HirStmtKind::Let {
-                name: internal_keys.clone(),
-                type_id: None,
-                value: {
-                    // CRITICAL: The receiver must have the map type set for proper type propagation
-                    let receiver = match map_type_early {
-                        Some(t) => HirExpr::with_type(
-                            HirExprKind::Local {
-                                name: internal_map.clone(),
-                            },
-                            t,
-                            span,
-                        ),
-                        None => HirExpr::new(
-                            HirExprKind::Local {
-                                name: internal_map.clone(),
-                            },
-                            span,
-                        ),
-                    };
-                    let keys_call = HirExpr::new(
-                        HirExprKind::MethodCall {
-                            receiver: Box::new(receiver),
-                            method: "keys".to_string(),
-                            args: vec![],
-                        },
-                        span,
-                    );
-
-                    // Infer the return type of keys() method
-                    if let Some(map_ty) = map_type_early {
-                        if let Some(keys_ty) =
-                            self.infer_method_call_type(map_ty, "keys", &mut [], registry)
-                        {
-                            HirExpr::with_type(keys_call.kind, keys_ty, span)
-                        } else {
-                            keys_call
-                        }
-                    } else {
-                        keys_call
-                    }
-                },
-                mutable: false,
-                ownership: Ownership::Owned,
-            },
-            span,
-        );
-
         let idx_init = HirStmt::new(
             HirStmtKind::Let {
                 name: internal_idx,
@@ -1438,7 +1416,7 @@ impl Lower {
 
         HirStmtKind::Expr(HirExpr::new(
             HirExprKind::Block {
-                stmts: vec![map_init, keys_init, idx_init, while_stmt],
+                stmts: vec![map_init, idx_init, while_stmt],
                 expr: None,
             },
             span,
@@ -1468,7 +1446,6 @@ impl Lower {
         // Generate unique internal variable names to avoid conflicts with multiple loops
         let uid = self.unique_suffix();
         let internal_map = format!("__{}map{}", orig_key_var, uid);
-        let internal_keys = format!("__{}keys{}", orig_key_var, uid);
         let internal_idx = format!("__{}idx{}", orig_key_var, uid);
 
         // Also make the iteration variables unique to avoid type conflicts
@@ -1493,31 +1470,52 @@ impl Lower {
             })
             .collect();
 
-        // Prepend: let key = __keys[__idx]
+        // Prepend: let key = __map.keyAt(__idx) — direct entry access.
+        let key_at_call = HirExpr::new(
+            HirExprKind::MethodCall {
+                receiver: Box::new(match map_type {
+                    Some(t) => HirExpr::with_type(
+                        HirExprKind::Local {
+                            name: internal_map.clone(),
+                        },
+                        t,
+                        span,
+                    ),
+                    None => HirExpr::new(
+                        HirExprKind::Local {
+                            name: internal_map.clone(),
+                        },
+                        span,
+                    ),
+                }),
+                method: "keyAt".to_string(),
+                args: vec![HirExpr::with_type(
+                    HirExprKind::Local {
+                        name: internal_idx.clone(),
+                    },
+                    builtin::INT,
+                    span,
+                )],
+            },
+            span,
+        );
+        let key_init_value = if let Some(map_ty) = map_type {
+            if let Some(key_ty) = self.infer_method_call_type(map_ty, "keyAt", &mut [], registry)
+            {
+                HirExpr::with_type(key_at_call.kind, key_ty, span)
+            } else {
+                key_at_call
+            }
+        } else {
+            key_at_call
+        };
         body_stmts.insert(
             0,
             HirStmt::new(
                 HirStmtKind::Let {
                     name: key_var.clone(),
                     type_id: None,
-                    value: HirExpr::new(
-                        HirExprKind::Index {
-                            object: Box::new(HirExpr::new(
-                                HirExprKind::Local {
-                                    name: internal_keys.clone(),
-                                },
-                                span,
-                            )),
-                            index: Box::new(HirExpr::with_type(
-                                HirExprKind::Local {
-                                    name: internal_idx.clone(),
-                                },
-                                builtin::INT,
-                                span,
-                            )),
-                        },
-                        span,
-                    ),
+                    value: key_init_value,
                     mutable: false,
                     ownership: Ownership::Owned,
                 },
@@ -1525,40 +1523,54 @@ impl Lower {
             ),
         );
 
-        // Prepend: let value = __map[key] if we have a value variable
+        // Prepend: let value = __map.valueAt(__idx) if we have a value variable
         if let Some(val_name) = &value_var {
+            let value_at_call = HirExpr::new(
+                HirExprKind::MethodCall {
+                    receiver: Box::new(match map_type {
+                        Some(t) => HirExpr::with_type(
+                            HirExprKind::Local {
+                                name: internal_map.clone(),
+                            },
+                            t,
+                            span,
+                        ),
+                        None => HirExpr::new(
+                            HirExprKind::Local {
+                                name: internal_map.clone(),
+                            },
+                            span,
+                        ),
+                    }),
+                    method: "valueAt".to_string(),
+                    args: vec![HirExpr::with_type(
+                        HirExprKind::Local {
+                            name: internal_idx.clone(),
+                        },
+                        builtin::INT,
+                        span,
+                    )],
+                },
+                span,
+            );
+            let value_init_value = if let Some(map_ty) = map_type {
+                if let Some(val_ty) =
+                    self.infer_method_call_type(map_ty, "valueAt", &mut [], registry)
+                {
+                    HirExpr::with_type(value_at_call.kind, val_ty, span)
+                } else {
+                    value_at_call
+                }
+            } else {
+                value_at_call
+            };
             body_stmts.insert(
                 1,
                 HirStmt::new(
                     HirStmtKind::Let {
                         name: val_name.clone(),
                         type_id: None,
-                        value: HirExpr::new(
-                            HirExprKind::Index {
-                                object: Box::new(match map_type {
-                                    Some(t) => HirExpr::with_type(
-                                        HirExprKind::Local {
-                                            name: internal_map.clone(),
-                                        },
-                                        t,
-                                        span,
-                                    ),
-                                    None => HirExpr::new(
-                                        HirExprKind::Local {
-                                            name: internal_map.clone(),
-                                        },
-                                        span,
-                                    ),
-                                }),
-                                index: Box::new(HirExpr::new(
-                                    HirExprKind::Local {
-                                        name: key_var.clone(),
-                                    },
-                                    span,
-                                )),
-                            },
-                            span,
-                        ),
+                        value: value_init_value,
                         mutable: false,
                         ownership: Ownership::Owned,
                     },
@@ -1600,7 +1612,7 @@ impl Lower {
             span,
         );
 
-        // Condition: __idx < __keys.len()
+        // Condition: __idx < __map.len()
         let condition = HirExpr::with_type(
             HirExprKind::BinOp {
                 op: HirBinOp::Lt,
@@ -1613,12 +1625,21 @@ impl Lower {
                 )),
                 rhs: Box::new(HirExpr::with_type(
                     HirExprKind::MethodCall {
-                        receiver: Box::new(HirExpr::new(
-                            HirExprKind::Local {
-                                name: internal_keys.clone(),
-                            },
-                            span,
-                        )),
+                        receiver: Box::new(match map_type {
+                            Some(t) => HirExpr::with_type(
+                                HirExprKind::Local {
+                                    name: internal_map.clone(),
+                                },
+                                t,
+                                span,
+                            ),
+                            None => HirExpr::new(
+                                HirExprKind::Local {
+                                    name: internal_map.clone(),
+                                },
+                                span,
+                            ),
+                        }),
                         method: "len".to_string(),
                         args: vec![],
                     },
@@ -1651,55 +1672,6 @@ impl Lower {
             span,
         );
 
-        let keys_init = HirStmt::new(
-            HirStmtKind::Let {
-                name: internal_keys.clone(),
-                type_id: None,
-                value: {
-                    // CRITICAL: The receiver must have the map type set for proper type propagation
-                    let receiver = match map_type {
-                        Some(t) => HirExpr::with_type(
-                            HirExprKind::Local {
-                                name: internal_map.clone(),
-                            },
-                            t,
-                            span,
-                        ),
-                        None => HirExpr::new(
-                            HirExprKind::Local {
-                                name: internal_map.clone(),
-                            },
-                            span,
-                        ),
-                    };
-                    let keys_call = HirExpr::new(
-                        HirExprKind::MethodCall {
-                            receiver: Box::new(receiver),
-                            method: "keys".to_string(),
-                            args: vec![],
-                        },
-                        span,
-                    );
-
-                    // Infer the return type of keys() method
-                    if let Some(map_ty) = map_type {
-                        if let Some(keys_ty) =
-                            self.infer_method_call_type(map_ty, "keys", &mut [], registry)
-                        {
-                            HirExpr::with_type(keys_call.kind, keys_ty, span)
-                        } else {
-                            keys_call
-                        }
-                    } else {
-                        keys_call
-                    }
-                },
-                mutable: false,
-                ownership: Ownership::Owned,
-            },
-            span,
-        );
-
         let idx_init = HirStmt::new(
             HirStmtKind::Let {
                 name: internal_idx,
@@ -1726,7 +1698,7 @@ impl Lower {
 
         HirStmtKind::Expr(HirExpr::new(
             HirExprKind::Block {
-                stmts: vec![map_init, keys_init, idx_init, while_stmt],
+                stmts: vec![map_init, idx_init, while_stmt],
                 expr: None,
             },
             span,

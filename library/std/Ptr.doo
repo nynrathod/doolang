@@ -19,6 +19,18 @@
 //               source length afterwards — the buffers never alias,
 //               std guards the self-alias case).
 //   CopyBytes   memcpy of raw bytes; caller checks overlap.
+//   MoveBytes   memmove of raw bytes — the overlapping-safe copy
+//               (used for in-place element shifts).
+//   KindCode    a compile-time constant classifying the witness type:
+//               1 = integer family, 2 = float, 3 = bool, 4 = string,
+//               0 = other. Lets std libraries dispatch per-type
+//               behavior (hashing, formatting) generically.
+//   Rotl        64-bit rotate-left — hashing arithmetic.
+//   WrapAdd     64-bit wrapping addition — hashing arithmetic (Doo's
+//               `+` is checked/nsw; hashes must wrap, not trap).
+//   CloneValue  deep-clone one value through its type's clone glue
+//               (owned snapshot: primitives copy, Str/struct/
+//               collection values allocate fresh).
 //   DropRange   run the element drop glue over [start, end) —
 //               user drop method when the element type declares
 //               one, else the field/box recursion; exactly once per
@@ -55,6 +67,28 @@ fn Transfer<T>(ty: T, src: Int, dst: Int, count: Int) -> Void
 
 @intrinsic
 fn CopyBytes(src: Int, dst: Int, byteCount: Int) -> Void
+
+@intrinsic
+fn MoveBytes(src: Int, dst: Int, byteCount: Int) -> Void
+
+@intrinsic
+fn KindCode<T>(ty: T) -> Int
+
+// Rotate-left on the 64-bit word — hashing arithmetic.
+@intrinsic
+fn Rotl(x: Int, b: Int) -> Int
+
+// Wrapping 64-bit addition — hashing needs wrap-around, not the
+// checked default (Doo's `+` carries the nsw poison flag; overflow
+// there is UB, and hashes overflow constantly by design).
+@intrinsic
+fn WrapAdd(a: Int, b: Int) -> Int
+
+// Deep-clone ONE value through its type's clone glue — the primitive
+// std collections use to hand out owned snapshots (a copy for
+// primitives, fresh allocations for Str/struct/collection values).
+@intrinsic
+fn CloneValue<T>(ty: T, value: T) -> T
 
 @intrinsic
 fn DropRange<T>(ty: T, addr: Int, start: Int, end: Int) -> Void

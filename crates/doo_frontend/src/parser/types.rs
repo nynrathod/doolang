@@ -19,11 +19,17 @@ impl Parser {
             return Ok(TypeExpr::new(TypeExprKind::Array(Box::new(elem)), start));
         }
 
-        // Map shorthand: {K: V}
+        // Map shorthand: {K: V} (mirrors the {k: v} literal syntax) or
+        // {K, V} (the pair spelling).
         if self.check(TokenKind::LBrace) {
             self.advance();
             let key = self.parse_type_expr()?;
-            self.expect(TokenKind::Colon)?;
+            if self.check(TokenKind::Colon) {
+                self.advance();
+            } else {
+                // {K, V}: the comma pair spelling.
+                self.expect(TokenKind::Comma)?;
+            }
             let val = self.parse_type_expr()?;
             self.expect(TokenKind::RBrace)?;
             return Ok(TypeExpr::new(

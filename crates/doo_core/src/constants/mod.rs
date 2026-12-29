@@ -11,6 +11,7 @@ pub use ffi_names::*;
 pub use names::{demangle_method, mangle_method, METHOD_NAME_PREFIX};
 
 pub const STD_ARRAY_TYPE: &str = "Array";
+pub const STD_MAP_TYPE: &str = "Map";
 
 pub fn mangle_specialization(base: &str, type_names: &[String]) -> String {
     let sanitize = |s: &str| -> String {

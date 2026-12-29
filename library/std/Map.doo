@@ -1,10 +1,372 @@
+// One Map — the std generic hash map (Rust HashMap role).
+//
+// Architecture (mirrors std Array.doo):
+//   Core declares the panic ABI, Mem the realloc ABI, Ptr the raw
+//   memory ABI, Hash the key-hashing protocol, and this file is the
+//   ONLY place with the hash-table algorithm — open addressing with
+//   linear probing over a power-of-two bucket table of entry indices,
+//   entries stored in a flat buffer. Lookup is O(1); iteration walks
+//   the entries buffer directly.
+//
+// Iteration order: entries yield in insertion order for maps without
+// removals. Removal is Rust-HashMap-style swap-delete — the last
+// entry relocates into the vacated position — so after a removal the
+// last entry's position changes. This is a precise, weaker-than-
+// insertion-order guarantee (Rust's HashMap gives none at all).
+//
+// Layout of a Map value (all fields are plain Ints — the struct
+// travels as a pointer to its slot, like Array):
+//   entries  entry buffer address
+//   ecap     entry buffer capacity (elements)
+//   idx      bucket table address (cap slots of Int)
+//   cap      bucket count (power of two; 0 until first insert)
+//   len      number of stored entries
+//   seed     per-map random hash seed, word 1 (OS entropy)
+//   seed2    per-map random hash seed, word 2
+//
+// Entry i in the entries buffer (byte offsets, each part 8-aligned):
+//   [hash: Int] [key: K] [value: V]  stride = 8 + pad8(sizeof K) + pad8(sizeof V)
+// The hash is stored per entry so growth re-inserts without rehashing.
+// Field accesses pass exact byte addresses to the Ptr intrinsics —
+// the three packed types share one buffer, so element indexing alone
+// cannot address them.
+//
+// Key types (the Eq+Hash requirements, Doo's form of Rust's trait
+// bounds): a key implements
+//   fn hashInto(self, seed: Int) -> Int
+//   fn eq(self, other: Self) -> Bool
+// Int, Float, Bool and Str implement them in std/Hash.doo; a user
+// struct implements them on its own impl block. The compiler rejects
+// Map<K, V> whose K lacks the protocol. Hashing is SipHash-1-3 with a
+// fresh OS-random key per map — BOTH seed words feed every hash (the
+// second mixes over the first's result), so a map's effective hash
+// key is 128 bits of OS entropy: HashDoS resistance equivalent to
+// Rust's RandomState.
+// Float keys are a documented Doo extension over Rust's Eq+Hash
+// bound: -0.0 canonicalizes to +0.0 so equal keys hash equally, and
+// NaN keys are rejected at hash time (NaN != NaN means they could
+// never be found again).
+//
+// Ownership: get()/at() return OWNED snapshots (primitives copy;
+// Str/struct/collection values clone) — a returned value cannot
+// outlive the map or dangle after mutation, removal or destruction.
+// for-in iterates by borrow (keyAt/valueAt views) exactly like array
+// iteration; the loop holds the map borrowed, so the views live as
+// long as the loop.
+
 struct Map<K, V> {
-    data: Int,
-    len: Int,
+    entries: Int,
+    ecap: Int,
+    idx: Int,
     cap: Int,
+    len: Int,
+    seed: Int,
+    seed2: Int,
+}
+
+// One OS-entropy word for the map's hash key (salt distinguishes the
+// two words of one map's key so they are drawn independently).
+@extern("doo_core", "doo_random_u64")
+fn RandomWord(salt: Int) -> Int;
+
+// Index lang items: the desugar targets for m[key] and m[key] = v.
+// Bounds/missing-key panics live HERE, in std — never in codegen.
+@lang("map_index_get")
+fn MapIndexGet<K, V>(m: Map<K, V>, key: K) -> V {
+    return m.at(key);
+}
+
+@lang("map_index_set")
+fn MapIndexSet<K, V>(mut m: Map<K, V>, key: K, val: V) -> Void {
+    m.set(key, val);
 }
 
 impl Map<K, V> {
+
+    // ====================================================================
+    // Layout helpers (byte-accurate, driven by Ptr.SizeOf)
+    // ====================================================================
+
+    fn ksz(self) -> Int { return Ptr.SizeOf(K); }
+    fn vsz(self) -> Int { return Ptr.SizeOf(V); }
+
+    fn pad8(self, n: Int) -> Int {
+        return (n + 7) / 8 * 8;
+    }
+
+    // Entry stride: hash(8) + key (padded) + value (padded).
+    fn stride(self) -> Int {
+        return 8 + self.pad8(self.ksz()) + self.pad8(self.vsz());
+    }
+
+    // Byte offset of entry i's hash / key / value.
+    fn hashOff(self, i: Int) -> Int { return i * self.stride(); }
+    fn keyOff(self, i: Int) -> Int { return i * self.stride() + 8; }
+    fn valOff(self, i: Int) -> Int {
+        return i * self.stride() + 8 + self.pad8(self.ksz());
+    }
+
+    fn entryHash(self, i: Int) -> Int {
+        return Ptr.Read(Int, self.entries + self.hashOff(i), 0);
+    }
+    fn entryKey(self, i: Int) -> K {
+        return Ptr.Read(K, self.entries + self.keyOff(i), 0);
+    }
+    fn entryVal(self, i: Int) -> V {
+        return Ptr.Read(V, self.entries + self.valOff(i), 0);
+    }
+    fn setEntryKey(self, i: Int, key: K) -> Void {
+        Ptr.Write(K, self.entries + self.keyOff(i), 0, key);
+    }
+    fn setEntryVal(self, i: Int, val: V) -> Void {
+        Ptr.Write(V, self.entries + self.valOff(i), 0, val);
+    }
+
+    // One-element drops: the exactly-once guarantee for replaced and
+    // removed entries. Copy keys/values are no-ops.
+    fn dropKeyAt(self, i: Int) -> Void {
+        Ptr.DropRange(K, self.entries + self.keyOff(i), 0, 1);
+    }
+    fn dropValAt(self, i: Int) -> Void {
+        Ptr.DropRange(V, self.entries + self.valOff(i), 0, 1);
+    }
+
+    // KindCode 1/2/3 (Int family/Float/Bool) are bitwise-copyable
+    // payloads; 4 (Str) and 0 (struct/array/map) own heap data. The
+    // product is zero exactly for 1, 2 and 3 — Doo has no || operator.
+    fn isCopyKind(self, code: Int) -> Bool {
+        return (code - 1) * (code - 2) * (code - 3) == 0;
+    }
+
+    // ====================================================================
+    // Hashing and equality (the key protocol)
+    // ====================================================================
+
+    // Hash a key through its own hashInto (the Hash trait) in ONE
+    // SipHash-1-3 pass, under a key derived from BOTH per-map OS
+    // random words: seed ^ Rotl(seed2, 32) folds the 128 bits of
+    // entropy into the single word the protocol takes, and
+    // Int.hashInto derives SipHash's 128-bit (k0, k1) from it. This
+    // is exactly Rust's RandomState model — one SipHash-1-3 pass per
+    // operation with a per-map random key. (The earlier design
+    // chained a second full SipHash pass over the result for a
+    // 128-bit effective key — double the hash work per operation, the
+    // dominant cost in the Int-key benchmarks.)
+    // NaN keys are rejected inside Float.hashInto (hashOf stays
+    // generic — `key != key` would not compile for struct keys).
+    fn hashOf(self, key: K) -> Int {
+        let combined = self.seed ^ Ptr.Rotl(self.seed2, 32);
+        return key.hashInto(combined);
+    }
+
+    // Key equality through the key's own eq (the Eq trait).
+    fn keyEq(self, a: K, b: K) -> Bool {
+        return a.eq(b);
+    }
+
+    // Low-bit mask indexing: cap is a power of two, so the mask is the
+    // modulus — no division, non-negative for negative hashes too.
+    fn bucketOf(self, h: Int) -> Int {
+        return h & (self.cap - 1);
+    }
+
+    // ====================================================================
+    // Table operations
+    // ====================================================================
+
+    // Bucket slot values: -1 = empty, -2 = tombstone (a slot whose
+    // entry was swap-removed — probes pass through it, inserts may
+    // reuse it), >= 0 = the index of a live entry. The tombstone is a
+    // DISTINCT sentinel (never a valid entry index), so the
+    // slot-fixup scan in remove() can never confuse a stale slot with
+    // a live one.
+    fn findEntryWith(self, h: Int, key: K) -> Int {
+        if self.len == 0 {
+            return -1;
+        };
+        let mut b = self.bucketOf(h);
+        for _ in 0..self.cap {
+            let e = Ptr.Read(Int, self.idx, b);
+            if e == -1 {
+                return -1;
+            };
+            if e != -2 {
+                if self.entryHash(e) == h {
+                    if self.keyEq(self.entryKey(e), key) {
+                        return e;
+                    };
+                };
+            };
+            b = b + 1;
+            if b == self.cap {
+                b = 0;
+            };
+        };
+        return -1;
+    }
+
+    fn findEntry(self, key: K) -> Int {
+        return self.findEntryWith(self.hashOf(key), key);
+    }
+
+    // Bucket for a NEW key: the first empty or tombstone slot in the
+    // probe chain. Filling a tombstone keeps the chain walkable (the
+    // slot stays occupied), so it is both correct and self-cleaning.
+    fn bucketForNew(self, h: Int) -> Int {
+        let mut b = self.bucketOf(h);
+        for _ in 0..self.cap {
+            let e = Ptr.Read(Int, self.idx, b);
+            if e == -1 {
+                return b;
+            };
+            if e == -2 {
+                return b;
+            };
+            b = b + 1;
+            if b == self.cap {
+                b = 0;
+            };
+        };
+        Panic("map invariant violated: no empty bucket under the load factor");
+        return 0;
+    }
+
+    // Rebuild the bucket table at `newCap` from the stored entry
+    // hashes. Also used after removal (entry indices shifted).
+    fn rehashTo(mut self, newCap: Int) -> Void {
+        if newCap <= 0 {
+            return;
+        };
+        if newCap > 1152921504606846975 / 8 {
+            Panic("capacity overflow");
+        };
+        let newIdx = Mem.Grow(0, 0, newCap, 8);
+        if newIdx == 0 {
+            Panic("allocation failed");
+        };
+        for i in 0..newCap {
+            Ptr.Write(Int, newIdx, i, -1);
+        };
+        if self.idx != 0 {
+            Mem.Free(self.idx);
+        };
+        self.idx = newIdx;
+        self.cap = newCap;
+        for e in 0..self.len {
+            let b = self.bucketForNew(self.entryHash(e));
+            Ptr.Write(Int, self.idx, b, e);
+        };
+    }
+
+    // Keep the load factor under 7/8 (the hashbrown threshold).
+    fn ensureBuckets(mut self) -> Void {
+        if self.cap == 0 {
+            self.rehashTo(8);
+            return;
+        };
+        if (self.len + 1) * 8 > self.cap * 7 {
+            self.rehashTo(self.cap * 2);
+        };
+    }
+
+    // Grow the entry buffer geometrically.
+    fn ensureEntryBuf(mut self) -> Void {
+        if self.len < self.ecap {
+            return;
+        };
+        let newEcap: Int = if self.ecap == 0 {
+            4
+        } else {
+            self.ecap * 2
+        };
+        if newEcap > 9223372036854775807 / self.stride() {
+            Panic("capacity overflow");
+        };
+        let grown = Mem.Grow(self.entries, self.ecap, newEcap, self.stride());
+        if grown == 0 {
+            Panic("allocation failed");
+        };
+        self.entries = grown;
+        self.ecap = newEcap;
+    }
+
+    // Append a new entry with the given hash and key (value slot left
+    // uninitialized) and link it into the bucket table. Caller
+    // guarantees ensureBuckets/ensureEntryBuf ran: cap >= 8.
+    fn insertEntry(mut self, h: Int, key: K) -> Int {
+        let e = self.len;
+        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
+        self.setEntryKey(e, key);
+        let b = self.bucketForNew(h);
+        Ptr.Write(Int, self.idx, b, e);
+        self.len = e + 1;
+        return e;
+    }
+
+    // ====================================================================
+    // Construction
+    // ====================================================================
+
+    fn new() -> Map<K, V> {
+        return Map {
+            entries: 0,
+            ecap: 0,
+            idx: 0,
+            cap: 0,
+            len: 0,
+            seed: RandomWord(1),
+            seed2: RandomWord(2),
+        };
+    }
+
+    // Pre-size for `n` entries: no reallocation until n is exceeded.
+    // Reserves BOTH the bucket table (n under the 7/8 load factor,
+    // rounded up to a power of two) and the entry buffer (n entries) —
+    // the Rust HashMap::with_capacity contract.
+    fn withCapacity(n: Int) -> Map<K, V> {
+        // NOTE: called as Map.withCapacity(n) — a STATIC constructor
+        // call, so `self` is never bound. Everything here is computed
+        // from the impl's type parameters directly.
+        if n < 0 {
+            Panic("capacity overflow");
+        };
+        // Entry stride, computed locally (stride() needs self).
+        let ksz = (Ptr.SizeOf(K) + 7) / 8 * 8;
+        let vsz = (Ptr.SizeOf(V) + 7) / 8 * 8;
+        let stride = 8 + ksz + vsz;
+        let mut result = Map {
+            entries: 0,
+            ecap: 0,
+            idx: 0,
+            cap: 0,
+            len: 0,
+            seed: RandomWord(1),
+            seed2: RandomWord(2),
+        };
+        if n > 0 {
+            if n > 9223372036854775807 / stride {
+                Panic("capacity overflow");
+            };
+            // Bucket table: n entries need n*8/7 buckets, power of two.
+            let mut cap = 8;
+            for _ in 0..63 {
+                if cap * 7 >= n * 8 {
+                    break;
+                };
+                cap = cap * 2;
+            };
+            result.rehashTo(cap);
+            // Entry buffer: exactly n entries, no geometric regrowth
+            // until n is exceeded.
+            result.entries = Mem.Grow(0, 0, n, stride);
+            if result.entries == 0 {
+                Panic("allocation failed");
+            };
+            result.ecap = n;
+        };
+        return result;
+    }
+
     fn len(self) -> Int {
         return self.len;
     }
@@ -13,15 +375,492 @@ impl Map<K, V> {
         return self.len == 0;
     }
 
-    @extern("doo_map", "doo_map_get")
-    fn get(self, key: K) -> V;
+    // Usable entry capacity: how many entries fit before a
+    // reallocation (the Rust HashMap::capacity contract), not the
+    // bucket count. The bound is the smaller of the entry buffer and
+    // the 7/8 load-factor limit of the bucket table.
+    fn capacity(self) -> Int {
+        if self.cap == 0 {
+            return 0;
+        };
+        let byLoad = self.cap / 8 * 7;
+        if self.ecap < byLoad {
+            return self.ecap;
+        };
+        return byLoad;
+    }
 
-    @extern("doo_map", "doo_map_set")
-    fn set(self, key: K, val: V) -> Void;
+    // ====================================================================
+    // Core operations
+    // ====================================================================
 
-    @extern("doo_map", "doo_map_has")
-    fn has(self, key: K) -> Bool;
+    // Insert or replace. Replacing drops the old value exactly once.
+    // The key is hashed ONCE per call, and the bucket scan runs ONCE:
+    // the walk that decides present/absent also remembers the first
+    // empty-or-tombstone slot, which is exactly where a new key
+    // belongs (the table is pre-sized first, so the located slot
+    // survives — no second walk, no growth in between).
+    fn set(mut self, key: K, val: V) -> Void {
+        let h = self.hashOf(key);
+        self.ensureBuckets();
+        self.ensureEntryBuf();
+        let mut b = self.bucketOf(h);
+        let mut found = -1;
+        let mut sawEmpty = false;
+        for _ in 0..self.cap {
+            let w = Ptr.Read(Int, self.idx, b);
+            if w == -1 {
+                sawEmpty = true;
+                break;
+            };
+            if w == -2 {
+                // A tombstone: a valid, chain-preserving insertion
+                // slot (lookups pass through it either way).
+                sawEmpty = true;
+                break;
+            };
+            if self.entryHash(w) == h {
+                if self.keyEq(self.entryKey(w), key) {
+                    found = w;
+                    break;
+                };
+            };
+            b = b + 1;
+            if b == self.cap {
+                b = 0;
+            };
+        };
+        if found >= 0 {
+            self.dropValAt(found);
+            self.setEntryVal(found, val);
+            return;
+        };
+        if sawEmpty {
+            let e = self.len;
+            Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
+            self.setEntryKey(e, key);
+            Ptr.Write(Int, self.idx, b, e);
+            self.len = e + 1;
+            self.setEntryVal(e, val);
+            return;
+        };
+        Panic("map invariant violated: no empty bucket under the load factor");
+    }
 
-    @extern("doo_map", "doo_map_clone")
-    fn clone(self) -> Map<K, V>;
+    fn has(self, key: K) -> Bool {
+        return self.findEntry(key) >= 0;
+    }
+
+    // Ownership: get returns an OWNED snapshot — primitives copy,
+    // Str/struct/collection values clone (Ptr.CloneValue). A returned
+    // value cannot outlive the map or dangle after mutation, removal
+    // or destruction; nothing is silently shallow-aliased.
+    // Some(0) is distinct from None: the Option is a tagged pair.
+    fn get(self, key: K) -> V? {
+        let e = self.findEntry(key);
+        if e < 0 {
+            return None;
+        };
+        return Some(Ptr.CloneValue(V, self.entryVal(e)));
+    }
+
+    // Panicking index — the m[key] path (Rust's Index on HashMap).
+    // Also an owned snapshot.
+    fn at(self, key: K) -> V {
+        let e = self.findEntry(key);
+        if e < 0 {
+            Panic("map: key not found");
+        };
+        return Ptr.CloneValue(V, self.entryVal(e));
+    }
+
+    // The entry() API's essential use: return the existing value or
+    // insert `def` under `key` and return it (Rust's
+    // entry(key).or_insert(def) — the counter pattern). The returned
+    // value is an owned snapshot. Single hash, single scan (set()).
+    fn getOrSet(mut self, key: K, def: V) -> V {
+        let h = self.hashOf(key);
+        self.ensureBuckets();
+        self.ensureEntryBuf();
+        let mut b = self.bucketOf(h);
+        let mut found = -1;
+        let mut sawEmpty = false;
+        for _ in 0..self.cap {
+            let w = Ptr.Read(Int, self.idx, b);
+            if w == -1 {
+                sawEmpty = true;
+                break;
+            };
+            if w == -2 {
+                sawEmpty = true;
+                break;
+            };
+            if self.entryHash(w) == h {
+                if self.keyEq(self.entryKey(w), key) {
+                    found = w;
+                    break;
+                };
+            };
+            b = b + 1;
+            if b == self.cap {
+                b = 0;
+            };
+        };
+        if found >= 0 {
+            return Ptr.CloneValue(V, self.entryVal(found));
+        };
+        if !sawEmpty {
+            Panic("map invariant violated: no empty bucket under the load factor");
+        };
+        let e = self.len;
+        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
+        self.setEntryKey(e, key);
+        Ptr.Write(Int, self.idx, b, e);
+        self.len = e + 1;
+        self.setEntryVal(e, def);
+        return Ptr.CloneValue(V, self.entryVal(e));
+    }
+
+    // O(1) swap-remove (hashbrown's HashMap::remove semantics): the
+    // last entry relocates into the hole and the bucket that
+    // referenced it is fixed in place — no rehash, no probe-chain
+    // repair. The removed entry's own bucket slot becomes a -2
+    // TOMBSTONE: probes pass through it (the chain stays contiguous),
+    // lookups for the removed key hash-miss against the new occupant
+    // and terminate at the next empty slot, and inserts may reuse the
+    // slot. A distinct sentinel — never a live index — so the fixup
+    // scans below can never confuse a stale slot with a live one.
+    // Returns the removed value as an OWNED copy, or None.
+    // Insertion order is preserved for maps without removals —
+    // removal may relocate the last entry (Rust's HashMap is
+    // unordered; this is a strict superset of its guarantee).
+    fn remove(mut self, key: K) -> V? {
+        let h = self.hashOf(key);
+        let e = self.findEntryWith(h, key);
+        if e < 0 {
+            return None;
+        };
+        let val = Ptr.CloneValue(V, self.entryVal(e));
+        self.dropKeyAt(e);
+        let last = self.len - 1;
+        // 1. Tombstone the removed entry's bucket slot (its probe
+        //    chain keeps working for everything behind it).
+        let mut b = self.bucketOf(h);
+        for _ in 0..self.cap {
+            if Ptr.Read(Int, self.idx, b) == e {
+                Ptr.Write(Int, self.idx, b, -2);
+                break;
+            };
+            b = b + 1;
+            if b == self.cap {
+                b = 0;
+            };
+        };
+        // 2. Relocate the last entry into the hole, bitwise (the
+        //    stored hash rides along), and fix its bucket slot.
+        if e != last {
+            let bytes = self.stride();
+            let src = self.entries + last * bytes;
+            let dst = self.entries + e * bytes;
+            Ptr.MoveBytes(src, dst, bytes);
+            // The moved entry's hash now sits at index e.
+            let hm = self.entryHash(e);
+            let mut b2 = self.bucketOf(hm);
+            for _ in 0..self.cap {
+                if Ptr.Read(Int, self.idx, b2) == last {
+                    Ptr.Write(Int, self.idx, b2, e);
+                    break;
+                };
+                b2 = b2 + 1;
+                if b2 == self.cap {
+                    b2 = 0;
+                };
+            };
+        };
+        self.len = last;
+        return Some(val);
+    }
+
+    // Drop every key and value; buffers are kept for reuse. Safe on a
+    // never-allocated (cap 0) map.
+    fn clear(mut self) -> Void {
+        for e in 0..self.len {
+            self.dropKeyAt(e);
+            self.dropValAt(e);
+        };
+        for b in 0..self.cap {
+            Ptr.Write(Int, self.idx, b, -1);
+        };
+        self.len = 0;
+    }
+
+    // Keep the entries for which f(key, value) is true. Removed
+    // entries are dropped exactly once. Safe on an empty or
+    // never-allocated map (nothing to compact, no table to rebuild).
+    fn retain(mut self, f: (K, V) -> Bool) -> Void {
+        let n = self.len;
+        if n == 0 {
+            return;
+        };
+        let mut keep = 0;
+        for read in 0..n {
+            let key = self.entryKey(read);
+            let val = self.entryVal(read);
+            if f(key, val) {
+                if keep != read {
+                    // Bitwise move-down of the entry (the stored hash
+                    // rides along; the entry is compacted, not
+                    // re-hashed).
+                    let bytes = self.stride();
+                    let src = self.entries + read * bytes;
+                    let dst = self.entries + keep * bytes;
+                    Ptr.MoveBytes(src, dst, bytes);
+                };
+                keep = keep + 1;
+            } else {
+                self.dropKeyAt(read);
+                self.dropValAt(read);
+            };
+        };
+        self.len = keep;
+        self.rehashTo(self.cap);
+    }
+
+    // Reserve room for `additional` more entries without reallocating
+    // (Rust HashMap::reserve). Grows both the entry buffer and the
+    // bucket table.
+    fn reserve(mut self, additional: Int) -> Void {
+        if additional < 0 {
+            Panic("capacity overflow");
+        };
+        let need = self.len + additional;
+        if need < 0 {
+            Panic("capacity overflow");
+        };
+        let byLoad = self.cap / 8 * 7;
+        if need <= self.ecap {
+            if need <= byLoad {
+                return;
+            };
+        };
+        if need > 9223372036854775807 / self.stride() {
+            Panic("capacity overflow");
+        };
+        // Entry buffer: exact fit.
+        let grown = Mem.Grow(self.entries, self.ecap, need, self.stride());
+        if grown == 0 {
+            Panic("allocation failed");
+        };
+        self.entries = grown;
+        self.ecap = need;
+        // Bucket table: next power of two holding `need` at 7/8.
+        let mut cap = 8;
+        for _ in 0..63 {
+            if cap * 7 >= need * 8 {
+                break;
+            };
+            cap = cap * 2;
+        };
+        if cap > self.cap {
+            self.rehashTo(cap);
+        };
+    }
+
+    // ====================================================================
+    // Views and iteration
+    // ====================================================================
+
+    // Direct entry access — the for-in lowering iterates on these
+    // (O(1) per element: no keys() snapshot, no hashing, no clone).
+    // Borrowed bitwise views, exactly like array element reads; the
+    // loop holds the map for their lifetime.
+    fn keyAt(self, i: Int) -> K {
+        return Ptr.Read(K, self.entries + self.keyOff(i), 0);
+    }
+    fn valueAt(self, i: Int) -> V {
+        return Ptr.Read(V, self.entries + self.valOff(i), 0);
+    }
+
+    // Keys in entry order — the result owns deep clones of the keys
+    // (Str keys must not be freed twice).
+    fn keys(self) -> Array<K> {
+        let mut result: Array<K> = Array { data: 0, len: 0, cap: 0 };
+        if self.len > 0 {
+            let sz = Ptr.SizeOf(K);
+            result.data = Mem.Grow(0, 0, self.len, sz);
+            if result.data == 0 {
+                Panic("allocation failed");
+            };
+            result.cap = self.len;
+            for e in 0..self.len {
+                Ptr.CloneRange(K, self.entries + self.keyOff(e), result.data + e * sz, 1);
+            };
+            result.len = self.len;
+        };
+        return result;
+    }
+
+    // Values in entry order, deep-cloned the same way.
+    fn values(self) -> Array<V> {
+        let mut result: Array<V> = Array { data: 0, len: 0, cap: 0 };
+        if self.len > 0 {
+            let sz = Ptr.SizeOf(V);
+            result.data = Mem.Grow(0, 0, self.len, sz);
+            if result.data == 0 {
+                Panic("allocation failed");
+            };
+            result.cap = self.len;
+            for e in 0..self.len {
+                Ptr.CloneRange(V, self.entries + self.valOff(e), result.data + e * sz, 1);
+            };
+            result.len = self.len;
+        };
+        return result;
+    }
+
+    // Ownership-consuming iteration (Rust's into_iter): call f once per
+    // entry with OWNED key and value copies, then destroy the map
+    // without dropping its contents again — ownership of every entry
+    // left with the caller through f. Values live inline in the map's
+    // buffer, so f receives owned clones (Ptr.CloneValue), and drop()
+    // sees len = 0 and no buffers.
+    fn drainInto(mut self, f: (K, V) -> Void) -> Void {
+        for e in 0..self.len {
+            f(Ptr.CloneValue(K, self.entryKey(e)), Ptr.CloneValue(V, self.entryVal(e)));
+        };
+        self.len = 0;
+        if self.entries != 0 {
+            Mem.Free(self.entries);
+        };
+        if self.idx != 0 {
+            Mem.Free(self.idx);
+        };
+        self.entries = 0;
+        self.ecap = 0;
+        self.idx = 0;
+        self.cap = 0;
+    }
+
+    // ====================================================================
+    // Clone / drop / format
+    // ====================================================================
+
+    // Deep clone. The clone shares the map's two seed words, so its
+    // bucket table is IDENTICAL — the table is copied bitwise instead
+    // of rebuilt. Entry payloads: copy kinds (Int/Float/Bool) memcpy —
+    // when key AND value are copy kinds the whole entries buffer is
+    // one memcpy; owned kinds (Str/struct/array/map) deep-clone
+    // through their type's clone glue, field by field.
+    fn clone(self) -> Map<K, V> {
+        let mut result = Map {
+            entries: 0,
+            ecap: 0,
+            idx: 0,
+            cap: 0,
+            len: 0,
+            seed: self.seed,
+            seed2: self.seed2,
+        };
+        if self.len > 0 {
+            // Entry buffer: same capacity as the source.
+            let ecap = if self.ecap > 0 { self.ecap } else { self.len };
+            result.entries = Mem.Grow(0, 0, ecap, self.stride());
+            if result.entries == 0 {
+                Panic("allocation failed");
+            };
+            result.ecap = ecap;
+            let kcopy = self.isCopyKind(Ptr.KindCode(K));
+            let vcopy = self.isCopyKind(Ptr.KindCode(V));
+            let ksz = self.pad8(self.ksz());
+            if kcopy {
+                if vcopy {
+                    // All-copy payloads: hash + key + value are plain
+                    // bytes — one memcpy for the whole buffer.
+                    Ptr.CopyBytes(self.entries, result.entries, self.len * self.stride());
+                } else {
+                    // Copy keys and hashes, clone owned values.
+                    for e in 0..self.len {
+                        let src = self.entries + e * self.stride();
+                        let dst = result.entries + e * self.stride();
+                        Ptr.CopyBytes(src, dst, 8 + ksz);
+                        Ptr.CloneRange(V, src + 8 + ksz, dst + 8 + ksz, 1);
+                    };
+                };
+            } else {
+                let vsz = self.pad8(self.vsz());
+                if vcopy {
+                    // Clone owned keys, copy hashes and values.
+                    for e in 0..self.len {
+                        let src = self.entries + e * self.stride();
+                        let dst = result.entries + e * self.stride();
+                        Ptr.CopyBytes(src, dst, 8);
+                        Ptr.CloneRange(K, src + 8, dst + 8, 1);
+                        Ptr.CopyBytes(src + 8 + ksz, dst + 8 + ksz, vsz);
+                    };
+                } else {
+                    // Clone owned keys and owned values.
+                    for e in 0..self.len {
+                        let src = self.entries + e * self.stride();
+                        let dst = result.entries + e * self.stride();
+                        Ptr.CopyBytes(src, dst, 8);
+                        Ptr.CloneRange(K, src + 8, dst + 8, 1);
+                        Ptr.CloneRange(V, src + 8 + ksz, dst + 8 + ksz, 1);
+                    };
+                };
+            };
+            result.len = self.len;
+            // Bucket table: same seeds + same entries in the same
+            // order → identical contents; copy it wholesale.
+            result.idx = Mem.Grow(0, 0, self.cap, 8);
+            if result.idx == 0 {
+                Panic("allocation failed");
+            };
+            Ptr.CopyBytes(self.idx, result.idx, self.cap * 8);
+            result.cap = self.cap;
+        };
+        return result;
+    }
+
+    // Drop glue: every key and value exactly once, then the buffers.
+    fn drop(mut self) -> Void {
+        for e in 0..self.len {
+            self.dropKeyAt(e);
+            self.dropValAt(e);
+        };
+        if self.entries != 0 {
+            Mem.Free(self.entries);
+        };
+        if self.idx != 0 {
+            Mem.Free(self.idx);
+        };
+        self.entries = 0;
+        self.ecap = 0;
+        self.idx = 0;
+        self.cap = 0;
+        self.len = 0;
+    }
+
+    // Entry-ordered "{k: v, k2: v2}" — Str keys/values are quoted,
+    // other primitives print bare (the documented map format).
+    fn toStr(self) -> Str {
+        let mut result = "{";
+        for e in 0..self.len {
+            if e > 0 {
+                result = result + ", ";
+            };
+            if Ptr.KindCode(K) == 4 {
+                result = result + "\"" + self.entryKey(e) + "\"";
+            } else {
+                result = result + self.entryKey(e);
+            };
+            result = result + ": ";
+            if Ptr.KindCode(V) == 4 {
+                result = result + "\"" + self.entryVal(e) + "\"";
+            } else {
+                result = result + self.entryVal(e);
+            };
+        };
+        result = result + "}";
+        return result;
+    }
 }

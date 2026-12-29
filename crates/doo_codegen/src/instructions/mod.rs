@@ -11,7 +11,6 @@ pub mod closures;
 pub mod composites;
 pub mod control_flow;
 pub mod enums;
-pub mod maps;
 pub mod memory;
 
 use doo_core::doo_debug;
@@ -51,7 +50,6 @@ impl<'ctx> InstructionDispatcher<'ctx> {
                 Box::new(arithmetic::ArithmeticHandler),
                 Box::new(memory::MemoryHandler),
                 Box::new(control_flow::ControlFlowHandler),
-                Box::new(maps::MapHandler),
                 Box::new(composites::CompositeHandler),
                 Box::new(calls::CallHandler),
                 Box::new(calls::FfiCallHandler),

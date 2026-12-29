@@ -61,6 +61,7 @@ pub mod constants;
 pub mod cookies;
 pub mod debug;
 pub mod errors;
+pub mod hash;
 pub mod ffi_bridge;
 pub mod helpers;
 pub mod leak_tracker;

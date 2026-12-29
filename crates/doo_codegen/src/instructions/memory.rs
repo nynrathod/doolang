@@ -327,7 +327,100 @@ fn get_operand_name(operand: &MirOperand) -> Option<String> {
 }
 
 /// Emit deep clone for a value based on its type.
-fn emit_deep_clone<'ctx>(
+/// Drop an owned value BY VALUE (pointer + TypeId), no name lookup —
+/// the coalesce-fallback cleanup path. emit_drop's dispatch runs on
+/// variable NAMES and skips internal __temps (loop copies); the
+/// fallback is a real constructed value living in a __temp, so this
+/// sibling dispatches on the value directly. Str needs nothing
+/// (static or borrowed memory, the Doo string model).
+pub(crate) fn emit_drop_fallback_value<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    val: BasicValueEnum<'ctx>,
+    tid: doo_core::types::TypeId,
+) {
+    use doo_core::types::TypeKind;
+    let Some(kind) = ctx.get_type_kind(tid) else {
+        return;
+    };
+    let ptr = if val.is_pointer_value() {
+        val.into_pointer_value()
+    } else if val.is_int_value() {
+        match ctx
+            .builder
+            .build_int_to_ptr(val.into_int_value(), ctx.ptr_type(), "drop_fb_i2p")
+        {
+            Ok(p) => p,
+            Err(_) => return,
+        }
+    } else {
+        return;
+    };
+    match &kind {
+        TypeKind::Array { element } => drop_array(ctx, ptr, *element),
+        TypeKind::Map { key, value } => drop_map(ctx, ptr, *key, *value),
+        TypeKind::Struct { def } => {
+            // Specializations of std containers drop through their std
+            // drop spec (same rule as emit_drop).
+            if let Some((origin, args)) = ctx.type_registry.struct_type_args(tid) {
+                if origin == doo_core::constants::STD_ARRAY_TYPE {
+                    if let Some(elem) = args.first().copied() {
+                        let elem_name = ctx.type_registry.display_name(elem);
+                        let fn_name = doo_core::constants::mangle_specialization(
+                            &doo_core::constants::mangle_method(
+                                doo_core::constants::STD_ARRAY_TYPE,
+                                "drop",
+                            ),
+                            &[elem_name],
+                        );
+                        if call_drop_ptr(ctx, ptr, &fn_name) {
+                            return;
+                        }
+                    }
+                } else if origin == doo_core::constants::STD_MAP_TYPE
+                    && args.len() == 2
+                {
+                    let key_name = ctx.type_registry.display_name(args[0]);
+                    let value_name = ctx.type_registry.display_name(args[1]);
+                    let fn_name = doo_core::constants::mangle_specialization(
+                        &doo_core::constants::mangle_method(
+                            doo_core::constants::STD_MAP_TYPE,
+                            "drop",
+                        ),
+                        &[key_name, value_name],
+                    );
+                    if call_drop_ptr(ctx, ptr, &fn_name) {
+                        return;
+                    }
+                }
+            }
+            let struct_name = def.name.resolve().to_string();
+            let field_pairs: Vec<_> = def
+                .fields
+                .iter()
+                .map(|f| (f.name.resolve().to_string(), f.type_id))
+                .collect();
+            drop_struct_slot(ctx, ptr, Some(tid), &struct_name, &field_pairs);
+        }
+        TypeKind::Optional { inner } => drop_optional(ctx, ptr, *inner),
+        _ => {}
+    }
+}
+
+/// Call a std drop specialization on a concrete pointer value.
+fn call_drop_ptr<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    ptr: inkwell::values::PointerValue<'ctx>,
+    fn_name: &str,
+) -> bool {
+    let f = ctx.module.get_function(fn_name).unwrap_or_else(|| {
+        let fn_ty = ctx.context.void_type().fn_type(&[ctx.ptr_type().into()], false);
+        ctx.module.add_function(fn_name, fn_ty, None)
+    });
+    let _ = ctx.builder.build_call(f, &[ptr.into()], "drop_fb_call");
+    true
+}
+
+pub(crate) fn emit_deep_clone<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     dest: &str,
     src: &MirOperand,
@@ -353,6 +446,27 @@ fn emit_deep_clone<'ctx>(
     // Also check if source has a struct type association to propagate
     let src_struct_type =
         get_operand_name(src).and_then(|name| ctx.get_temp_struct_type(&name).cloned());
+
+    // Dispatch based on type
+    emit_deep_clone_val(ctx, dest, val, type_kind, src_struct_type)
+}
+
+/// The deep-clone dispatch with an explicit value and type kind — the
+/// shared engine for the Clone MIR instruction and the Ptr.CloneValue
+/// intrinsic (std get()/at() hand out owned snapshots through it).
+pub(crate) fn emit_deep_clone_val<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    dest: &str,
+    val: BasicValueEnum<'ctx>,
+    type_kind: Option<TypeKind>,
+    src_struct_type: Option<String>,
+) -> Option<BasicValueEnum<'ctx>> {
+    // Also check if source has a struct type association to propagate
+    let src_struct_type = src_struct_type.or_else(|| {
+        // Struct-valued operands carry their struct association in
+        // temp_struct_types; keep it available for clone_struct.
+        None
+    });
 
     // Dispatch based on type
     let cloned = match &type_kind {
@@ -408,17 +522,6 @@ fn emit_deep_clone<'ctx>(
         Some(TypeKind::Map { key, value }) => {
             if val.is_pointer_value() {
                 clone_map(ctx, val.into_pointer_value(), *key, *value)
-                    .map(|p| p.into())
-                    .unwrap_or(val)
-            } else {
-                val
-            }
-        }
-
-        // Optional: clone inner value if present
-        Some(TypeKind::Optional { inner }) => {
-            if val.is_pointer_value() {
-                clone_optional(ctx, val.into_pointer_value(), *inner)
                     .map(|p| p.into())
                     .unwrap_or(val)
             } else {
@@ -810,262 +913,43 @@ pub(crate) fn clone_array<'ctx>(
     }
 }
 
-/// Clone a map by allocating new memory and copying key-value pairs.
-///
-/// IMPORTANT: Handles null pointers safely - if src_ptr is null, returns null.
-/// This is critical for error handling where error values may be null when
-/// the operation succeeded.
-///
-/// Maps are stored as arrays of (key, value) pairs with a header.
+/// Clone a Map value: the std specialization
+/// `_method_Map_clone__<K>_<V>` implements the deep copy (hash table
+/// rebuild + per-entry value clone). The compiler only dispatches.
 pub(crate) fn clone_map<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
-    src_ptr: inkwell::values::PointerValue<'ctx>,
+    slot: inkwell::values::PointerValue<'ctx>,
     key_type: doo_core::types::TypeId,
     value_type: doo_core::types::TypeId,
 ) -> Option<inkwell::values::PointerValue<'ctx>> {
-    use crate::layout::{alloc_with_header, copy_memory, get_array_length_from_data};
-    use doo_core::types::builtin;
-
-    let ptr_type = ctx.ptr_type();
-    let i64_type = ctx.context.i64_type();
-
-    let current_block = ctx.builder.get_insert_block()?;
-    let func = current_block.get_parent()?;
-    let clone_block = ctx.context.append_basic_block(func, "clone_map_do");
-    let merge_block = ctx.context.append_basic_block(func, "clone_map_merge");
-
-    // Handle null pointer case — needed for optional/error fields.
-    let is_null = ctx.builder.build_is_null(src_ptr, "map_is_null").ok()?;
-    ctx.builder
-        .build_conditional_branch(is_null, merge_block, clone_block)
-        .ok()?;
-
-    // Clone block: allocate new map and copy entries
-    ctx.builder.position_at_end(clone_block);
-
-    // Get source map length
-    let src_len = get_array_length_from_data(ctx, src_ptr)?;
-
-    // Use i8 array type for map entries (MAP_ENTRY_SIZE bytes per entry)
-    let pair_type = ctx
-        .context
-        .i8_type()
-        .array_type(crate::layout::MAP_ENTRY_SIZE as u32);
-
-    // Allocate new map with same length (pass i64 directly, no truncation)
-    let dst_ptr = alloc_with_header(ctx, src_len, pair_type, "cloned_map")?;
-
-    // Check if keys or values need deep cloning (strings)
-    let key_is_str = key_type == builtin::STR;
-    let val_is_str = value_type == builtin::STR;
-    let needs_deep_clone = key_is_str || val_is_str;
-
-    if needs_deep_clone {
-        // For string keys/values, iterate and clone
-        let loop_preheader = ctx.builder.get_insert_block()?;
-        let loop_body = ctx.context.append_basic_block(func, "clone_map_loop");
-        let loop_end = ctx.context.append_basic_block(func, "clone_map_end");
-
-        let has_elements = ctx
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::SGT,
-                src_len,
-                i64_type.const_zero(),
-                "has_entries",
-            )
-            .ok()?;
-        ctx.builder
-            .build_conditional_branch(has_elements, loop_body, loop_end)
-            .ok()?;
-
-        ctx.builder.position_at_end(loop_body);
-        let idx_phi = ctx.builder.build_phi(i64_type, "idx").ok()?;
-        idx_phi.add_incoming(&[(&i64_type.const_zero(), loop_preheader)]);
-        let idx = idx_phi.as_basic_value().into_int_value();
-
-        // Calculate entry offset (idx * MAP_ENTRY_SIZE for fixed pair size)
-        let entry_size = i64_type.const_int(crate::layout::MAP_ENTRY_SIZE, false);
-        let entry_offset = ctx
-            .builder
-            .build_int_mul(idx, entry_size, "entry_offset")
-            .ok()?;
-
-        let src_entry_ptr = unsafe {
-            ctx.builder
-                .build_gep(ctx.context.i8_type(), src_ptr, &[entry_offset], "src_entry")
-                .ok()?
-        };
-        let dst_entry_ptr = unsafe {
-            ctx.builder
-                .build_gep(ctx.context.i8_type(), dst_ptr, &[entry_offset], "dst_entry")
-                .ok()?
-        };
-
-        // Clone key if string
-        if key_is_str {
-            let src_key = ctx
-                .builder
-                .build_load(ptr_type, src_entry_ptr, "src_key")
-                .ok()?
-                .into_pointer_value();
-            let cloned_key = clone_string(ctx, src_key).unwrap_or(src_key);
-            ctx.builder.build_store(dst_entry_ptr, cloned_key).ok()?;
-        } else {
-            let src_key = ctx
-                .builder
-                .build_load(i64_type, src_entry_ptr, "src_key")
-                .ok()?;
-            ctx.builder.build_store(dst_entry_ptr, src_key).ok()?;
-        }
-
-        // Clone value (offset by 8 bytes)
-        let val_offset = ctx
-            .builder
-            .build_int_add(entry_offset, i64_type.const_int(8, false), "val_offset")
-            .ok()?;
-        let src_val_ptr = unsafe {
-            ctx.builder
-                .build_gep(ctx.context.i8_type(), src_ptr, &[val_offset], "src_val_ptr")
-                .ok()?
-        };
-        let dst_val_ptr = unsafe {
-            ctx.builder
-                .build_gep(ctx.context.i8_type(), dst_ptr, &[val_offset], "dst_val_ptr")
-                .ok()?
-        };
-
-        if val_is_str {
-            let src_val = ctx
-                .builder
-                .build_load(ptr_type, src_val_ptr, "src_val")
-                .ok()?
-                .into_pointer_value();
-            let cloned_val = clone_string(ctx, src_val).unwrap_or(src_val);
-            ctx.builder.build_store(dst_val_ptr, cloned_val).ok()?;
-        } else {
-            let src_val = ctx
-                .builder
-                .build_load(i64_type, src_val_ptr, "src_val")
-                .ok()?;
-            ctx.builder.build_store(dst_val_ptr, src_val).ok()?;
-        }
-
-        // CRITICAL: Capture current block AFTER all operations (clone_string may have changed it)
-        let loop_back_block = ctx.builder.get_insert_block()?;
-
-        // Increment and loop
-        let next_idx = ctx
-            .builder
-            .build_int_add(idx, i64_type.const_int(1, false), "next_idx")
-            .ok()?;
-
-        // Use the actual current block as predecessor, not the original loop_body
-        idx_phi.add_incoming(&[(&next_idx, loop_back_block)]);
-
-        let continue_loop = ctx
-            .builder
-            .build_int_compare(inkwell::IntPredicate::SLT, next_idx, src_len, "continue")
-            .ok()?;
-        ctx.builder
-            .build_conditional_branch(continue_loop, loop_body, loop_end)
-            .ok()?;
-
-        ctx.builder.position_at_end(loop_end);
-    } else {
-        // For primitive key/value types, use efficient memcpy
-        let entry_size = i64_type.const_int(crate::layout::MAP_ENTRY_SIZE, false);
-        let copy_size = ctx
-            .builder
-            .build_int_mul(src_len, entry_size, "copy_size")
-            .ok()?;
-        copy_memory(ctx, dst_ptr, src_ptr, copy_size)?;
-    }
-
-    let final_clone_block = ctx.builder.get_insert_block()?;
-    ctx.builder.build_unconditional_branch(merge_block).ok()?;
-
-    // Merge: PHI between null (null path) and deep clone (non-null path)
-    ctx.builder.position_at_end(merge_block);
-    let phi = ctx.builder.build_phi(ptr_type, "cloned_map").ok()?;
-    phi.add_incoming(&[
-        (&ptr_type.const_null(), current_block),
-        (&dst_ptr, final_clone_block),
-    ]);
-
-    // Pass through opaque identity function to prevent LLVM from exploiting null UB
-    let opaque_fn = ctx.get_or_create_doo_opaque_ptr();
-    let safe_result = ctx
+    let key_name = ctx.type_registry.display_name(key_type);
+    let value_name = ctx.type_registry.display_name(value_type);
+    let fn_name = doo_core::constants::mangle_specialization(
+        &doo_core::constants::mangle_method(doo_core::constants::STD_MAP_TYPE, "clone"),
+        &[key_name, value_name],
+    );
+    let f = ctx.module.get_function(&fn_name).unwrap_or_else(|| {
+        let ptr_ty = ctx.ptr_type();
+        let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
+        ctx.module.add_function(&fn_name, fn_ty, None)
+    });
+    // The clone returns the Map struct by value — materialize it into
+    // a slot and hand out the slot pointer.
+    let out = ctx
         .builder
-        .build_call(opaque_fn, &[phi.as_basic_value().into()], "safe_map")
+        .build_call(f, &[slot.into()], "std_clone_map")
         .ok()?
         .try_as_basic_value()
-        .basic()?
-        .into_pointer_value();
-
-    Some(safe_result)
-}
-
-/// Clone an optional value.
-///
-/// IMPORTANT: Handles null pointers safely - if src_ptr is null, returns null.
-/// This is critical for error handling where error values may be null when
-/// the operation succeeded.
-///
-/// Optional values are represented as nullable pointers - null means None,
-/// non-null means Some(value). For non-null, we clone the inner value.
-pub(crate) fn clone_optional<'ctx>(
-    ctx: &mut CodegenContext<'ctx>,
-    src_ptr: inkwell::values::PointerValue<'ctx>,
-    inner_type: doo_core::types::TypeId,
-) -> Option<inkwell::values::PointerValue<'ctx>> {
-    use doo_core::types::builtin;
-
-    let ptr_type = ctx.ptr_type();
-
-    // Handle null pointer case - null means None, so return null
-    let is_null = ctx
-        .builder
-        .build_is_null(src_ptr, "optional_is_null")
-        .ok()?;
-
-    let current_block = ctx.builder.get_insert_block()?;
-    let func = current_block.get_parent()?;
-    let clone_block = ctx.context.append_basic_block(func, "clone_optional_do");
-    let merge_block = ctx.context.append_basic_block(func, "clone_optional_merge");
-
-    ctx.builder
-        .build_conditional_branch(is_null, merge_block, clone_block)
-        .ok()?;
-
-    // Clone block: clone the inner value based on its type
-    ctx.builder.position_at_end(clone_block);
-
-    let cloned_ptr = if inner_type == builtin::STR {
-        // String: deep clone
-        clone_string(ctx, src_ptr).unwrap_or(src_ptr)
+        .basic()?;
+    if out.is_struct_value() {
+        let struct_ty = out.into_struct_value().get_type();
+        let slot = ctx.alloca_in_entry_block(struct_ty, "std_clone_map_slot")?;
+        ctx.builder.build_store(slot, out).ok()?;
+        Some(slot)
     } else {
-        // For other types, just use the same pointer (shallow copy)
-        // This is safe because we've already handled null above
-        src_ptr
-    };
-
-    ctx.builder.build_unconditional_branch(merge_block).ok()?;
-
-    // Merge block: phi between null and cloned
-    ctx.builder.position_at_end(merge_block);
-    let phi = ctx.builder.build_phi(ptr_type, "cloned_optional").ok()?;
-    phi.add_incoming(&[
-        (&ptr_type.const_null(), current_block),
-        (&cloned_ptr, clone_block),
-    ]);
-
-    Some(phi.as_basic_value().into_pointer_value())
+        Some(out.into_pointer_value())
+    }
 }
-
-// ============================================================================
-// Drop (Cleanup) Implementation
-// ============================================================================
 
 /// Emit drop (cleanup) for a variable based on its type.
 /// Emit drop (cleanup) for a variable based on its type.
@@ -1194,11 +1078,13 @@ pub(crate) fn emit_drop_legacy<'ctx>(ctx: &mut CodegenContext<'ctx>, var_name: &
 pub fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, name: &str) {
     if let Some(ty) = ctx.get_variable_type(name) {
         if let Some(kind) = ctx.get_type_kind(ty) {
-            // Both representations of the std collection — the builtin
-            // [T] kind and specializations of the Array<T> generic
-            // struct (method-return bindings) — drop through the std
-            // drop specialization for the element type.
-            let element = match &kind {
+            // Both representations of each std collection — the
+            // builtin [T] / {K: V} kinds and specializations of the
+            // Array<T> / Map<K, V> generic structs (method-return
+            // bindings) — drop through the std drop specialization.
+            // The Array spec takes the element type; the Map spec
+            // takes the key and value types.
+            let array_element = match &kind {
                 TypeKind::Array { element } => Some(*element),
                 TypeKind::Struct { .. } => match ctx.type_registry.struct_type_args(ty) {
                     Some((origin, args)) if origin == doo_core::constants::STD_ARRAY_TYPE => {
@@ -1208,7 +1094,7 @@ pub fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, name: &str) {
                 },
                 _ => None,
             };
-            if let Some(element) = element {
+            if let Some(element) = array_element {
                 let elem_name = ctx.type_registry.display_name(element);
                 let fn_name = doo_core::constants::mangle_specialization(
                     &doo_core::constants::mangle_method(
@@ -1216,6 +1102,30 @@ pub fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, name: &str) {
                         "drop",
                     ),
                     &[elem_name],
+                );
+                if call_drop_fn(ctx, name, &fn_name) {
+                    return;
+                }
+            }
+            let map_args: Option<(doo_core::types::TypeId, doo_core::types::TypeId)> = match &kind
+            {
+                TypeKind::Map { key, value } => Some((*key, *value)),
+                TypeKind::Struct { .. } => match ctx.type_registry.struct_type_args(ty) {
+                    Some((origin, args))
+                        if origin == doo_core::constants::STD_MAP_TYPE && args.len() == 2 =>
+                    {
+                        Some((args[0], args[1]))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((key_type, value_type)) = map_args {
+                let key_name = ctx.type_registry.display_name(key_type);
+                let value_name = ctx.type_registry.display_name(value_type);
+                let fn_name = doo_core::constants::mangle_specialization(
+                    &doo_core::constants::mangle_method(doo_core::constants::STD_MAP_TYPE, "drop"),
+                    &[key_name, value_name],
                 );
                 if call_drop_fn(ctx, name, &fn_name) {
                     return;
@@ -1775,218 +1685,27 @@ fn drop_array<'ctx>(
     ctx.builder.position_at_end(continue_block);
 }
 
-/// Drop a map by iterating entries, dropping keys/values that need cleanup, then freeing.
-/// Map layout: [length: i64][capacity: i64][entries...]
-/// Each entry is MAP_ENTRY_SIZE (16) bytes: key (8 bytes) + value (8 bytes).
+/// Drop a Map value through the std specialization
+/// `_method_Map_drop__<K>_<V>` — every key and value drops exactly
+/// once inside library code; the compiler only dispatches.
 fn drop_map<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     ptr: inkwell::values::PointerValue<'ctx>,
     key_type: doo_core::types::TypeId,
     value_type: doo_core::types::TypeId,
 ) {
-    use crate::layout::{get_map_length_from_data, MAP_ENTRY_SIZE};
-
-    let is_null = match ctx.builder.build_is_null(ptr, "map_data_is_null") {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-
-    let current_block = match ctx.builder.get_insert_block() {
-        Some(b) => b,
-        None => return,
-    };
-    let func = match current_block.get_parent() {
-        Some(f) => f,
-        None => return,
-    };
-
-    let free_block = ctx.context.append_basic_block(func, "drop_map_free");
-    let continue_block = ctx.context.append_basic_block(func, "drop_map_continue");
-
-    if ctx
-        .builder
-        .build_conditional_branch(is_null, continue_block, free_block)
-        .is_err()
-    {
-        return;
-    }
-
-    ctx.builder.position_at_end(free_block);
-
-    // Check if keys or values need dropping
-    let key_kind = ctx.get_type_kind(key_type);
-    let value_kind = ctx.get_type_kind(value_type);
-
-    let key_needs_drop = matches!(
-        key_kind,
-        Some(TypeKind::Str)
-            | Some(TypeKind::Array { .. })
-            | Some(TypeKind::Map { .. })
-            | Some(TypeKind::Struct { .. })
-            | Some(TypeKind::Optional { .. })
+    let key_name = ctx.type_registry.display_name(key_type);
+    let value_name = ctx.type_registry.display_name(value_type);
+    let fn_name = doo_core::constants::mangle_specialization(
+        &doo_core::constants::mangle_method(doo_core::constants::STD_MAP_TYPE, "drop"),
+        &[key_name, value_name],
     );
-    let value_needs_drop = matches!(
-        value_kind,
-        Some(TypeKind::Str)
-            | Some(TypeKind::Array { .. })
-            | Some(TypeKind::Map { .. })
-            | Some(TypeKind::Struct { .. })
-            | Some(TypeKind::Optional { .. })
-    );
-
-    if key_needs_drop || value_needs_drop {
-        let i64_type = ctx.context.i64_type();
-        let ptr_type = ctx.ptr_type();
-        let entry_size = i64_type.const_int(MAP_ENTRY_SIZE, false);
-
-        if let Some(map_len) = get_map_length_from_data(ctx, ptr) {
-            let loop_body = ctx.context.append_basic_block(func, "map_drop_loop");
-            let loop_end = ctx.context.append_basic_block(func, "map_drop_done");
-
-            let has_entries = ctx
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::SGT,
-                    map_len,
-                    i64_type.const_zero(),
-                    "has_entries",
-                )
-                .unwrap_or_else(|_| ctx.context.bool_type().const_zero());
-
-            let loop_preheader = ctx.builder.get_insert_block().unwrap_or(free_block);
-            let _ = ctx
-                .builder
-                .build_conditional_branch(has_entries, loop_body, loop_end);
-
-            // Loop body
-            ctx.builder.position_at_end(loop_body);
-            let idx_phi = match ctx.builder.build_phi(i64_type, "map_drop_idx") {
-                Ok(p) => p,
-                Err(_) => {
-                    ctx.builder.position_at_end(loop_end);
-                    // Fall through to free below
-                    goto_map_free(ctx, ptr, continue_block);
-                    return;
-                }
-            };
-            idx_phi.add_incoming(&[(&i64_type.const_zero(), loop_preheader)]);
-            let idx = idx_phi.as_basic_value().into_int_value();
-
-            // Calculate entry offset: idx * MAP_ENTRY_SIZE
-            let offset = ctx
-                .builder
-                .build_int_mul(idx, entry_size, "entry_offset")
-                .unwrap_or(i64_type.const_zero());
-
-            // Drop key if needed (key is at entry + 0)
-            if key_needs_drop {
-                if let Ok(key_ptr) = unsafe {
-                    ctx.builder
-                        .build_gep(ctx.context.i8_type(), ptr, &[offset], "key_ptr")
-                } {
-                    if let Ok(key_val) = ctx.builder.build_load(ptr_type, key_ptr, "key_val") {
-                        if key_val.is_pointer_value() {
-                            drop_by_type_kind(
-                                ctx,
-                                key_val.into_pointer_value(),
-                                &key_kind,
-                                Some(key_type),
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Drop value if needed (value is at entry + 8)
-            if value_needs_drop {
-                let val_byte_offset = ctx
-                    .builder
-                    .build_int_add(offset, i64_type.const_int(8, false), "val_offset")
-                    .unwrap_or(i64_type.const_zero());
-                if let Ok(val_ptr) = unsafe {
-                    ctx.builder
-                        .build_gep(ctx.context.i8_type(), ptr, &[val_byte_offset], "val_ptr")
-                } {
-                    if let Ok(val_val) = ctx.builder.build_load(ptr_type, val_ptr, "val_val") {
-                        if val_val.is_pointer_value() {
-                            drop_by_type_kind(
-                                ctx,
-                                val_val.into_pointer_value(),
-                                &value_kind,
-                                Some(value_type),
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Get current block (may have changed due to recursive drops)
-            let loop_back = ctx.builder.get_insert_block().unwrap_or(loop_body);
-
-            let next_idx = ctx
-                .builder
-                .build_int_add(idx, i64_type.const_int(1, false), "next_idx")
-                .unwrap_or(i64_type.const_zero());
-            idx_phi.add_incoming(&[(&next_idx, loop_back)]);
-
-            let cont = ctx
-                .builder
-                .build_int_compare(inkwell::IntPredicate::SLT, next_idx, map_len, "cont_map")
-                .unwrap_or_else(|_| ctx.context.bool_type().const_zero());
-            let _ = ctx
-                .builder
-                .build_conditional_branch(cont, loop_body, loop_end);
-
-            ctx.builder.position_at_end(loop_end);
-        }
-    }
-
-    // Free the header allocation (data_ptr - 16)
-    let i8_type = ctx.context.i8_type();
-    let i32_type = ctx.context.i32_type();
-
-    let header_ptr = match unsafe {
-        ctx.builder.build_gep(
-            i8_type,
-            ptr,
-            &[i32_type.const_int((-16i64) as u64, true)],
-            "map_header_ptr",
-        )
-    } {
-        Ok(p) => p,
-        Err(_) => {
-            ctx.builder.position_at_end(continue_block);
-            return;
-        }
-    };
-
-    let free_fn = get_or_declare_free(ctx);
-    let _ = ctx.builder.build_call(free_fn, &[header_ptr.into()], "");
-    let _ = ctx.builder.build_unconditional_branch(continue_block);
-
-    ctx.builder.position_at_end(continue_block);
-}
-
-/// Helper: Jump to map free (header_ptr - 16 → free → continue)
-fn goto_map_free<'ctx>(
-    ctx: &mut CodegenContext<'ctx>,
-    ptr: inkwell::values::PointerValue<'ctx>,
-    continue_block: inkwell::basic_block::BasicBlock<'ctx>,
-) {
-    let i8_type = ctx.context.i8_type();
-    let i32_type = ctx.context.i32_type();
-    if let Ok(header_ptr) = unsafe {
-        ctx.builder.build_gep(
-            i8_type,
-            ptr,
-            &[i32_type.const_int((-16i64) as u64, true)],
-            "map_header_ptr",
-        )
-    } {
-        let free_fn = get_or_declare_free(ctx);
-        let _ = ctx.builder.build_call(free_fn, &[header_ptr.into()], "");
-    }
-    let _ = ctx.builder.build_unconditional_branch(continue_block);
+    let f = ctx.module.get_function(&fn_name).unwrap_or_else(|| {
+        let ptr_ty = ctx.ptr_type();
+        let fn_ty = ctx.context.void_type().fn_type(&[ptr_ty.into()], false);
+        ctx.module.add_function(&fn_name, fn_ty, None)
+    });
+    let _ = ctx.builder.build_call(f, &[ptr.into()], "drop_std_map");
 }
 
 /// Drop a pointer value based on its TypeKind (used by map/array element iteration).
@@ -2014,14 +1733,34 @@ fn drop_by_type_kind<'ctx>(
     }
 }
 
-/// Drop an optional value by checking has_value, dropping inner if present, then freeing.
-/// Optional layout: { i8 has_value, T inner_value }
+/// Drop an Optional: the tagged pair {tag: Int, payload: T} lives in
+/// the slot `ptr`. When the tag is 1 the payload drops exactly once
+/// through its own glue (the pair itself is inline — never freed here).
 fn drop_optional<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     ptr: inkwell::values::PointerValue<'ctx>,
     inner_type: doo_core::types::TypeId,
 ) {
-    let is_null = match ctx.builder.build_is_null(ptr, "opt_is_null") {
+    let i64_type = ctx.context.i64_type();
+    let payload_ty = ctx.get_llvm_type(inner_type);
+    let pair_ty = ctx
+        .context
+        .struct_type(&[i64_type.into(), payload_ty.into()], false);
+
+    let Ok(tag_ptr) = ctx.builder.build_struct_gep(pair_ty, ptr, 0, "opt_tag_ptr") else {
+        return;
+    };
+    let Ok(tag) = ctx.builder.build_load(i64_type, tag_ptr, "opt_tag") else {
+        return;
+    };
+    let tag = tag.into_int_value();
+    // `tag` is loaded from the pair's first field as i64.
+    let is_some = match ctx.builder.build_int_compare(
+        inkwell::IntPredicate::NE,
+        tag,
+        tag.get_type().const_zero(),
+        "opt_is_some",
+    ) {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -2034,95 +1773,59 @@ fn drop_optional<'ctx>(
         Some(f) => f,
         None => return,
     };
-
-    let free_block = ctx.context.append_basic_block(func, "drop_opt_free");
-    let continue_block = ctx.context.append_basic_block(func, "drop_opt_continue");
+    let drop_block = ctx.context.append_basic_block(func, "opt_drop_payload");
+    let skip_block = ctx.context.append_basic_block(func, "opt_drop_end");
 
     if ctx
         .builder
-        .build_conditional_branch(is_null, continue_block, free_block)
+        .build_conditional_branch(is_some, drop_block, skip_block)
         .is_err()
     {
         return;
     }
 
-    ctx.builder.position_at_end(free_block);
-
-    let inner_kind = ctx.get_type_kind(inner_type);
-    let inner_needs_drop = matches!(
-        inner_kind,
-        Some(TypeKind::Str)
-            | Some(TypeKind::Array { .. })
-            | Some(TypeKind::Map { .. })
-            | Some(TypeKind::Struct { .. })
-            | Some(TypeKind::Optional { .. })
-    );
-
-    if inner_needs_drop {
-        // For droppable types, inner is always a pointer (8 bytes).
-        // Optional struct is { i8, ptr } with natural alignment.
-        let i8_type = ctx.context.i8_type();
-        let ptr_type = ctx.ptr_type();
-        let opt_struct_type = ctx
-            .context
-            .struct_type(&[i8_type.into(), ptr_type.into()], false);
-
-        // Load has_value flag (field 0)
-        if let Ok(has_val_ptr) =
-            ctx.builder
-                .build_struct_gep(opt_struct_type, ptr, 0, "has_val_ptr")
-        {
-            if let Ok(has_val) = ctx.builder.build_load(i8_type, has_val_ptr, "has_val") {
-                let has_val_int = has_val.into_int_value();
-                let is_some = ctx
-                    .builder
-                    .build_int_compare(
-                        inkwell::IntPredicate::NE,
-                        has_val_int,
-                        i8_type.const_zero(),
-                        "is_some",
-                    )
-                    .unwrap_or_else(|_| ctx.context.bool_type().const_zero());
-
-                let drop_inner = ctx.context.append_basic_block(func, "opt_drop_inner");
-                let skip_inner = ctx.context.append_basic_block(func, "opt_skip_inner");
-
-                let _ = ctx
-                    .builder
-                    .build_conditional_branch(is_some, drop_inner, skip_inner);
-
-                // Drop inner value if present
-                ctx.builder.position_at_end(drop_inner);
-                if let Ok(inner_ptr) =
-                    ctx.builder
-                        .build_struct_gep(opt_struct_type, ptr, 1, "inner_ptr")
-                {
-                    if let Ok(inner_val) = ctx.builder.build_load(ptr_type, inner_ptr, "inner_val")
-                    {
-                        if inner_val.is_pointer_value() {
-                            drop_by_type_kind(
-                                ctx,
-                                inner_val.into_pointer_value(),
-                                &inner_kind,
-                                Some(inner_type),
-                            );
-                        }
-                    }
-                }
-                // Branch to skip_inner (get current block since recursive drop may have changed it)
-                let _ = ctx.builder.build_unconditional_branch(skip_inner);
-
-                ctx.builder.position_at_end(skip_inner);
+    ctx.builder.position_at_end(drop_block);
+    if let Ok(payload_ptr) = ctx.builder.build_struct_gep(pair_ty, ptr, 1, "opt_payload_ptr") {
+        // A ptr-like payload (Str/struct/collection) stores the value
+        // as a POINTER in the pair — load it and drop at the address
+        // it names. Only a scalar payload lives inline at the field.
+        if payload_ty.is_pointer_type() {
+            let Ok(inner) = ctx.builder.build_load(
+                payload_ty.into_pointer_type(),
+                payload_ptr,
+                "opt_payload_slot",
+            ) else {
+                return;
+            };
+            let inner_ptr = inner.into_pointer_value();
+            emit_drop_at(ctx, inner_ptr, inner_type);
+            // Struct/collection payloads were boxed when the Option
+            // was built (an escaping stack slot would dangle) — the
+            // pair is the owner; release the box after the drop glue.
+            if matches!(
+                ctx.get_type_kind(inner_type),
+                Some(doo_core::types::TypeKind::Struct { .. })
+                    | Some(doo_core::types::TypeKind::Array { .. })
+                    | Some(doo_core::types::TypeKind::Map { .. })
+            ) {
+                let free_fn = ctx
+                    .module
+                    .get_function(doo_core::constants::ffi_names::FREE)
+                    .unwrap_or_else(|| {
+                        let ptr_ty = ctx.ptr_type();
+                        let fn_ty = ctx.context.void_type().fn_type(&[ptr_ty.into()], false);
+                        ctx.module
+                            .add_function(doo_core::constants::ffi_names::FREE, fn_ty, None)
+                    });
+                let _ = ctx.builder.build_call(free_fn, &[inner_ptr.into()], "opt_box_free");
             }
+        } else {
+            emit_drop_at(ctx, payload_ptr, inner_type);
         }
     }
+    ctx.builder.build_unconditional_branch(skip_block).ok();
 
-    // Free the optional struct
-    let free_fn = get_or_declare_free(ctx);
-    let _ = ctx.builder.build_call(free_fn, &[ptr.into()], "");
-    let _ = ctx.builder.build_unconditional_branch(continue_block);
-
-    ctx.builder.position_at_end(continue_block);
+    ctx.builder.position_at_end(skip_block);
 }
 
 pub(crate) fn emit_drop_range_glue<'ctx>(
@@ -2253,6 +1956,18 @@ pub(crate) fn emit_drop_at<'ctx>(
             // addresses the nested Array's slot — run the std drop
             // specialization on it directly.
             drop_std_array_at(ctx, ptr, *element);
+        }
+
+        TypeKind::Map { key, value } => {
+            // Map values travel as pointers to their struct slot —
+            // the std drop specialization runs the table teardown.
+            drop_map(ctx, ptr, *key, *value);
+        }
+
+        TypeKind::Optional { inner } => {
+            // The tagged pair {tag, payload} — `ptr` addresses the
+            // pair; payload drops only when the tag is set.
+            drop_optional(ctx, ptr, *inner);
         }
 
         TypeKind::Struct { def } => {

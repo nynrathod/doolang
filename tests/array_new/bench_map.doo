@@ -1,8 +1,38 @@
+// Compact map benchmark (suite mode): every workload's checksum on
+// one line, matching the Rust binary's values. Run with --bench for
+// the per-workload timing comparison.
 fn main() -> Int {
-    let mut a: [Int] = [];
+    let mut m: Map<Int, Int> = Map.new();
     for i in 0..1000000 {
-        a.push(i);
-    }
-    let doubled = a.map((n: Int) -> Int => n * 2);
-    return doubled[999999];
+        m.set(i, i * 3);
+    };
+    print(m.len() + m[999999]);
+    let mut total = 0;
+    for i in 0..1000000 {
+        total = total + (m.get(i) ?? -1);
+    };
+    for i in 1000000..2000000 {
+        if !m.has(i) {
+            total = total - 1;
+        };
+    };
+    print(total);
+    let mut sum = 0;
+    for _, v in m {
+        sum = sum + v;
+    };
+    print(sum);
+    let c = m.clone();
+    print(c.len() + c[999999]);
+    for i in 0..500000 {
+        m.remove(i);
+    };
+    print(m.len() + m[999999]);
+    let mut s: Map<Str, Int> = Map.new();
+    for i in 0..100000 {
+        s.set("k" + i, i);
+    };
+    print(s.len() + s["k99999"]);
+    print("ALL MAP BENCH DONE");
+    return 0;
 }

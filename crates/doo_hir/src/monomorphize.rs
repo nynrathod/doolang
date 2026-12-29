@@ -52,6 +52,11 @@ pub struct Monomorphizer<'a> {
     /// result then needs the callee's signature — the authority for
     /// what the call produces.
     function_return_types: FxHashMap<String, Option<TypeId>>,
+
+    /// Eq+Hash bound violations (map key types without the hash
+    /// protocol), recorded once per offending type — the driver
+    /// fails the compile with these after monomorphization.
+    key_errors: Vec<String>,
 }
 
 impl<'a> Monomorphizer<'a> {
@@ -67,6 +72,7 @@ impl<'a> Monomorphizer<'a> {
             struct_specializations: FxHashMap::default(),
             concrete_function_names: FxHashSet::default(),
             function_return_types: FxHashMap::default(),
+            key_errors: Vec::new(),
         }
     }
 
@@ -348,6 +354,49 @@ impl<'a> Monomorphizer<'a> {
                 self.unify_type_param(k1, k2, out);
                 self.unify_type_param(v1, v2, out);
             }
+            // Map kind vs Map-struct specialization: `{K: V}` and
+            // Map__Int_Str are the same collection (the `[T]` ↔
+            // Array__T rule, map side). The struct's recorded type
+            // arguments bind the key/value params.
+            (
+                TypeKind::Map { key, value },
+                TypeKind::Struct { .. },
+            ) => {
+                if let Some((origin, args)) = self.registry.struct_type_args(actual) {
+                    if origin == doo_core::constants::STD_MAP_TYPE && args.len() == 2 {
+                        self.unify_type_param(key, args[0], out);
+                        self.unify_type_param(value, args[1], out);
+                    }
+                }
+            }
+            (
+                TypeKind::Struct { def: decl_def },
+                TypeKind::Map { key, value },
+            ) => {
+                // Methods declare their receiver as the raw generic
+                // struct (`self: Map`) — bind the generic's type
+                // params to the map kind's key/value (the `[T]`-kind
+                // ↔ generic-Array-struct rule, map side).
+                if decl_def.name.resolve() == doo_core::constants::STD_MAP_TYPE {
+                    if let Some(gs) = self.generic_structs.get(doo_core::constants::STD_MAP_TYPE)
+                    {
+                        let actuals = [key, value];
+                        for (tp, &arg) in gs.type_params.iter().zip(actuals.iter()) {
+                            if arg != doo_core::types::builtin::ANY {
+                                out.entry(tp.clone()).or_insert(arg);
+                            }
+                        }
+                    }
+                }
+                // A recorded Map specialization as the declared type:
+                // unify its recorded args pairwise.
+                if let Some((origin, args)) = self.registry.struct_type_args(decl) {
+                    if origin == doo_core::constants::STD_MAP_TYPE && args.len() == 2 {
+                        self.unify_type_param(args[0], key, out);
+                        self.unify_type_param(args[1], value, out);
+                    }
+                }
+            }
             (TypeKind::Tuple { elements: a }, TypeKind::Tuple { elements: b })
                 if a.len() == b.len() =>
             {
@@ -569,7 +618,7 @@ impl<'a> Monomorphizer<'a> {
         // drop/clone specializations: drops are inserted by codegen for
         // owned [T] bindings and may never have a user call site
         // (dropping is automatic). Scan AFTER all specializations exist.
-        self.ensure_array_runtime_fns(program);
+        self.ensure_container_runtime_fns(program);
         self.drain_new_functions(program);
 
         // Phase 4: Append any remaining structs
@@ -681,6 +730,21 @@ impl<'a> Monomorphizer<'a> {
                         // store silently lands in a dead temp.
                         self.process_expr(&mut **object);
                         self.process_expr(&mut **index);
+                        // Map targets: m[key] = value → MapIndexSet.
+                        if self.receiver_map_pair(object).is_some() {
+                            let call_args = vec![(**object).clone(), (**index).clone(), value.clone()];
+                            let span = target.span;
+                            if let Some(call) = self.spec_call(
+                                "MapIndexSet",
+                                call_args,
+                                span,
+                                Some(doo_core::types::builtin::VOID),
+                            ) {
+                                let stmt_span = target.span;
+                                *stmt = HirStmt::new(HirStmtKind::Expr(call), stmt_span);
+                                return;
+                            }
+                        }
                         if self.receiver_array_elem(object).is_some() {
                             let call_args = vec![(**object).clone(), (**index).clone(), value.clone()];
                             let span = target.span;
@@ -826,6 +890,23 @@ impl<'a> Monomorphizer<'a> {
                             *expr = call;
                             return;
                         }
+                    } else if self.receiver_map_pair(rhs).is_some() {
+                        // `key in map` — Map.has, the map side of the
+                        // `in` operator (arrays use contains).
+                        let mangled = doo_core::constants::mangle_method(
+                            doo_core::constants::STD_MAP_TYPE,
+                            "has",
+                        );
+                        let call_args = vec![(**rhs).clone(), (**lhs).clone()];
+                        if let Some(call) = self.spec_call(
+                            &mangled,
+                            call_args,
+                            expr.span,
+                            Some(doo_core::types::builtin::BOOL),
+                        ) {
+                            *expr = call;
+                            return;
+                        }
                     }
                 }
             }
@@ -838,6 +919,25 @@ impl<'a> Monomorphizer<'a> {
                 args,
             } => {
                 if method == "__set" && args.len() == 2 {
+                    if self.receiver_map_pair(receiver).is_some() {
+                        // m[key] = value — the map_index_set lang item
+                        // (missing-key and bounds policy live in std).
+                        self.process_expr(receiver);
+                        for arg in args.iter_mut() {
+                            self.process_expr(arg);
+                        }
+                        let mut call_args = vec![(**receiver).clone()];
+                        call_args.extend(args.iter().cloned());
+                        if let Some(call) = self.spec_call(
+                            "MapIndexSet",
+                            call_args,
+                            expr.span,
+                            Some(doo_core::types::builtin::VOID),
+                        ) {
+                            *expr = call;
+                            return;
+                        }
+                    }
                     if self.receiver_array_elem(receiver).is_some() {
                         // Process children first so receiver/arg type_ids
                         // are concretized — the stored value may itself
@@ -905,7 +1005,16 @@ impl<'a> Monomorphizer<'a> {
             HirExprKind::Index { object, index } => {
                 self.process_expr(object);
                 self.process_expr(index);
-                if let Some(_elem) = self.receiver_array_elem(object) {
+                if self.receiver_map_pair(object).is_some() {
+                    // m[key] — the map_index_get lang item (the
+                    // missing-key panic lives in std, at()).
+                    let call_args = vec![(**object).clone(), (**index).clone()];
+                    if let Some(call) =
+                        self.spec_call("MapIndexGet", call_args, expr.span, expr.type_id)
+                    {
+                        *expr = call;
+                    }
+                } else if let Some(_elem) = self.receiver_array_elem(object) {
                     if let HirExprKind::Range {
                         start,
                         end,
@@ -1044,8 +1153,26 @@ impl<'a> Monomorphizer<'a> {
             HirExprKind::Borrow { expr: inner, .. } => {
                 self.process_expr(inner);
             }
-            HirExprKind::Cast { value, .. } => {
+            HirExprKind::Cast { value, to_type } => {
                 self.process_expr(value);
+                // print(map) lowers to Cast(map → Str). A Map formats
+                // through its std toStr method (insertion-ordered,
+                // Str quoting) — never a raw pointer or type name.
+                if *to_type == doo_core::types::builtin::STR && self.receiver_map_pair(value).is_some() {
+                    let mangled = doo_core::constants::mangle_method(
+                        doo_core::constants::STD_MAP_TYPE,
+                        "toStr",
+                    );
+                    let call_args = vec![(**value).clone()];
+                    if let Some(call) = self.spec_call(
+                        &mangled,
+                        call_args,
+                        expr.span,
+                        Some(doo_core::types::builtin::STR),
+                    ) {
+                        *expr = call;
+                    }
+                }
             }
             HirExprKind::Await(inner) | HirExprKind::Spawn { body: inner } => {
                 self.process_expr(inner);
@@ -1144,6 +1271,78 @@ impl<'a> Monomorphizer<'a> {
         None
     }
 
+    /// Compile-time Eq+Hash bound on Map key types — Doo's form of
+    /// Rust's `K: Eq + Hash`. std/Hash.doo provides hashInto/eq for
+    /// Int, Float, Bool and Str; any other key type (a user struct)
+    /// must implement the same two methods on its own impl block.
+    /// Array/Map/Optional keys are rejected outright: Rust rejects
+    /// them too (no Hash for containers without wrapping).
+    fn validate_map_key(&mut self, key_tid: TypeId) {
+        let Some(info) = self.registry.get(key_tid) else {
+            return;
+        };
+        // Any = the inference placeholder (Map.new() / literals before
+        // unification with an annotation) — never a real key type.
+        if matches!(info.kind, TypeKind::Any) {
+            return;
+        }
+        // Primitive kinds: std/Hash.doo implements the protocol.
+        if matches!(
+            info.kind,
+            TypeKind::Int
+                | TypeKind::Int8
+                | TypeKind::Int16
+                | TypeKind::Int32
+                | TypeKind::Int64
+                | TypeKind::UInt
+                | TypeKind::UInt8
+                | TypeKind::UInt16
+                | TypeKind::UInt32
+                | TypeKind::UInt64
+                | TypeKind::Float32
+                | TypeKind::Float64
+                | TypeKind::Bool
+                | TypeKind::Str
+        ) {
+            return;
+        }
+        // Structs (including std container origins used as keys —
+        // Array/Map): the impl must exist under the same mangled name
+        // resolve_struct_method looks up.
+        if let Some(name) = self.struct_type_name_of(key_tid) {
+            let hash_m = doo_core::constants::mangle_method(&name, "hashInto");
+            let eq_m = doo_core::constants::mangle_method(&name, "eq");
+            let has_hash = self.generic_functions.contains_key(&hash_m)
+                || self.concrete_function_names.contains(&hash_m);
+            let has_eq = self.generic_functions.contains_key(&eq_m)
+                || self.concrete_function_names.contains(&eq_m);
+            if !has_hash || !has_eq {
+                let msg = format!(
+                    "map key type '{}' does not satisfy the Eq+Hash requirements: add `impl {} {{ fn hashInto(self, seed: Int) -> Int {{ ... }} fn eq(self, other: {}) -> Bool {{ ... }} }}` (see std/Hash.doo for the primitive examples)",
+                    name, name, name
+                );
+                if !self.key_errors.iter().any(|e| e == &msg) {
+                    self.key_errors.push(msg);
+                }
+            }
+            return;
+        }
+        // Everything else (Optional, closures, ...) — not a key type.
+        let msg = format!(
+            "map key type '{}' cannot be hashed — use Int, Float, Bool, Str, or a struct implementing hashInto/eq",
+            self.registry.display_name(key_tid)
+        );
+        if !self.key_errors.iter().any(|e| e == &msg) {
+            self.key_errors.push(msg);
+        }
+    }
+
+    /// Eq+Hash violations recorded during monomorphization — the
+    /// driver reports these as compile errors and fails the build.
+    pub fn key_errors(&self) -> &[String] {
+        &self.key_errors
+    }
+
     fn spec_call(
         &mut self,
         generic_name: &str,
@@ -1192,6 +1391,35 @@ impl<'a> Monomorphizer<'a> {
         }
     }
 
+    fn map_pair_of(&self, ty: Option<TypeId>) -> Option<(TypeId, TypeId)> {
+        let ty = ty?;
+        match &self.registry.get(ty)?.kind {
+            TypeKind::Map { key, value } => Some((*key, *value)),
+            TypeKind::Struct { .. } => self
+                .registry
+                .struct_type_args(ty)
+                .and_then(|(origin, args)| {
+                    if origin == doo_core::constants::STD_MAP_TYPE && args.len() == 2 {
+                        Some((args[0], args[1]))
+                    } else {
+                        None
+                    }
+                }),
+            _ => None,
+        }
+    }
+
+    fn receiver_map_pair(&self, receiver: &HirExpr) -> Option<(TypeId, TypeId)> {
+        let ty = receiver.type_id.or_else(|| {
+            if let HirExprKind::Local { name } = &receiver.kind {
+                self.binding_types.get(name).copied()
+            } else {
+                None
+            }
+        });
+        self.map_pair_of(ty)
+    }
+
     fn receiver_array_elem(&self, receiver: &HirExpr) -> Option<TypeId> {
         let ty = receiver.type_id.or_else(|| {
             if let HirExprKind::Local { name } = &receiver.kind {
@@ -1230,6 +1458,30 @@ impl<'a> Monomorphizer<'a> {
                 Some(def.name.resolve().to_string())
             }
             TypeKind::Array { .. } => Some(doo_core::constants::STD_ARRAY_TYPE.to_string()),
+            // `{K: V}` literals and Map-typed bindings resolve their
+            // methods through the std Map struct origin — same rule as
+            // `[T]` → Array.
+            TypeKind::Map { .. } => Some(doo_core::constants::STD_MAP_TYPE.to_string()),
+            // Primitive types: std impl blocks (`impl Int { ... }`) give
+            // them methods too (the key hashing protocol lives there).
+            // resolve_struct_method only rewrites when the mangled
+            // _method_{Type}_{method} exists, so compiler builtins keep
+            // their existing path.
+            TypeKind::Int
+            | TypeKind::Int8
+            | TypeKind::Int16
+            | TypeKind::Int32
+            | TypeKind::Int64
+            | TypeKind::UInt
+            | TypeKind::UInt8
+            | TypeKind::UInt16
+            | TypeKind::UInt32
+            | TypeKind::UInt64
+            | TypeKind::Float32
+            | TypeKind::Float64
+            | TypeKind::Bool
+            | TypeKind::Str
+            | TypeKind::Char => Some(info.name.clone()),
             TypeKind::TypeRef { name } => Some(name.resolve().to_string()),
             _ => None,
         }
@@ -1286,6 +1538,18 @@ impl<'a> Monomorphizer<'a> {
             return mangled.clone();
         }
 
+        // Eq+Hash bound: every std Map method specialization carries
+        // (K, V), so validating K here catches every path that can
+        // instantiate a map — set/get/index/for-in/literals/clone/drop.
+        let map_method_prefix = format!(
+            "{}{}_",
+            doo_core::constants::METHOD_NAME_PREFIX,
+            doo_core::constants::STD_MAP_TYPE
+        );
+        if generic_func.name.starts_with(&map_method_prefix) && !concrete_types.is_empty() {
+            self.validate_map_key(concrete_types[0]);
+        }
+
         // Generate mangled name: funcName__Type1_Type2
         let type_names: Vec<String> = concrete_types
             .iter()
@@ -1336,6 +1600,16 @@ impl<'a> Monomorphizer<'a> {
         self.new_functions.push(specialized);
 
         mangled
+    }
+
+    /// True when the TypeId names a TypeParam (generic template
+    /// position), distinguishing witnesses-to-substitute from concrete
+    /// type-name witnesses.
+    fn type_registry_kind_is_typeparam(&self, tid: TypeId) -> bool {
+        self.registry
+            .get(tid)
+            .map(|i| matches!(i.kind, TypeKind::TypeParam { .. }))
+            .unwrap_or(false)
     }
 
     /// Substitute TypeParam TypeIds with concrete TypeIds in a list of statements.
@@ -1532,21 +1806,58 @@ impl<'a> Monomorphizer<'a> {
                 }
                 if let HirExprKind::Local { name: module } = &receiver.kind {
                     if module == "Ptr" || module == "Mem" {
-                        for arg in args.iter_mut() {
+                        // The witness type of this intrinsic call —
+                        // set below for the T-returning intrinsics.
+                        let mut witness_concrete: Option<TypeId> = None;
+                        for (arg_idx, arg) in args.iter_mut().enumerate() {
                             if let HirExprKind::Local { name } = &arg.kind {
                                 let tp_id = self.registry.lookup(name).or_else(|| {
                                     self.registry.lookup(&format!("__typeparam_{}", name))
                                 });
                                 if let Some(tp) = tp_id {
                                     if let Some(&concrete) = type_map.get(&tp) {
+                                        // A TYPE PARAM witness: substitute the
+                                        // concrete instantiation's name.
                                         *arg = HirExpr::new(
                                             HirExprKind::Const(ConstValue::Str(
                                                 self.registry.display_name(concrete),
                                             )),
                                             arg.span,
                                         );
+                                        if arg_idx == 0 {
+                                            witness_concrete = Some(concrete);
+                                        }
+                                    } else if !self.type_registry_kind_is_typeparam(tp) {
+                                        // A CONCRETE type-name witness
+                                        // (Ptr.Read(Int, ...) inside std):
+                                        // type names in Ptr/Mem call
+                                        // position are compile-time
+                                        // witnesses, never variables —
+                                        // constant-fold the name so the
+                                        // MIR never materializes it as a
+                                        // local.
+                                        *arg = HirExpr::new(
+                                            HirExprKind::Const(ConstValue::Str(
+                                                self.registry.display_name(tp),
+                                            )),
+                                            arg.span,
+                                        );
+                                        if arg_idx == 0 {
+                                            witness_concrete = Some(tp);
+                                        }
                                     }
                                 }
+                            }
+                        }
+                        // The T-returning intrinsics (witness is arg 0):
+                        // stamp the concrete result type so downstream
+                        // type-dependent codegen sees it. This is what
+                        // lets Some(Ptr.CloneValue(V, ...)) inside std
+                        // generic code carry its payload type — the
+                        // WrapSome boxing needs the inner TypeId.
+                        if matches!(method.as_str(), "Read" | "Take" | "CloneValue") {
+                            if let Some(concrete) = witness_concrete {
+                                expr.type_id = Some(concrete);
                             }
                         }
                     }
@@ -1687,20 +1998,21 @@ impl<'a> Monomorphizer<'a> {
         }
     }
 
-    fn ensure_array_runtime_fns(&mut self, program: &HirProgram) {
+    fn ensure_container_runtime_fns(&mut self, program: &HirProgram) {
         let mut elems: Vec<TypeId> = Vec::new();
+        let mut pairs: Vec<(TypeId, TypeId)> = Vec::new();
         for item in &program.items {
             if let HirItem::Function(f) = item {
                 for p in &f.params {
                     if let Some(t) = p.type_id {
-                        self.collect_array_elems(t, &mut elems);
+                        self.collect_runtime_types(t, &mut elems, &mut pairs);
                     }
                 }
                 if let Some(t) = f.return_type {
-                    self.collect_array_elems(t, &mut elems);
+                    self.collect_runtime_types(t, &mut elems, &mut pairs);
                 }
                 for s in &f.body {
-                    self.collect_array_elems_stmt(s, &mut elems);
+                    self.collect_runtime_stmt(s, &mut elems, &mut pairs);
                 }
             }
         }
@@ -1714,17 +2026,33 @@ impl<'a> Monomorphizer<'a> {
                 }
             }
         }
+        for (k, v) in pairs {
+            for method in ["drop", "clone"] {
+                let name =
+                    doo_core::constants::mangle_method(doo_core::constants::STD_MAP_TYPE, method);
+                if self.generic_functions.contains_key(&name) {
+                    let g = self.generic_functions.get(&name).unwrap().clone();
+                    self.get_or_create_specialization(&g, &[k, v]);
+                }
+            }
+        }
     }
 
-    fn collect_array_elems(&self, ty: TypeId, out: &mut Vec<TypeId>) {
-        let mut visited = FxHashSet::default();
-        self.collect_array_elems_visited(ty, out, &mut visited);
-    }
-
-    fn collect_array_elems_visited(
+    fn collect_runtime_types(
         &self,
         ty: TypeId,
-        out: &mut Vec<TypeId>,
+        elems: &mut Vec<TypeId>,
+        pairs: &mut Vec<(TypeId, TypeId)>,
+    ) {
+        let mut visited = FxHashSet::default();
+        self.collect_runtime_types_visited(ty, elems, pairs, &mut visited);
+    }
+
+    fn collect_runtime_types_visited(
+        &self,
+        ty: TypeId,
+        elems: &mut Vec<TypeId>,
+        pairs: &mut Vec<(TypeId, TypeId)>,
         visited: &mut FxHashSet<TypeId>,
     ) {
         if !visited.insert(ty) {
@@ -1733,10 +2061,23 @@ impl<'a> Monomorphizer<'a> {
         if let Some(info) = self.registry.get(ty) {
             match &info.kind {
                 TypeKind::Array { element } => {
-                    if !out.contains(element) {
-                        out.push(*element);
+                    if !elems.contains(element) {
+                        elems.push(*element);
                     }
-                    self.collect_array_elems_visited(*element, out, visited);
+                    self.collect_runtime_types_visited(*element, elems, pairs, visited);
+                }
+                TypeKind::Map { key, value } => {
+                    let pair = (*key, *value);
+                    if !pairs.contains(&pair) {
+                        pairs.push(pair);
+                    }
+                    self.collect_runtime_types_visited(*key, elems, pairs, visited);
+                    self.collect_runtime_types_visited(*value, elems, pairs, visited);
+                }
+                TypeKind::Optional { inner } => {
+                    // get()/remove() return V? — the Option payload can
+                    // itself be a container.
+                    self.collect_runtime_types_visited(*inner, elems, pairs, visited);
                 }
                 TypeKind::Struct { def } => {
                     // Specializations of the std Array generic struct
@@ -1747,18 +2088,31 @@ impl<'a> Monomorphizer<'a> {
                     if let Some((origin, args)) = self.registry.struct_type_args(ty) {
                         if origin == doo_core::constants::STD_ARRAY_TYPE {
                             for arg in &args {
-                                if !out.contains(arg) {
-                                    out.push(*arg);
+                                if !elems.contains(arg) {
+                                    elems.push(*arg);
                                 }
-                                self.collect_array_elems_visited(*arg, out, visited);
+                                self.collect_runtime_types_visited(*arg, elems, pairs, visited);
                             }
                             return;
                         }
+                        // Map-struct specializations are the same
+                        // collection: Map__Int_Str needs the Map drop
+                        // and clone glue for (Int, Str).
+                        if origin == doo_core::constants::STD_MAP_TYPE && args.len() == 2 {
+                            let pair = (args[0], args[1]);
+                            if !pairs.contains(&pair) {
+                                pairs.push(pair);
+                            }
+                            self.collect_runtime_types_visited(args[0], elems, pairs, visited);
+                            self.collect_runtime_types_visited(args[1], elems, pairs, visited);
+                            return;
+                        }
                     }
-                    // Struct fields own arrays too — dropping the struct
-                    // reaches them through the field drop recursion.
+                    // Struct fields own containers too — dropping the
+                    // struct reaches them through the field drop
+                    // recursion.
                     for f in &def.fields {
-                        self.collect_array_elems_visited(f.type_id, out, visited);
+                        self.collect_runtime_types_visited(f.type_id, elems, pairs, visited);
                     }
                 }
                 _ => {}
@@ -1766,26 +2120,31 @@ impl<'a> Monomorphizer<'a> {
         }
     }
 
-    fn collect_array_elems_stmt(&self, stmt: &HirStmt, out: &mut Vec<TypeId>) {
+    fn collect_runtime_stmt(
+        &self,
+        stmt: &HirStmt,
+        elems: &mut Vec<TypeId>,
+        pairs: &mut Vec<(TypeId, TypeId)>,
+    ) {
         match &stmt.kind {
             HirStmtKind::Let { type_id, .. } => {
                 if let Some(t) = type_id {
-                    self.collect_array_elems(*t, out);
+                    self.collect_runtime_types(*t, elems, pairs);
                 }
             }
             HirStmtKind::TupleLet { type_ids, .. } => {
                 for t in type_ids.iter().flatten() {
-                    self.collect_array_elems(*t, out);
+                    self.collect_runtime_types(*t, elems, pairs);
                 }
             }
-            HirStmtKind::Expr(e) => self.collect_array_elems_expr(e, out),
+            HirStmtKind::Expr(e) => self.collect_runtime_expr(e, elems, pairs),
             HirStmtKind::Assign { target, value } => {
-                self.collect_array_elems_expr(target, out);
-                self.collect_array_elems_expr(value, out);
+                self.collect_runtime_expr(target, elems, pairs);
+                self.collect_runtime_expr(value, elems, pairs);
             }
             HirStmtKind::Return(vs) => {
                 for v in vs {
-                    self.collect_array_elems_expr(v, out);
+                    self.collect_runtime_expr(v, elems, pairs);
                 }
             }
             HirStmtKind::If {
@@ -1794,55 +2153,60 @@ impl<'a> Monomorphizer<'a> {
                 ..
             } => {
                 for s in then_block {
-                    self.collect_array_elems_stmt(s, out);
+                    self.collect_runtime_stmt(s, elems, pairs);
                 }
                 if let Some(es) = else_block {
                     for s in es {
-                        self.collect_array_elems_stmt(s, out);
+                        self.collect_runtime_stmt(s, elems, pairs);
                     }
                 }
             }
             HirStmtKind::While { body, .. } => {
                 for s in body {
-                    self.collect_array_elems_stmt(s, out);
+                    self.collect_runtime_stmt(s, elems, pairs);
                 }
             }
             _ => {}
         }
     }
 
-    fn collect_array_elems_expr(&self, expr: &HirExpr, out: &mut Vec<TypeId>) {
+    fn collect_runtime_expr(
+        &self,
+        expr: &HirExpr,
+        elems: &mut Vec<TypeId>,
+        pairs: &mut Vec<(TypeId, TypeId)>,
+    ) {
         if let Some(t) = expr.type_id {
-            self.collect_array_elems(t, out);
+            self.collect_runtime_types(t, elems, pairs);
         }
         match &expr.kind {
             HirExprKind::Block { stmts, expr: tail } => {
                 for s in stmts {
-                    self.collect_array_elems_stmt(s, out);
+                    self.collect_runtime_stmt(s, elems, pairs);
                 }
                 if let Some(t) = tail {
-                    self.collect_array_elems_expr(t, out);
+                    self.collect_runtime_expr(t, elems, pairs);
                 }
             }
             HirExprKind::Call { func, args } => {
-                self.collect_array_elems_expr(func, out);
+                self.collect_runtime_expr(func, elems, pairs);
                 for a in args {
-                    self.collect_array_elems_expr(a, out);
+                    self.collect_runtime_expr(a, elems, pairs);
                 }
             }
             HirExprKind::MethodCall { receiver, args, .. } => {
-                self.collect_array_elems_expr(receiver, out);
+                self.collect_runtime_expr(receiver, elems, pairs);
                 for a in args {
-                    self.collect_array_elems_expr(a, out);
+                    self.collect_runtime_expr(a, elems, pairs);
                 }
             }
             HirExprKind::Index { object, index } => {
-                self.collect_array_elems_expr(object, out);
-                self.collect_array_elems_expr(index, out);
+                self.collect_runtime_expr(object, elems, pairs);
+                self.collect_runtime_expr(index, elems, pairs);
             }
             HirExprKind::BinOp { lhs, rhs, .. } => {
-                self.collect_array_elems_expr(lhs, out);
-                self.collect_array_elems_expr(rhs, out);
+                self.collect_runtime_expr(lhs, elems, pairs);
+                self.collect_runtime_expr(rhs, elems, pairs);
             }
             _ => {}
         }

@@ -195,8 +195,21 @@ impl Lower {
                 // `print` is surface syntax (like Rust's `println!`).
                 // Desugar to Tier A runtime calls from ffi_names — not a codegen builtin.
                 let mut calls = Vec::new();
+                // print(a, b) renders "a b" — one space between values.
+                let mut first_value = true;
 
                 for e in exprs {
+                    if !first_value {
+                        calls.push(runtime_call(
+                            ffi_names::DOO_PRINT_STR,
+                            vec![HirExpr::new(
+                                HirExprKind::Const(ConstValue::Str(" ".to_string())),
+                                stmt.span,
+                            )],
+                            stmt.span,
+                        ));
+                    }
+                    first_value = false;
                     if let ExprKind::StringInterpolation(parts) = &e.kind {
                         for part in parts {
                             let lowered = self.lower_string_part(part);
@@ -531,7 +544,22 @@ impl Lower {
                 );
 
                 let mut calls = Vec::new();
+                // print(a, b) renders "a b" — one space between values
+                // (println! with multiple arguments in Rust).
+                let mut first_value = true;
                 for e in exprs {
+                    if !first_value {
+                        calls.push(runtime_call(
+                            ffi_names::DOO_PRINT_STR,
+                            vec![HirExpr::with_type(
+                                HirExprKind::Const(ConstValue::Str(" ".to_string())),
+                                builtin::STR,
+                                stmt.span,
+                            )],
+                            stmt.span,
+                        ));
+                    }
+                    first_value = false;
                     if let ExprKind::StringInterpolation(parts) = &e.kind {
                         for part in parts {
                             let arg = match part {

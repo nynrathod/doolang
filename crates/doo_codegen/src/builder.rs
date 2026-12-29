@@ -69,6 +69,22 @@ fn convert_return_value<'ctx>(
         }
     }
 
+    // Optional return: the same slot-pointer rule — the pair
+    // {tag, payload} travels by value (Some(0) stays Some; only the
+    // tag decides). A returned call/temp arrives as a slot pointer.
+    if matches!(ctx.get_type_kind(expected_type), Some(TypeKind::Optional { .. }))
+        && val.is_pointer_value()
+    {
+        if let BasicTypeEnum::StructType(st) = expected_llvm_type {
+            if let Ok(loaded) =
+                ctx.builder
+                    .build_load(st, val.into_pointer_value(), "ret_opt_load")
+            {
+                return loaded;
+            }
+        }
+    }
+
     // Get the expected type kind for semantic decisions
     let expected_kind = ctx.get_type_kind(expected_type);
 

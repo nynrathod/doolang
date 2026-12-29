@@ -61,6 +61,9 @@ pub struct Lower {
     /// one MIR local (one type for both). Hygienic renaming fixes the
     /// collision at the source — each rebinding gets a unique HIR name.
     pub(crate) bound_names: FxHashSet<String>,
+    /// Counter for synthetic map-literal temporaries (`__map1`, ...).
+    pub(crate) map_literal_counter: u64,
+    pub(crate) object_literal_counter: u64,
 
     pub(crate) array_literal_counter: usize,
 }
@@ -97,6 +100,8 @@ impl Lower {
             type_var_table: constraints::TypeVarTable::new(),
             array_literal_counter: 0,
             bound_names: FxHashSet::default(),
+            map_literal_counter: 0,
+            object_literal_counter: 0,
         }
     }
 

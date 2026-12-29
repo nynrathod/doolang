@@ -130,7 +130,7 @@ impl CompilationCache {
     /// monomorphizer fix produced a byte-identical first 8KB and the
     /// same size, so stale artifacts kept running). Reading a few MB
     /// once per compile is negligible next to codegen.
-    fn current_compiler_hash() -> u64 {
+    pub fn current_compiler_hash() -> u64 {
         use std::io::Read;
         if let Ok(exe) = std::env::current_exe() {
             if let Ok(mut f) = std::fs::File::open(&exe) {

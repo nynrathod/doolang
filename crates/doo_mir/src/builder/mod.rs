@@ -51,6 +51,9 @@ pub struct FfiFunctionInfo {
 pub struct MirBuilder<'a> {
     /// Current function being built.
     pub(crate) current_func: Option<MirFunction>,
+    /// The enclosing HIR function's declared return TypeId — used by
+    /// reserved constructors (`None`) to size the Option payload.
+    pub(crate) current_return_type: Option<CoreTypeId>,
     /// Current block index.
     pub(crate) current_block: usize,
     /// Temporary counter for unique names.
@@ -143,6 +146,7 @@ impl<'a> MirBuilder<'a> {
     pub fn new(type_registry: &'a TypeRegistry) -> Self {
         Self {
             current_func: None,
+            current_return_type: None,
             current_block: 0,
             temp_counter: 0,
             block_counter: 0,
@@ -174,6 +178,7 @@ impl<'a> MirBuilder<'a> {
     ) -> Self {
         Self {
             current_func: None,
+            current_return_type: None,
             current_block: 0,
             temp_counter: 0,
             block_counter: 0,
@@ -634,6 +639,7 @@ impl<'a> MirBuilder<'a> {
         self.temp_counter = 0;
         self.block_counter = 0;
         self.container_kinds.clear();
+        self.current_return_type = hir.return_type;
         // Temps are named from a per-function counter (`_t0`, `_t1`, ...)
         // that restarts at zero here, so the previous function's temp types
         // MUST NOT survive — otherwise an untyped temp (e.g. a witness
@@ -1145,10 +1151,14 @@ impl<'a> MirBuilder<'a> {
                 // keys and values return arrays, but we can't register them here.
                 "keys" | "values" => Some(builtin::ANY),
                 "has" => Some(builtin::BOOL),
-                "len" => Some(builtin::INT),
+                "len" | "capacity" => Some(builtin::INT),
                 "isEmpty" => Some(builtin::BOOL),
-                "clear" | "remove" => Some(builtin::VOID),
-                "get" => Some(*value),
+                "set" | "clear" | "retain" => Some(builtin::VOID),
+                "at" => Some(*value),
+                "toStr" => Some(builtin::STR),
+                // get/remove return V? — an Optional we cannot register
+                // without &mut registry; unknown beats wrong.
+                "get" | "remove" => None,
                 _ => None,
             },
             TypeKind::Str => match method {

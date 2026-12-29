@@ -84,7 +84,7 @@ impl Lower {
                 HirExprKind::Tuple(elements.iter().map(|e| self.lower_expr(e)).collect())
             }
 
-            ExprKind::ObjectLit(fields) | ExprKind::StructLit { fields, .. } => {
+            ExprKind::StructLit { fields, .. } => {
                 let name = if let ExprKind::StructLit { name, .. } = &expr.kind {
                     name.clone()
                 } else {
@@ -97,6 +97,24 @@ impl Lower {
                         .map(|(k, v)| (k.clone(), self.lower_expr(v)))
                         .collect(),
                 }
+            }
+            ExprKind::ObjectLit(fields) => {
+                // The dynamic string map, same as a map literal with
+                // Str keys (the typed lowerer stringifies the values).
+                HirExprKind::Map(
+                    fields
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                HirExpr::new(
+                                    HirExprKind::Const(ConstValue::Str(k.clone())),
+                                    expr.span,
+                                ),
+                                self.lower_expr(v),
+                            )
+                        })
+                        .collect(),
+                )
             }
 
             ExprKind::EnumVariant {
@@ -292,11 +310,23 @@ impl Lower {
                 if let Some(const_expr) = self.known_consts.get(name).cloned() {
                     return self.lower_expr_typed(&const_expr, registry);
                 }
-                // `None` is the empty Optional literal: the engine's
-                // optional values are raw words where zero (or a null
-                // pointer) means absent — exactly what `??` tests.
+                // `None` is the empty Optional literal. Option<T> is a
+                // tagged pair {tag, payload}: None = tag 0. Lowered to
+                // a compiler-reserved constructor the MIR builder turns
+                // into a WrapNone — Some(0) stays distinct from None.
                 if name == "None" && !self.var_types.contains_key(&self.resolve_name(name)) {
-                    return HirExpr::new(HirExprKind::Const(ConstValue::Int(0)), expr.span);
+                    return HirExpr::new(
+                        HirExprKind::Call {
+                            func: Box::new(HirExpr::new(
+                                HirExprKind::Global {
+                                    name: "__None".to_string(),
+                                },
+                                expr.span,
+                            )),
+                            args: vec![],
+                        },
+                        expr.span,
+                    );
                 }
                 // Hygienic reference: the scope stack maps source names
                 // to the (possibly renamed) HIR binding names.
@@ -320,12 +350,24 @@ impl Lower {
             },
 
             ExprKind::Call { func, args } => {
-                // `Some(x)` wraps x into an Optional — the engine's
-                // optional values are the raw value itself, so the
-                // wrapper is the identity function.
+                // `Some(x)` wraps x into an Optional: the tagged pair
+                // {tag: 1, payload: x}. Lowered to a compiler-reserved
+                // constructor the MIR builder turns into WrapSome —
+                // the payload is never the nil test (Some(0) is Some).
                 if let ExprKind::Ident(fname) = &func.kind {
                     if fname == "Some" && args.len() == 1 {
-                        return self.lower_expr_typed(&args[0], registry);
+                        return HirExpr::new(
+                            HirExprKind::Call {
+                                func: Box::new(HirExpr::new(
+                                    HirExprKind::Global {
+                                        name: "__Some".to_string(),
+                                    },
+                                    expr.span,
+                                )),
+                                args: vec![self.lower_expr_typed(&args[0], registry)],
+                            },
+                            expr.span,
+                        );
                     }
                 }
                 HirExprKind::Call {
@@ -494,8 +536,15 @@ impl Lower {
                 out.type_id = Some(arr_type);
                 return out;
             }
-            ExprKind::MapLit(entries) => HirExprKind::Map(
-                entries
+            ExprKind::MapLit(entries) => {
+                // `{k1: v1, k2: v2}` desugars to the ordinary std
+                // construction (the Rust `vec![]` → Vec::new + push
+                // lowering, applied to maps):
+                //   { let __mapN = Map.new(); __mapN.set(k1, v1); ...;
+                //     __mapN }
+                // The compiler implements NONE of the map — hashing,
+                // probing, and insertion are library code.
+                let lowered: Vec<(HirExpr, HirExpr)> = entries
                     .iter()
                     .map(|(k, v)| {
                         (
@@ -503,8 +552,83 @@ impl Lower {
                             self.lower_expr_typed(v, registry),
                         )
                     })
-                    .collect(),
-            ),
+                    .collect();
+                let key_type =
+                    self.common_array_elem_type(&lowered.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), registry);
+                let val_type =
+                    self.common_array_elem_type(&lowered.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(), registry);
+                let map_type = registry.register_map(key_type, val_type);
+                self.map_literal_counter += 1;
+                let map_name = format!("__map{}", self.map_literal_counter);
+                let span = expr.span;
+                // Synthetic nodes need monotonically increasing spans
+                // (liveness orders uses by span — identical spans would
+                // make every use a last-use move).
+                let mut seq: u32 = 0;
+                let synth = |seq: &mut u32| {
+                    let start = span.start.saturating_add(*seq);
+                    *seq += 1;
+                    doo_core::Span {
+                        start,
+                        end: start.saturating_add(1),
+                    }
+                };
+                let new_call_span = synth(&mut seq);
+                let new_call = HirExpr::new(
+                    HirExprKind::MethodCall {
+                        receiver: Box::new(HirExpr::new(
+                            HirExprKind::Local {
+                                name: doo_core::constants::STD_MAP_TYPE.to_string(),
+                            },
+                            new_call_span,
+                        )),
+                        method: "new".to_string(),
+                        args: Vec::new(),
+                    },
+                    new_call_span,
+                );
+                let let_span = synth(&mut seq);
+                let mut stmts = vec![HirStmt::new(
+                    HirStmtKind::Let {
+                        name: map_name.clone(),
+                        type_id: Some(map_type),
+                        value: new_call,
+                        mutable: true,
+                        ownership: crate::Ownership::Owned,
+                    },
+                    let_span,
+                )];
+                for (k, v) in lowered {
+                    let set_span = synth(&mut seq);
+                    stmts.push(HirStmt::new(
+                        HirStmtKind::Expr(HirExpr::new(
+                            HirExprKind::MethodCall {
+                                receiver: Box::new(HirExpr::new(
+                                    HirExprKind::Local {
+                                        name: map_name.clone(),
+                                    },
+                                    set_span,
+                                )),
+                                method: "set".to_string(),
+                                args: vec![k, v],
+                            },
+                            set_span,
+                        )),
+                        set_span,
+                    ));
+                }
+                let tail_span = synth(&mut seq);
+                let tail = HirExpr::new(HirExprKind::Local { name: map_name }, tail_span);
+                let mut out = HirExpr::new(
+                    HirExprKind::Block {
+                        stmts,
+                        expr: Some(Box::new(tail)),
+                    },
+                    span,
+                );
+                out.type_id = Some(map_type);
+                return out;
+            }
 
             ExprKind::TupleLit(elements) => HirExprKind::Tuple(
                 elements
@@ -513,7 +637,7 @@ impl Lower {
                     .collect(),
             ),
 
-            ExprKind::ObjectLit(fields) | ExprKind::StructLit { fields, .. } => {
+            ExprKind::StructLit { fields, .. } => {
                 let name = if let ExprKind::StructLit { name, .. } = &expr.kind {
                     name.clone()
                 } else {
@@ -526,6 +650,149 @@ impl Lower {
                         .map(|(k, v)| (k.clone(), self.lower_expr_typed(v, registry)))
                         .collect(),
                 }
+            }
+            ExprKind::ObjectLit(fields) => {
+                // An anonymous object literal is the same collection
+                // as a map literal with Str keys — Doo's dynamic
+                // string map. It desugars to the ordinary std Map
+                // construction (one canonical Map, no hidden FFI
+                // implementation): values stringify — Str passes
+                // through, arrays join with ",", everything else
+                // formats through Cast-to-Str.
+                let lowered: Vec<(HirExpr, HirExpr)> = fields
+                    .iter()
+                    .map(|(k, v)| {
+                        let key = HirExpr::with_type(
+                            HirExprKind::Const(ConstValue::Str(k.clone())),
+                            builtin::STR,
+                            expr.span,
+                        );
+                        // A Bool literal stringifies here, at lowering
+                        // time — the constant folder canonicalizes Bool
+                        // constants to Int words before Cast runs, and
+                        // the dynamic map keeps the true/false text.
+                        let val = match &v.kind {
+                            ExprKind::BoolLit(b) => HirExpr::with_type(
+                                HirExprKind::Const(ConstValue::Str(if *b {
+                                    "true".to_string()
+                                } else {
+                                    "false".to_string()
+                                })),
+                                builtin::STR,
+                                expr.span,
+                            ),
+                            _ => self.lower_expr_typed(v, registry),
+                        };
+                        let val = match val.type_id
+                            .and_then(|t| registry.get(t).map(|i| i.kind.clone()))
+                        {
+                            Some(TypeKind::Str) => val,
+                            Some(TypeKind::Array { .. }) => {
+                                let mut join = HirExpr::new(
+                                    HirExprKind::MethodCall {
+                                        receiver: Box::new(val),
+                                        method: "join".to_string(),
+                                        args: vec![HirExpr::with_type(
+                                            HirExprKind::Const(ConstValue::Str(",".to_string())),
+                                            builtin::STR,
+                                            expr.span,
+                                        )],
+                                    },
+                                    expr.span,
+                                );
+                                join.type_id = Some(builtin::STR);
+                                join
+                            }
+                            _ => {
+                                let mut cast = HirExpr::new(
+                                    HirExprKind::Cast {
+                                        value: Box::new(val),
+                                        to_type: builtin::STR,
+                                    },
+                                    expr.span,
+                                );
+                                cast.type_id = Some(builtin::STR);
+                                cast
+                            }
+                        };
+                        (key, val)
+                    })
+                    .collect();
+                let val_type = lowered
+                    .iter()
+                    .map(|(_, v)| v.clone())
+                    .collect::<Vec<_>>();
+                let map_type = registry.register_map(
+                    builtin::STR,
+                    self.common_array_elem_type(&val_type, registry),
+                );
+                self.object_literal_counter += 1;
+                let map_name = format!("__obj{}", self.object_literal_counter);
+                let span = expr.span;
+                let mut seq: u32 = 0;
+                let synth = |seq: &mut u32| {
+                    let start = span.start.saturating_add(*seq);
+                    *seq += 1;
+                    doo_core::Span {
+                        start,
+                        end: start.saturating_add(1),
+                    }
+                };
+                let new_call_span = synth(&mut seq);
+                let new_call = HirExpr::new(
+                    HirExprKind::MethodCall {
+                        receiver: Box::new(HirExpr::new(
+                            HirExprKind::Local {
+                                name: doo_core::constants::STD_MAP_TYPE.to_string(),
+                            },
+                            new_call_span,
+                        )),
+                        method: "new".to_string(),
+                        args: Vec::new(),
+                    },
+                    new_call_span,
+                );
+                let let_span = synth(&mut seq);
+                let mut stmts = vec![HirStmt::new(
+                    HirStmtKind::Let {
+                        name: map_name.clone(),
+                        type_id: Some(map_type),
+                        value: new_call,
+                        mutable: true,
+                        ownership: crate::Ownership::Owned,
+                    },
+                    let_span,
+                )];
+                for (k, v) in lowered {
+                    let set_span = synth(&mut seq);
+                    stmts.push(HirStmt::new(
+                        HirStmtKind::Expr(HirExpr::new(
+                            HirExprKind::MethodCall {
+                                receiver: Box::new(HirExpr::new(
+                                    HirExprKind::Local {
+                                        name: map_name.clone(),
+                                    },
+                                    set_span,
+                                )),
+                                method: "set".to_string(),
+                                args: vec![k, v],
+                            },
+                            set_span,
+                        )),
+                        set_span,
+                    ));
+                }
+                let tail_span = synth(&mut seq);
+                let tail = HirExpr::new(HirExprKind::Local { name: map_name }, tail_span);
+                let mut out = HirExpr::new(
+                    HirExprKind::Block {
+                        stmts,
+                        expr: Some(Box::new(tail)),
+                    },
+                    span,
+                );
+                out.type_id = Some(map_type);
+                return out;
             }
 
             ExprKind::EnumVariant {
@@ -819,6 +1086,14 @@ impl Lower {
         }
 
         match &mut out.kind {
+            HirExprKind::Struct { name, .. } => {
+                // A struct literal's type: its own name — downstream
+                // ownership glue (coalesce fallback drops, method
+                // dispatch) reads the expression's type.
+                if let Some(tid) = registry.lookup(name) {
+                    out.type_id = Some(tid);
+                }
+            }
             HirExprKind::Array(elements) => {
                 // Get element type, handling Spread elements specially
                 let elem_type = self.common_array_elem_type(elements, registry);

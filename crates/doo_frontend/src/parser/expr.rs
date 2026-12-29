@@ -266,6 +266,11 @@ impl Parser {
                     span.merge(span_end),
                 ))
             }
+            TokenKind::Fn => Err(CompilerError::new(
+                ErrorCode::InvalidExpression,
+                "fn definitions are items, not expressions — write a closure as `(params) -> Ret => expr`",
+                span,
+            )),
             _ => Err(CompilerError::new(
                 ErrorCode::InvalidExpression,
                 format!(

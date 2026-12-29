@@ -93,6 +93,8 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                 | MirInstrKind::StructCreate { .. }
                 | MirInstrKind::FieldGet { .. }
                 | MirInstrKind::FieldSet { .. }
+                | MirInstrKind::WrapSome { .. }
+                | MirInstrKind::WrapNone { .. }
         )
     }
 
@@ -102,6 +104,67 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
         instr: &MirInstr,
     ) -> Option<BasicValueEnum<'ctx>> {
         match &instr.kind {
+            // Some(x): the tagged Option pair {tag: 1, payload: x}.
+            // Some(0) is Some — the tag decides, never the payload.
+            MirInstrKind::WrapSome {
+                dest,
+                value,
+                inner_type,
+            } => {
+                let val = operand_to_value(ctx, value)?;
+                // The payload is the inner type's VALUE representation
+                // (Bool is i1) — the same shape every consumer loads,
+                // regardless of how the operand was produced (a
+                // Ptr.Read of a Bool yields its wider memory form).
+                let payload_ty = inner_type
+                    .map(|t| ctx.get_llvm_type(t))
+                    .unwrap_or_else(|| val.get_type());
+                // Box BEFORE the representation coercion: struct and
+                // collection payloads arrive as pointers to slots
+                // (possibly a clone living in a callee's frame alloca),
+                // and coerce_payload would turn the pointer into a
+                // bare word — after which box_escaping_payload can no
+                // longer recognize (and heap-box) the escaping slot.
+                let val = box_escaping_payload(ctx, val, *inner_type);
+                let val = coerce_payload(ctx, val, payload_ty);
+                let pair_ty = ctx.context.struct_type(
+                    &[ctx.context.i64_type().into(), payload_ty.into()],
+                    false,
+                );
+                let mut pair = pair_ty.get_undef();
+                if let Ok(p) = ctx.builder.build_insert_value(
+                    pair,
+                    ctx.context.i64_type().const_int(1, false),
+                    0,
+                    "some_tag",
+                ) {
+                    pair = p.into_struct_value();
+                }
+                if let Ok(p) = ctx.builder.build_insert_value(pair, val, 1, "some_val") {
+                    pair = p.into_struct_value();
+                }
+                let result: BasicValueEnum<'ctx> = pair.into();
+                ctx.set_temp(&resolve(*dest), result);
+                Some(result)
+            }
+
+            // None: {tag: 0, zeroed payload of the inner type}.
+            MirInstrKind::WrapNone {
+                dest,
+                inner_type,
+            } => {
+                let payload_ty = inner_type
+                    .map(|t| ctx.get_llvm_type(t))
+                    .unwrap_or_else(|| ctx.context.i64_type().into());
+                let pair_ty = ctx.context.struct_type(
+                    &[ctx.context.i64_type().into(), payload_ty.into()],
+                    false,
+                );
+                let result: BasicValueEnum<'ctx> = pair_ty.const_zero().into();
+                ctx.set_temp(&resolve(*dest), result);
+                Some(result)
+            }
+
             MirInstrKind::TupleCreate { dest, elements } => {
                 let types: Vec<_> = elements.iter().map(|_| ctx.i64_type().into()).collect();
                 let tuple_type = ctx.context.struct_type(&types, false);
@@ -324,211 +387,6 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                 struct_name,
                 fields,
             } => {
-                // For anonymous object literals (__anon), create a HashMap via FFI
-                // instead of a raw struct. This ensures proper interop with FFI functions
-                // that expect HashMap<String, String> (e.g., cors/ratelimit config).
-                // This is the single source of truth for object-literal-to-map conversion.
-                if ffi_names::is_object_lit(&resolve(*struct_name)) {
-                    let ptr_type = ctx.ptr_type();
-                    let i64_type = ctx.context.i64_type();
-
-                    // Get or declare doo_map_new, doo_map_set, doo_map_set_str_array
-                    let map_new_fn = ctx.module.get_function("doo_map_new").unwrap_or_else(|| {
-                        let fn_ty = ptr_type.fn_type(&[], false);
-                        ctx.module.add_function("doo_map_new", fn_ty, None)
-                    });
-                    let map_set_fn = ctx.module.get_function("doo_map_set").unwrap_or_else(|| {
-                        let void_ty = ctx.context.void_type();
-                        let fn_ty = void_ty
-                            .fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
-                        ctx.module.add_function("doo_map_set", fn_ty, None)
-                    });
-                    let map_set_arr_fn = ctx
-                        .module
-                        .get_function("doo_map_set_str_array")
-                        .unwrap_or_else(|| {
-                            let void_ty = ctx.context.void_type();
-                            let fn_ty = void_ty.fn_type(
-                                &[ptr_type.into(), ptr_type.into(), ptr_type.into()],
-                                false,
-                            );
-                            ctx.module
-                                .add_function("doo_map_set_str_array", fn_ty, None)
-                        });
-
-                    // Get or declare sprintf for int/bool to string conversion
-                    let sprintf_fn =
-                        ctx.module
-                            .get_function(ffi_names::SPRINTF)
-                            .unwrap_or_else(|| {
-                                let i32_type = ctx.i32_type();
-                                let fn_ty =
-                                    i32_type.fn_type(&[ptr_type.into(), ptr_type.into()], true);
-                                ctx.module.add_function(ffi_names::SPRINTF, fn_ty, None)
-                            });
-
-                    // Create the map
-                    let map_ptr = ctx
-                        .builder
-                        .build_call(map_new_fn, &[], "map_new")
-                        .ok()?
-                        .try_as_basic_value()
-                        .basic()?
-                        .into_pointer_value();
-
-                    // Insert each field into the map
-                    for (field_name, value) in fields.iter() {
-                        let key_str = ctx.const_string(&resolve(*field_name));
-
-                        // Determine if this value is an array (tracked by array_element_types)
-                        let is_array = match value {
-                            MirOperand::Temp(name) => {
-                                ctx.array_element_types.contains_key(&resolve(*name))
-                            }
-                            MirOperand::Local(name) => {
-                                ctx.array_element_types.contains_key(&resolve(*name))
-                            }
-                            _ => false,
-                        };
-
-                        if is_array {
-                            // Array value: use doo_map_set_str_array which reads the Doo array
-                            // and joins elements with commas
-                            if let Some(val) = operand_to_value(ctx, value) {
-                                ctx.builder
-                                    .build_call(
-                                        map_set_arr_fn,
-                                        &[map_ptr.into(), key_str.into(), val.into()],
-                                        "",
-                                    )
-                                    .ok();
-                            }
-                        } else if let MirOperand::Const(doo_mir::MirConst::Bool(b)) = value {
-                            // Bool value: convert to "true"/"false" string
-                            let bool_str = if *b { "true" } else { "false" };
-                            let val_str = ctx.const_string(bool_str);
-                            ctx.builder
-                                .build_call(
-                                    map_set_fn,
-                                    &[map_ptr.into(), key_str.into(), val_str.into()],
-                                    "",
-                                )
-                                .ok();
-                        } else if let MirOperand::Const(doo_mir::MirConst::Int(n)) = value {
-                            // Int value: convert to string
-                            let i8_type = ctx.context.i8_type();
-                            let buffer = ctx
-                                .builder
-                                .build_array_alloca(
-                                    i8_type,
-                                    i64_type.const_int(24, false),
-                                    "int_buf",
-                                )
-                                .unwrap();
-                            let fmt = ctx.const_string("%lld");
-                            ctx.builder
-                                .build_call(
-                                    sprintf_fn,
-                                    &[
-                                        buffer.into(),
-                                        fmt.into(),
-                                        i64_type.const_int(*n as u64, false).into(),
-                                    ],
-                                    "",
-                                )
-                                .ok();
-                            ctx.builder
-                                .build_call(
-                                    map_set_fn,
-                                    &[map_ptr.into(), key_str.into(), buffer.into()],
-                                    "",
-                                )
-                                .ok();
-                        } else if let MirOperand::Const(doo_mir::MirConst::Str(s)) = value {
-                            // String constant: pass directly
-                            let val_str = ctx.const_string(s);
-                            ctx.builder
-                                .build_call(
-                                    map_set_fn,
-                                    &[map_ptr.into(), key_str.into(), val_str.into()],
-                                    "",
-                                )
-                                .ok();
-                        } else {
-                            // Other values (runtime temps): resolve and convert
-                            if let Some(val) = operand_to_value(ctx, value) {
-                                if val.is_pointer_value() {
-                                    // Pointer value (could be string) — pass as string
-                                    ctx.builder
-                                        .build_call(
-                                            map_set_fn,
-                                            &[map_ptr.into(), key_str.into(), val.into()],
-                                            "",
-                                        )
-                                        .ok();
-                                } else if val.is_int_value() {
-                                    // Runtime int value: sprintf to string
-                                    let i8_type = ctx.context.i8_type();
-                                    let buffer = ctx
-                                        .builder
-                                        .build_array_alloca(
-                                            i8_type,
-                                            i64_type.const_int(24, false),
-                                            "int_buf",
-                                        )
-                                        .unwrap();
-                                    let fmt = ctx.const_string("%lld");
-                                    ctx.builder
-                                        .build_call(
-                                            sprintf_fn,
-                                            &[buffer.into(), fmt.into(), val.into()],
-                                            "",
-                                        )
-                                        .ok();
-                                    ctx.builder
-                                        .build_call(
-                                            map_set_fn,
-                                            &[map_ptr.into(), key_str.into(), buffer.into()],
-                                            "",
-                                        )
-                                        .ok();
-                                } else {
-                                    // Float or other: convert via doo_format_float (ryu)
-                                    let ptr_type = ctx
-                                        .context
-                                        .i8_type()
-                                        .ptr_type(inkwell::AddressSpace::default());
-                                    let f64_type = ctx.f64_type();
-                                    let format_fn = ctx
-                                        .module
-                                        .get_function("doo_format_float")
-                                        .unwrap_or_else(|| {
-                                            let fn_ty = ptr_type.fn_type(&[f64_type.into()], false);
-                                            ctx.module.add_function("doo_format_float", fn_ty, None)
-                                        });
-                                    let str_ptr = ctx
-                                        .builder
-                                        .build_call(format_fn, &[val.into()], "fmt_float")
-                                        .ok()
-                                        .and_then(|v| v.try_as_basic_value().basic());
-                                    if let Some(str_ptr) = str_ptr {
-                                        ctx.builder
-                                            .build_call(
-                                                map_set_fn,
-                                                &[map_ptr.into(), key_str.into(), str_ptr.into()],
-                                                "",
-                                            )
-                                            .ok();
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    ctx.set_temp(&resolve(*dest), map_ptr.into());
-                    return Some(map_ptr.into());
-                }
-
                 // Named struct: normal struct creation path
                 // Collect field names in order for metadata
                 let dest_str = resolve(*dest);
@@ -538,6 +396,12 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
 
                 // Register struct metadata for field lookups (in declaration order)
                 ctx.register_struct_metadata(&sname, field_names);
+                // Bridge the MIR-side type to codegen's variable table:
+                // downstream ownership glue (the coalesce fallback
+                // drop) reads temp types through get_variable_type.
+                if let Some(tid) = ctx.type_registry.lookup(&sname) {
+                    ctx.set_variable_type(&dest_str, tid);
+                }
 
                 // Build LLVM struct type with correct field types from type registry.
                 // P06 field reordering is handled inside get_struct_type() — all callers
@@ -993,5 +857,122 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
 
             _ => None,
         }
+    }
+}
+
+
+/// Convert an operand to the Option payload's canonical LLVM shape.
+/// Ptr.Read yields memory representations (Bool as i8); the pair
+/// stores the value representation (Bool as i1), the shape every
+/// consumer (coalesce, drop, print) loads.
+
+/// A struct/collection Option payload arrives as a pointer to a stack
+/// slot inside the producing function; once the pair escapes (a return
+/// value, a long-lived binding), that slot is dead. Copy the value
+/// into a heap box and store the box pointer — Str payloads are heap
+/// pointers already and scalars are inline, so only aggregates box.
+fn box_escaping_payload<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    val: BasicValueEnum<'ctx>,
+    inner_type: Option<doo_core::types::TypeId>,
+) -> BasicValueEnum<'ctx> {
+    use doo_core::types::TypeKind;
+    let Some(tid) = inner_type else {
+        return val;
+    };
+    let boxed_kind = matches!(
+        ctx.get_type_kind(tid),
+        Some(TypeKind::Struct { .. }) | Some(TypeKind::Array { .. }) | Some(TypeKind::Map { .. })
+    );
+    if !boxed_kind || !val.is_pointer_value() {
+        return val;
+    }
+    let mem_ty = ctx.get_llvm_memory_type(tid);
+    let size: Option<inkwell::values::IntValue<'ctx>> = match &mem_ty {
+        inkwell::types::BasicTypeEnum::StructType(st) => st.size_of(),
+        inkwell::types::BasicTypeEnum::ArrayType(at) => at.size_of(),
+        inkwell::types::BasicTypeEnum::IntType(it) => Some(it.size_of()),
+        inkwell::types::BasicTypeEnum::FloatType(_) => Some(ctx.context.i64_type().size_of()),
+        inkwell::types::BasicTypeEnum::PointerType(pt) => Some(pt.size_of()),
+        inkwell::types::BasicTypeEnum::VectorType(vt) => vt.size_of(),
+        _ => None,
+    };
+    let Some(size) = size else {
+        return val;
+    };
+    let malloc_fn = ctx
+        .module
+        .get_function(doo_core::constants::ffi_names::MALLOC)
+        .unwrap_or_else(|| {
+            let ptr_ty = ctx.ptr_type();
+            let i64_ty = ctx.i64_type();
+            let fn_ty = ptr_ty.fn_type(&[i64_ty.into()], false);
+            ctx.module
+                .add_function(doo_core::constants::ffi_names::MALLOC, fn_ty, None)
+        });
+    let Ok(boxed) = ctx
+        .builder
+        .build_call(malloc_fn, &[size.into()], "opt_payload_box")
+    else {
+        return val;
+    };
+    let Some(boxed) = boxed.try_as_basic_value().basic() else {
+        return val;
+    };
+    // Copy the slot's aggregate into the box.
+    let src_slot = val.into_pointer_value();
+    let Ok(loaded) = ctx.builder.build_load(mem_ty, src_slot, "opt_box_src") else {
+        return val;
+    };
+    if ctx.builder.build_store(boxed.into_pointer_value(), loaded).is_err() {
+        return val;
+    }
+    boxed
+}
+
+fn coerce_payload<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    val: BasicValueEnum<'ctx>,
+    payload_ty: inkwell::types::BasicTypeEnum<'ctx>,
+) -> BasicValueEnum<'ctx> {
+    use inkwell::IntPredicate;
+    if val.get_type() == payload_ty {
+        return val;
+    }
+    match (&payload_ty, &val) {
+        (inkwell::types::BasicTypeEnum::IntType(pt), v) if v.is_int_value() => {
+            let iv = v.into_int_value();
+            if pt.get_bit_width() == 1 {
+                // Any nonzero word is true.
+                let zero = iv.get_type().const_zero();
+                if let Ok(b) = ctx.builder.build_int_compare(IntPredicate::NE, iv, zero, "to_bool") {
+                    return b.into();
+                }
+            } else if iv.get_type().get_bit_width() < pt.get_bit_width() {
+                if let Ok(e) = ctx.builder.build_int_z_extend(iv, *pt, "to_wide") {
+                    return e.into();
+                }
+            } else if let Ok(t) = ctx.builder.build_int_truncate(iv, *pt, "to_narrow") {
+                return t.into();
+            }
+            val
+        }
+        (inkwell::types::BasicTypeEnum::IntType(pt), v) if v.is_pointer_value() => {
+            // A raw word arrived as a pointer (e.g. Str behind an Int
+            // payload view): recover the integer form.
+            let it = *pt;
+            if let Ok(p) = ctx.builder.build_ptr_to_int(v.into_pointer_value(), it, "ptr_word") {
+                return p.into();
+            }
+            val
+        }
+        (inkwell::types::BasicTypeEnum::PointerType(_), v) if v.is_int_value() => {
+            let ptr_ty = ctx.ptr_type();
+            if let Ok(p) = ctx.builder.build_int_to_ptr(v.into_int_value(), ptr_ty, "word_ptr") {
+                return p.into();
+            }
+            val
+        }
+        _ => val,
     }
 }

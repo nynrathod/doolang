@@ -48,11 +48,38 @@ impl<'ctx> InstructionHandler<'ctx> for CastHandler {
                             .map_or(false, |k| matches!(k, TypeKind::Str))
                     });
 
+                    // A Bool formats as true/false whatever its
+                    // register width — a value produced through a
+                    // widened store (Ptr.Read's memory form is i8)
+                    // still prints like every other Bool.
+                    let is_bool = source_type.map_or(false, |tid| {
+                        ctx.get_type_kind(tid)
+                            .map_or(false, |k| matches!(k, TypeKind::Bool))
+                    }) || (source_val.is_int_value()
+                        && source_val
+                            .into_int_value()
+                            .get_type()
+                            .get_bit_width()
+                            == 1);
+
                     if is_str {
                         // String pointer → pass through directly
                         Some(source_val)
+                    } else if is_bool && source_val.is_int_value() {
+                        let b = source_val.into_int_value();
+                        let zero = b.get_type().const_zero();
+                        let as_bool = ctx
+                            .builder
+                            .build_int_compare(
+                                inkwell::IntPredicate::NE,
+                                b,
+                                zero,
+                                "cast_bool",
+                            )
+                            .ok()?;
+                        emit_string_from_value(ctx, as_bool.into())
                     } else if source_val.is_int_value() {
-                        // Int/Bool → convert to string
+                        // Int → convert to string
                         emit_string_from_value(ctx, source_val)
                     } else if source_val.is_float_value() {
                         // Float → convert to string

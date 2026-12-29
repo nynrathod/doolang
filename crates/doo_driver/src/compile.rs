@@ -169,7 +169,7 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
         .map_err(|e| format!("Failed to read {}: {}", input_path.display(), e))?;
 
     let source = format!(
-        "import std::Core\nimport std::Array\nimport std::Ptr\nimport std::Mem\n{}",
+        "import std::Core\nimport std::Array\nimport std::Ptr\nimport std::Mem\nimport std::Map\nimport std::Hash\n{}",
         source
     );
 
@@ -439,6 +439,16 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     {
         let mut mono = doo_hir::Monomorphizer::new(&mut session.type_registry);
         mono.monomorphize(&mut hir);
+        // Eq+Hash bound violations (map key types without the hash
+        // protocol): fail the compile with the actionable message —
+        // never emit a binary with unhashable keys.
+        let key_errs = mono.key_errors();
+        if !key_errs.is_empty() {
+            return Err(format!(
+                "Eq+Hash requirements not met (map key types):\n  {}",
+                key_errs.join("\n  ")
+            ));
+        }
     }
 
     // Phase 4.55: Destructor surface. Methods carry the mangled
@@ -1966,7 +1976,8 @@ mod tests {
 
     #[test]
     fn test_ownership_analyzer_new() {
-        let _analyzer = OwnershipAnalyzer::new();
+        let registry = TypeRegistry::new();
+        let _analyzer = doo_analysis::ownership::ThirOwnershipAnalyzer::new(&registry);
         // Should not panic
     }
 
@@ -1978,7 +1989,8 @@ mod tests {
 
     #[test]
     fn test_drop_inserter_new() {
-        let _inserter = DropInserter::new();
+        let registry = TypeRegistry::new();
+        let _inserter = DropInserter::new(&registry);
         // Should not panic
     }
 
@@ -2013,12 +2025,18 @@ mod tests {
     #[test]
     fn test_ownership_analyzer_empty_program() {
         let hir = empty_program();
-        let mut analyzer = OwnershipAnalyzer::new();
-        let result = analyzer.analyze(&hir);
-        assert!(
-            result.is_ok(),
-            "Ownership analyzer should pass on empty program"
-        );
+        let registry = TypeRegistry::new();
+        let mut lowerer = doo_thir::ThirLoweringContext::new(&registry);
+        let thir = lowerer.lower_program(&hir);
+        let mut analyzer = doo_analysis::ownership::ThirOwnershipAnalyzer::new(&registry);
+        for item in &thir.items {
+            let doo_thir::ThirItem::Function(func) = item else {
+                continue;
+            };
+            analyzer.analyze_function(func);
+        }
+        // An empty program analyzes without errors.
+        assert!(analyzer.take_errors().is_empty());
     }
 
     #[test]
@@ -2034,9 +2052,17 @@ mod tests {
 
     #[test]
     fn test_drop_inserter_empty_program() {
-        let mut hir = empty_program();
-        let mut inserter = DropInserter::new();
-        inserter.insert_drops_program(&mut hir);
+        let hir = empty_program();
+        let registry = TypeRegistry::new();
+        let mut lowerer = doo_thir::ThirLoweringContext::new(&registry);
+        let thir = lowerer.lower_program(&hir);
+        let ownership = doo_analysis::ownership::ThirOwnershipResults::new();
+        let mut inserter = doo_analysis::ownership::drop_insertion::ThirDropInserter::new(&registry, &ownership);
+        for item in &thir.items {
+            if let doo_thir::ThirItem::Function(f) = item {
+                inserter.insert_drops(&mut f.clone());
+            }
+        }
         // Should not panic
     }
 
@@ -2179,9 +2205,15 @@ mod tests {
             "Type checker should pass"
         );
 
-        let mut ownership_analyzer = OwnershipAnalyzer::new();
+        let mut ownership_analyzer =
+            doo_analysis::ownership::ThirOwnershipAnalyzer::new(registry.as_ref());
+        for item in &thir.items {
+            if let doo_thir::ThirItem::Function(f) = item {
+                ownership_analyzer.analyze_function(f);
+            }
+        }
         assert!(
-            ownership_analyzer.analyze(&hir).is_ok(),
+            ownership_analyzer.take_errors().is_empty(),
             "Ownership analyzer should pass"
         );
 
@@ -2253,15 +2285,21 @@ mod tests {
         let mut type_checker = TypeChecker::new(registry.as_ref());
         assert!(type_checker.check_program(&thir).is_ok());
 
-        let mut ownership_analyzer = OwnershipAnalyzer::new();
-        assert!(ownership_analyzer.analyze(&hir).is_ok());
+        let mut ownership_analyzer =
+            doo_analysis::ownership::ThirOwnershipAnalyzer::new(registry.as_ref());
+        for item in &thir.items {
+            if let doo_thir::ThirItem::Function(f) = item {
+                ownership_analyzer.analyze_function(f);
+            }
+        }
+        assert!(ownership_analyzer.take_errors().is_empty());
 
         let mut borrow_checker = BorrowChecker::new();
         assert!(borrow_checker.check(&hir).is_ok());
 
         // Drop insertion should work
         let mut hir_mut = hir.clone();
-        let mut drop_inserter = DropInserter::new();
+        let mut drop_inserter = DropInserter::new(registry.as_ref());
         drop_inserter.insert_drops_program(&mut hir_mut);
     }
 }

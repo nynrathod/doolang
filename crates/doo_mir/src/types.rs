@@ -484,39 +484,22 @@ pub enum MirInstrKind {
         operand: MirOperand,
     },
 
-    /// Create map
-    MapCreate {
+    // ========================================================================
+    // Option (tagged {tag: i64, payload: T})
+    // ========================================================================
+    /// Wrap a value as Some — the tagged Option payload constructor.
+    /// Lowered from the reserved `Some(x)` call.
+    WrapSome {
         dest: Sym,
-        entries: Vec<(MirOperand, MirOperand)>,
-        key_type: TypeId,
-        val_type: TypeId,
-    },
-
-    /// Get map value
-    MapGet {
-        dest: Sym,
-        map: MirOperand,
-        key: MirOperand,
-        key_type: TypeId,
-        val_type: TypeId,
-    },
-
-    /// Set map value
-    MapSet {
-        map: MirOperand,
-        key: MirOperand,
         value: MirOperand,
-        key_type: TypeId,
-        val_type: TypeId,
+        inner_type: Option<TypeId>,
     },
 
-    /// Check if map contains key
-    MapHas {
+    /// The None constant — tag 0, zeroed payload of the inner type.
+    /// Lowered from the reserved `None` expression.
+    WrapNone {
         dest: Sym,
-        map: MirOperand,
-        key: MirOperand,
-        key_type: TypeId,
-        val_type: TypeId,
+        inner_type: Option<TypeId>,
     },
 
     // ========================================================================
@@ -825,14 +808,8 @@ impl MirInstr {
             MirInstrKind::BinaryOp { lhs, rhs, .. } => vec![lhs, rhs],
             MirInstrKind::UnaryOp { operand, .. } => vec![operand],
 
-            MirInstrKind::MapCreate { entries, .. } => {
-                entries.iter().flat_map(|(k, v)| vec![k, v]).collect()
-            }
-            MirInstrKind::MapGet { map, key, .. } => vec![map, key],
-            MirInstrKind::MapSet {
-                map, key, value, ..
-            } => vec![map, key, value],
-            MirInstrKind::MapHas { map, key, .. } => vec![map, key],
+            MirInstrKind::WrapSome { value, .. } => vec![value],
+            MirInstrKind::WrapNone { .. } => vec![],
             MirInstrKind::StructCreate { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
             MirInstrKind::FieldGet { object, .. } => vec![object],
             MirInstrKind::FieldSet { object, value, .. } => vec![object, value],
@@ -892,10 +869,8 @@ impl MirInstr {
             MirInstrKind::Assign { .. } => "Assign",
             MirInstrKind::BinaryOp { .. } => "BinaryOp",
             MirInstrKind::UnaryOp { .. } => "UnaryOp",
-            MirInstrKind::MapCreate { .. } => "MapCreate",
-            MirInstrKind::MapGet { .. } => "MapGet",
-            MirInstrKind::MapSet { .. } => "MapSet",
-            MirInstrKind::MapHas { .. } => "MapHas",
+            MirInstrKind::WrapSome { .. } => "WrapSome",
+            MirInstrKind::WrapNone { .. } => "WrapNone",
             MirInstrKind::StructCreate { .. } => "StructCreate",
             MirInstrKind::FieldGet { .. } => "FieldGet",
             MirInstrKind::FieldSet { .. } => "FieldSet",
@@ -941,9 +916,8 @@ impl MirInstr {
             | MirInstrKind::Assign { dest, .. }
             | MirInstrKind::BinaryOp { dest, .. }
             | MirInstrKind::UnaryOp { dest, .. }
-            | MirInstrKind::MapCreate { dest, .. }
-            | MirInstrKind::MapGet { dest, .. }
-            | MirInstrKind::MapHas { dest, .. }
+            | MirInstrKind::WrapSome { dest, .. }
+            | MirInstrKind::WrapNone { dest, .. }
             | MirInstrKind::StructCreate { dest, .. }
             | MirInstrKind::FieldGet { dest, .. }
             | MirInstrKind::EnumCreate { dest, .. }
@@ -1197,10 +1171,8 @@ mod tests {
             "Assign",
             "BinaryOp",
             "UnaryOp",
-            "MapCreate",
-            "MapGet",
-            "MapSet",
-            "MapHas",
+            "WrapSome",
+            "WrapNone",
             "StructCreate",
             "FieldGet",
             "FieldSet",

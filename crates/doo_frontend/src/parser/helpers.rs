@@ -135,6 +135,16 @@ impl Parser {
             return BraceType::Map;
         }
 
+        // Negative numeric key `{ -1: v }` / `{ -0.5: v }` → Map
+        // (a block statement never starts with a numeric literal).
+        if self.check(TokenKind::Minus) {
+            let next = self.tokens.get(self.pos + 1).map(|t| t.kind.clone());
+            if matches!(next, Some(TokenKind::Integer) | Some(TokenKind::Float)) {
+                self.pos = saved_pos;
+                return BraceType::Map;
+            }
+        }
+
         // Identifier - could be Object or Block
         if self.check(TokenKind::Ident) {
             let ident_text = self.current().text.clone();

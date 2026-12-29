@@ -46,6 +46,33 @@ fn std_array_family_element(tid: TypeId, registry: &TypeRegistry) -> Option<Opti
     }
 }
 
+/// Key and value types of a std Map family member: the builtin
+/// `{K: V}` kind or a specialization of the Map generic struct
+/// (Map__Int_Str). Non-members return Option::None at the outer
+/// level. `None` inner means "the generic, element type unknown".
+fn std_map_family_args(
+    tid: TypeId,
+    registry: &TypeRegistry,
+) -> Option<Option<(TypeId, TypeId)>> {
+    let info = registry.get(tid)?;
+    match &info.kind {
+        TypeKind::Map { key, value } => Some(Some((*key, *value))),
+        TypeKind::Struct { def } => {
+            if let Some((origin, args)) = registry.struct_type_args(tid) {
+                if origin == doo_core::constants::STD_MAP_TYPE && args.len() == 2 {
+                    return Some(Some((args[0], args[1])));
+                }
+                return None;
+            }
+            if def.name.resolve() == doo_core::constants::STD_MAP_TYPE {
+                return Some(None);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Check if two types are compatible.
 ///
 /// Same primitive → compatible. Same named type → compatible.
@@ -105,6 +132,29 @@ pub fn types_compatible(a: TypeId, b: TypeId, registry: &TypeRegistry) -> bool {
     // generic Array struct (static constructors), and its
     // specializations (Array__Int). Monomorphization bridges them
     // for inference; compatibility bridges them here.
+    // The std Map collection appears as the builtin {K: V} kind and
+    // as Map<K, V> specializations (Map.new() returns, method-return
+    // bindings). One type, one compatibility bridge.
+    if let (Some(args_a), Some(args_b)) = (
+        std_map_family_args(a, registry),
+        std_map_family_args(b, registry),
+    ) {
+        let is_typeparam = |t: TypeId| {
+            registry
+                .get(t)
+                .map(|i| matches!(i.kind, TypeKind::TypeParam { .. }))
+                .unwrap_or(false)
+        };
+        return match (args_a, args_b) {
+            (Some((ka, va)), Some((kb, vb))) => {
+                // Deferred (type-param) components are polymorphic.
+                (is_typeparam(ka) || is_typeparam(kb) || types_compatible(ka, kb, registry))
+                    && (is_typeparam(va) || is_typeparam(vb) || types_compatible(va, vb, registry))
+            }
+            // The unspecialized generic side accepts any args.
+            _ => true,
+        };
+    }
     if let (Some(elem_a), Some(elem_b)) = (
         std_array_family_element(a, registry),
         std_array_family_element(b, registry),

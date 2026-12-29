@@ -356,7 +356,14 @@ impl TypeRegistry {
         self.register(&name, TypeKind::Function { sig })
     }
 
-    /// Register an optional type `T?`.
+    /// Find the TypeId of Optional<inner> WITHOUT registering one.
+    /// Returns None when no such optional exists yet.
+    pub fn lookup_optional(&self, inner: TypeId) -> Option<TypeId> {
+        let name = format!("{}?", self.display_name(inner));
+        self.lookup(&name)
+    }
+
+
     pub fn register_optional(&mut self, inner: TypeId) -> TypeId {
         let name = format!("{}?", self.display_name(inner));
         self.register(&name, TypeKind::Optional { inner })

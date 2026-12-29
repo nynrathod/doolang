@@ -311,6 +311,19 @@ impl<'ctx> CodegenContext<'ctx> {
     }
 
     pub fn get_llvm_type(&self, type_id: TypeId) -> BasicTypeEnum<'ctx> {
+        // Option<T> is a TAGGED pair {tag: Int, payload: T} — a
+        // first-class aggregate. Some(0) is distinct from None: the
+        // tag field decides, never the payload word. (The old raw-word
+        // representation conflated Some(0) with None.)
+        if let Some(info) = self.type_registry.get(type_id) {
+            if let TypeKind::Optional { inner } = &info.kind {
+                let payload = self.get_llvm_type(*inner);
+                return self
+                    .context
+                    .struct_type(&[self.context.i64_type().into(), payload.into()], false)
+                    .into();
+            }
+        }
         if let Some(ty) = self.type_cache.get(&type_id) {
             *ty
         } else if type_id == builtin::INT {
@@ -337,6 +350,7 @@ impl<'ctx> CodegenContext<'ctx> {
                         info.kind,
                         TypeKind::Struct { .. }
                             | TypeKind::Array { .. }
+                            | TypeKind::Map { .. }
                             | TypeKind::Function { .. }
                     )
                 })
@@ -364,7 +378,7 @@ impl<'ctx> CodegenContext<'ctx> {
             .map(|info| {
                 matches!(
                     info.kind,
-                    TypeKind::Struct { .. } | TypeKind::Array { .. }
+                    TypeKind::Struct { .. } | TypeKind::Array { .. } | TypeKind::Map { .. }
                 )
             })
             .unwrap_or(false)

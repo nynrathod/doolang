@@ -48,7 +48,13 @@ impl<'ctx> InstructionHandler<'ctx> for ArithmeticHandler {
                 }
                 let rhs_val = rhs_val?;
 
-                let result = emit_binop(ctx, *op, lhs_val, rhs_val);
+                let result = if *op == BinaryOp::NullCoalesce {
+                    // NullCoalesce needs the operand's static type to
+                    // recognize a tagged Option pair behind a pointer.
+                    emit_null_coalesce(ctx, lhs, lhs_val, rhs_val, rhs)
+                } else {
+                    emit_binop(ctx, *op, lhs_val, rhs_val, Some(lhs), Some(rhs))
+                };
                 if result.is_none()
                     && std::env::var(doo_core::constants::env_vars::DOO_DEBUG).is_ok()
                 {
@@ -118,183 +124,9 @@ fn emit_binop<'ctx>(
     op: BinaryOp,
     lhs: BasicValueEnum<'ctx>,
     rhs: BasicValueEnum<'ctx>,
-) -> Option<BasicValueEnum<'ctx>> {
-    // Handle nil coalescing: a ?? b
-    // If a is nil (null pointer or zero), return b; otherwise return a.
-    if op == BinaryOp::NullCoalesce {
-        // Same type: use select for efficiency
-        if lhs.get_type() == rhs.get_type() {
-            let is_nil = if lhs.is_pointer_value() {
-                let ptr = lhs.into_pointer_value();
-                let is_null = ctx.builder.build_is_null(ptr, "coalesce_nullptr").ok()?;
-                // Also check for boxed nil: pointer may be valid but point to i64 0
-                let loaded = ctx
-                    .builder
-                    .build_load(ctx.i64_type(), ptr, "coalesce_load_chk")
-                    .ok()?;
-                let is_boxed_nil = ctx
-                    .builder
-                    .build_int_compare(
-                        IntPredicate::EQ,
-                        loaded.into_int_value(),
-                        ctx.i64_type().const_zero(),
-                        "coalesce_boxed_nil",
-                    )
-                    .ok()?;
-                ctx.builder
-                    .build_or(is_null, is_boxed_nil, "coalesce_is_nil")
-                    .ok()?
-            } else if lhs.is_int_value() {
-                let lhs_int = lhs.into_int_value();
-                let zero = lhs_int.get_type().const_zero();
-                ctx.builder
-                    .build_int_compare(IntPredicate::EQ, lhs_int, zero, "coalesce_nil")
-                    .ok()?
-            } else if lhs.is_struct_value() {
-                let lhs_struct = lhs.into_struct_value();
-                let first = ctx
-                    .builder
-                    .build_extract_value(lhs_struct, 0, "coalesce_tag")
-                    .ok()?;
-                if first.is_int_value() {
-                    let tag = first.into_int_value();
-                    let zero = tag.get_type().const_zero();
-                    ctx.builder
-                        .build_int_compare(IntPredicate::EQ, tag, zero, "coalesce_nil")
-                        .ok()?
-                } else {
-                    return Some(lhs); // can't determine nil-ness
-                }
-            } else {
-                return Some(lhs); // unknown type
-            };
-            return Some(
-                ctx.builder
-                    .build_select(is_nil, rhs, lhs, "coalesce_result")
-                    .ok()?,
-            );
-        }
-
-        // Type mismatch: need branching with phi.
-        // Determine nil-ness of lhs.
-        let is_nil = if lhs.is_pointer_value() {
-            let ptr = lhs.into_pointer_value();
-            let is_null = ctx.builder.build_is_null(ptr, "coalesce_nullptr").ok()?;
-            // Also check for boxed nil: the pointer may be valid (heap-allocated)
-            // but point to an i64 0 (from `Ok nil` wrapping a raw nil constant).
-            // Load the first 8 bytes as i64; if zero, treat as nil.
-            let loaded = ctx
-                .builder
-                .build_load(ctx.i64_type(), ptr, "coalesce_load_nullchk")
-                .ok()?;
-            let is_boxed_nil = ctx
-                .builder
-                .build_int_compare(
-                    IntPredicate::EQ,
-                    loaded.into_int_value(),
-                    ctx.i64_type().const_zero(),
-                    "coalesce_boxed_nil",
-                )
-                .ok()?;
-            ctx.builder
-                .build_or(is_null, is_boxed_nil, "coalesce_is_nil")
-                .ok()?
-        } else if lhs.is_int_value() {
-            let lhs_int = lhs.into_int_value();
-            let zero = lhs_int.get_type().const_zero();
-            ctx.builder
-                .build_int_compare(IntPredicate::EQ, lhs_int, zero, "coalesce_nil")
-                .ok()?
-        } else if lhs.is_struct_value() {
-            let lhs_struct = lhs.into_struct_value();
-            let first = ctx
-                .builder
-                .build_extract_value(lhs_struct, 0, "coalesce_tag")
-                .ok()?;
-            if first.is_int_value() {
-                let tag = first.into_int_value();
-                let zero = tag.get_type().const_zero();
-                ctx.builder
-                    .build_int_compare(IntPredicate::EQ, tag, zero, "coalesce_nil")
-                    .ok()?
-            } else {
-                return Some(lhs);
-            }
-        } else {
-            return Some(lhs);
-        };
-
-        let current_fn = ctx.current_function()?;
-        let then_bb = ctx.context.append_basic_block(current_fn, "coalesce_nil");
-        let else_bb = ctx.context.append_basic_block(current_fn, "coalesce_val");
-        let merge_bb = ctx.context.append_basic_block(current_fn, "coalesce_merge");
-
-        ctx.builder
-            .build_conditional_branch(is_nil, then_bb, else_bb)
-            .ok()?;
-
-        // Build a null value of the target type for phi compatibility
-        let null_of_rhs_type: BasicValueEnum<'ctx> = match rhs.get_type() {
-            inkwell::types::BasicTypeEnum::PointerType(pt) => pt.const_null().into(),
-            inkwell::types::BasicTypeEnum::IntType(it) => it.const_zero().into(),
-            inkwell::types::BasicTypeEnum::StructType(st) => st.const_zero().into(),
-            _ => rhs, // fallback
-        };
-
-        // Then block: lhs is nil, use rhs directly
-        ctx.builder.position_at_end(then_bb);
-        ctx.builder.build_unconditional_branch(merge_bb).ok()?;
-
-        // Else block: lhs is valid (non-nil) — convert to rhs type if needed
-        ctx.builder.position_at_end(else_bb);
-        let else_val = if lhs.get_type() == rhs.get_type() {
-            lhs
-        } else if lhs.is_pointer_value() && rhs.is_struct_value() {
-            // Load struct value from pointer to match struct value type
-            if let inkwell::types::BasicTypeEnum::StructType(st) = rhs.get_type() {
-                ctx.builder
-                    .build_load(st, lhs.into_pointer_value(), "coalesce_load")
-                    .ok()?
-            } else {
-                lhs
-            }
-        } else if lhs.is_struct_value() && rhs.is_pointer_value() {
-            // LHS is an Optional/Result struct — extract the payload pointer (field 1)
-            let lhs_struct = lhs.into_struct_value();
-            if let Ok(payload) = ctx
-                .builder
-                .build_extract_value(lhs_struct, 1, "coalesce_payload")
-            {
-                if payload.is_pointer_value() {
-                    payload
-                } else {
-                    // Fallback: alloca + store
-                    let alloca = ctx
-                        .builder
-                        .build_alloca(lhs_struct.get_type(), "coalesce_alloca")
-                        .ok()?;
-                    ctx.builder.build_store(alloca, lhs).ok()?;
-                    alloca.into()
-                }
-            } else {
-                lhs
-            }
-        } else {
-            // Types differ (e.g. nil i64 vs ptr) — this path unreachable at runtime,
-            // but LLVM needs a type-compatible value for the phi.
-            null_of_rhs_type
-        };
-        ctx.builder.build_unconditional_branch(merge_bb).ok()?;
-
-        // Merge block: phi uses rhs type (the dominant type)
-        ctx.builder.position_at_end(merge_bb);
-        let phi = ctx.builder.build_phi(rhs.get_type(), "coalesce_phi").ok()?;
-        phi.add_incoming(&[(&rhs, then_bb), (&else_val, else_bb)]);
-
-        return Some(phi.as_basic_value());
-    }
-
-    // Handle string concatenation
+    lhs_op: Option<&MirOperand>,
+    rhs_op: Option<&MirOperand>,
+) -> Option<BasicValueEnum<'ctx>> {    // Handle string concatenation
     // Case 1: Both operands are pointers (strings)
     if matches!(op, BinaryOp::Concat)
         || (matches!(op, BinaryOp::Add) && lhs.is_pointer_value() && rhs.is_pointer_value())
@@ -307,7 +139,7 @@ fn emit_binop<'ctx>(
         && lhs.is_pointer_value()
         && !rhs.is_pointer_value()
     {
-        let rhs_str = value_to_string(ctx, rhs)?;
+        let rhs_str = value_to_string_typed(ctx, rhs, rhs_op)?;
         return emit_string_concat(ctx, lhs, rhs_str);
     }
 
@@ -316,7 +148,7 @@ fn emit_binop<'ctx>(
         && !lhs.is_pointer_value()
         && rhs.is_pointer_value()
     {
-        let lhs_str = value_to_string(ctx, lhs)?;
+        let lhs_str = value_to_string_typed(ctx, lhs, lhs_op)?;
         return emit_string_concat(ctx, lhs_str, rhs);
     }
 
@@ -371,87 +203,62 @@ fn emit_binop<'ctx>(
         // Null-coerce both operands: LLVM infers nonnull+dereferenceable(1) on
         // strcmp args because it recognizes the function name. If either operand
         // is null (e.g., from a try-expression error path or uninitialized var),
-        // the nonnull annotation triggers UB-based miscompilation.
-        let safe_lhs = null_coerce_str(ctx, lhs_ptr);
-        let safe_rhs = null_coerce_str(ctx, rhs_ptr);
+        // coerce it to the empty string before the call.
+        let s1 = null_coerce_str(ctx, lhs_ptr);
+        let s2 = null_coerce_str(ctx, rhs_ptr);
 
-        // Call strcmp
-        let strcmp_result = ctx
+        let cmp_result = ctx
             .builder
-            .build_call(strcmp, &[safe_lhs.into(), safe_rhs.into()], "strcmp_result")
+            .build_call(strcmp, &[s1.into(), s2.into()], "strcmp_res")
             .ok()?
             .try_as_basic_value()
             .basic()?
             .into_int_value();
 
-        // strcmp returns 0 if equal
-        let result = if matches!(op, BinaryOp::Eq) {
-            ctx.builder
-                .build_int_compare(
-                    IntPredicate::EQ,
-                    strcmp_result,
-                    ctx.context.i32_type().const_zero(),
-                    "str_eq",
-                )
-                .ok()?
+        let zero = cmp_result.get_type().const_zero();
+        let predicate = if matches!(op, BinaryOp::Eq) {
+            IntPredicate::EQ
         } else {
-            ctx.builder
-                .build_int_compare(
-                    IntPredicate::NE,
-                    strcmp_result,
-                    ctx.context.i32_type().const_zero(),
-                    "str_ne",
-                )
-                .ok()?
+            IntPredicate::NE
         };
+        let result = ctx
+            .builder
+            .build_int_compare(predicate, cmp_result, zero, "strcmp_cmp")
+            .ok()?;
         return Some(result.into());
     }
 
-    // Handle enum comparison (both struct values - compare tags at index 0)
-    if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && lhs.is_struct_value() && rhs.is_struct_value() {
-        let lhs_tag = ctx
-            .builder
-            .build_extract_value(lhs.into_struct_value(), 0, "lhs_tag")
-            .ok()?
-            .into_int_value();
-        let rhs_tag = ctx
-            .builder
-            .build_extract_value(rhs.into_struct_value(), 0, "rhs_tag")
-            .ok()?
-            .into_int_value();
-        let result = if matches!(op, BinaryOp::Eq) {
-            ctx.builder
-                .build_int_compare(IntPredicate::EQ, lhs_tag, rhs_tag, "enum_eq")
-                .ok()?
-        } else {
-            ctx.builder
-                .build_int_compare(IntPredicate::NE, lhs_tag, rhs_tag, "enum_ne")
-                .ok()?
-        };
-        return Some(result.into());
+    // Handle float operations (both operands are floats)
+    if lhs.is_float_value() && rhs.is_float_value() {
+        return emit_float_binop(ctx, op, lhs.into_float_value(), rhs.into_float_value());
     }
 
+    // Handle integer operations (Int and Bool)
     if lhs.is_int_value() && rhs.is_int_value() {
-        let mut lhs_int = lhs.into_int_value();
-        let mut rhs_int = rhs.into_int_value();
+        let lhs_int = lhs.into_int_value();
+        let rhs_int = rhs.into_int_value();
 
-        // Normalize int widths: when comparing i64 vs i1 (e.g., Bool variable vs Bool literal),
-        // zero-extend the smaller operand to match the larger one.
+        // Widths can differ (Bool is i1, Int is i64): widen the
+        // narrower operand so every instruction below is type-exact.
         let lhs_width = lhs_int.get_type().get_bit_width();
         let rhs_width = rhs_int.get_type().get_bit_width();
-        if lhs_width != rhs_width {
-            if lhs_width > rhs_width {
-                rhs_int = ctx
-                    .builder
-                    .build_int_z_extend(rhs_int, lhs_int.get_type(), "zext")
-                    .ok()?;
-            } else {
-                lhs_int = ctx
-                    .builder
-                    .build_int_z_extend(lhs_int, rhs_int.get_type(), "zext")
-                    .ok()?;
-            }
-        }
+        let (lhs_int, rhs_int) = if lhs_width == rhs_width {
+            (lhs_int, rhs_int)
+        } else if lhs_width < rhs_width {
+            (
+                ctx.builder
+                    .build_int_z_extend(lhs_int, rhs_int.get_type(), "zext_lhs")
+                    .ok()?,
+                rhs_int,
+            )
+        } else {
+            (
+                lhs_int,
+                ctx.builder
+                    .build_int_z_extend(rhs_int, lhs_int.get_type(), "zext_rhs")
+                    .ok()?,
+            )
+        };
 
         let result = match op {
             BinaryOp::Add => {
@@ -478,14 +285,14 @@ fn emit_binop<'ctx>(
             BinaryOp::Div => {
                 emit_div_zero_guard(ctx, rhs_int, "division");
                 ctx.builder
-                    .build_int_signed_div(lhs_int, rhs_int, "div")
+                    .build_int_signed_div(lhs_int, rhs_int, "sdiv")
                     .ok()?
                     .into()
             }
             BinaryOp::Mod => {
                 emit_div_zero_guard(ctx, rhs_int, "modulo");
                 ctx.builder
-                    .build_int_signed_rem(lhs_int, rhs_int, "mod")
+                    .build_int_signed_rem(lhs_int, rhs_int, "srem")
                     .ok()?
                     .into()
             }
@@ -519,40 +326,391 @@ fn emit_binop<'ctx>(
                 .build_int_compare(IntPredicate::SGE, lhs_int, rhs_int, "ge")
                 .ok()?
                 .into(),
-            BinaryOp::And => ctx.builder.build_and(lhs_int, rhs_int, "and").ok()?.into(),
-            BinaryOp::Or => ctx.builder.build_or(lhs_int, rhs_int, "or").ok()?.into(),
-            BinaryOp::BitXor => ctx.builder.build_xor(lhs_int, rhs_int, "xor").ok()?.into(),
-            BinaryOp::Concat => return None,       // Handled above
-            BinaryOp::NullCoalesce => return None, // Handled above
+            BinaryOp::And => ctx
+                .builder
+                .build_and(lhs_int, rhs_int, "and")
+                .ok()?
+                .into(),
+            BinaryOp::Or => ctx
+                .builder
+                .build_or(lhs_int, rhs_int, "or")
+                .ok()?
+                .into(),
+            BinaryOp::BitXor => ctx
+                .builder
+                .build_xor(lhs_int, rhs_int, "xor")
+                .ok()?
+                .into(),
+            _ => return None,
         };
-        Some(result)
-    } else if lhs.is_float_value() && rhs.is_float_value() {
-        // Both floats: perform float operation
-        let lhs_float = lhs.into_float_value();
-        let rhs_float = rhs.into_float_value();
-        emit_float_binop(ctx, op, lhs_float, rhs_float)
-    } else if lhs.is_float_value() && rhs.is_int_value() {
-        // Mixed: float op int → convert int to float, perform float op
-        let lhs_float = lhs.into_float_value();
-        let rhs_float = ctx
-            .builder
-            .build_signed_int_to_float(rhs.into_int_value(), ctx.context.f64_type(), "int_to_f64")
-            .ok()?;
+        return Some(result);
+    }
 
-        emit_float_binop(ctx, op, lhs_float, rhs_float)
-    } else if lhs.is_int_value() && rhs.is_float_value() {
-        // Mixed: int op float → convert int to float, perform float op
+    // Mixed: int op float → convert int to float, perform float op
+    if lhs.is_int_value() && rhs.is_float_value() {
         let lhs_float = ctx
             .builder
             .build_signed_int_to_float(lhs.into_int_value(), ctx.context.f64_type(), "int_to_f64")
             .ok()?;
         let rhs_float = rhs.into_float_value();
 
-        emit_float_binop(ctx, op, lhs_float, rhs_float)
+        return emit_float_binop(ctx, op, lhs_float, rhs_float);
+    }
+
+    // Mixed: float op int → convert int to float, perform float op
+    if lhs.is_float_value() && rhs.is_int_value() {
+        let lhs_float = lhs.into_float_value();
+        let rhs_float = ctx
+            .builder
+            .build_signed_int_to_float(rhs.into_int_value(), ctx.context.f64_type(), "int_to_f64")
+            .ok()?;
+
+        return emit_float_binop(ctx, op, lhs_float, rhs_float);
+    }
+
+    None
+}
+
+/// `lhs ?? rhs` — tagged Option semantics (Some(0) is Some).
+///
+/// An Option value is the pair {tag: i64, payload: T}: `Some(v)` is
+/// {1, v}, `None` is {0, zero}. The tag alone decides; the payload
+/// bits never do (that is what keeps Some(0) distinct from None).
+/// The pair reaches this instruction either as a first-class struct
+/// value (an aggregate return / rebuilt pair) or as a pointer to its
+/// slot (a let binding); both forms load to the same two fields.
+///
+/// The operand's static Optional type names the payload type for the
+/// pointer-load. Without it (or for legacy nilable words — raw null
+/// pointers, Const(Nil)), the null-check behavior below stands.
+fn emit_null_coalesce<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    lhs_op: &MirOperand,
+    lhs: BasicValueEnum<'ctx>,
+    rhs: BasicValueEnum<'ctx>,
+    rhs_op: &MirOperand,
+) -> Option<BasicValueEnum<'ctx>> {
+    use doo_core::types::TypeKind;
+
+    let inner_tid: Option<doo_core::types::TypeId> = match lhs_op {
+        MirOperand::Local(name) | MirOperand::Temp(name) => ctx
+            .get_variable_type(&resolve(*name))
+            .and_then(|tid| match ctx.get_type_kind(tid) {
+                Some(TypeKind::Optional { inner }) => Some(inner),
+                _ => None,
+            }),
+        _ => None,
+    };
+    // The lhs binding often carries no codegen type (a let of a pair
+    // temp); the fallback operand is the same type as the payload by
+    // typechecking, and call results ARE typed — use it as the inner
+    // type source when the lhs is unknown.
+    let inner_tid = inner_tid.or_else(|| match rhs_op {
+        MirOperand::Local(name) | MirOperand::Temp(name) => {
+            ctx.get_variable_type(&resolve(*name))
+        }
+        _ => None,
+    });
+    let payload_ty: Option<inkwell::types::BasicTypeEnum<'ctx>> =
+        inner_tid.map(|t| ctx.get_llvm_type(t));
+
+    // The pair {tag, payload}, in whichever form it arrived.
+    let pair = if lhs.is_struct_value() {
+        let s = lhs.into_struct_value();
+        let fields = s.get_type().get_field_types();
+        if fields.len() == 2 && fields[0].is_int_type() {
+            Some(s)
+        } else {
+            None
+        }
+    } else if lhs.is_pointer_value() {
+        let elem = payload_ty?;
+        let pair_ty = ctx
+            .context
+            .struct_type(&[ctx.context.i64_type().into(), elem.into()], false);
+        ctx.builder
+            .build_load(pair_ty, lhs.into_pointer_value(), "coalesce_pair")
+            .ok()
+            .map(|p| p.into_struct_value())
     } else {
         None
+    };
+
+    if let Some(pair) = pair {
+        let tag = ctx
+            .builder
+            .build_extract_value(pair, 0, "coalesce_tag")
+            .ok()?;
+        let mut payload = ctx
+            .builder
+            .build_extract_value(pair, 1, "coalesce_payload")
+            .ok()?;
+        // The payload's memory form can differ from the fallback's
+        // operand form (Bool: i8 in the pair vs i1 literals) — match
+        // the fallback so the select is type-exact.
+        if payload.is_int_value() && rhs.is_int_value() && payload.get_type() != rhs.get_type() {
+            let pv = payload.into_int_value();
+            let rt = rhs.into_int_value().get_type();
+            let converted = if pv.get_type().get_bit_width() > rt.get_bit_width() {
+                ctx.builder.build_int_truncate(pv, rt, "coalesce_narrow")
+            } else {
+                ctx.builder.build_int_z_extend(pv, rt, "coalesce_widen")
+            }
+            .ok()?;
+            payload = converted.into();
+        }
+        let is_some = ctx
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                tag.into_int_value(),
+                tag.into_int_value().get_type().const_zero(),
+                "coalesce_is_some",
+            )
+            .ok()?;
+        if payload.get_type() == rhs.get_type() {
+            // Owned payloads (struct/array/map inner) arrive as a
+            // pointer to a WrapSome heap BOX; picking the payload
+            // MOVES the value out — the box must be freed and the
+            // eagerly-evaluated fallback (never the result on this
+            // path) must be dropped, or both leak. A plain select
+            // cannot express either cleanup, so branch.
+            let owned_inner = inner_tid.is_some_and(|t| {
+                matches!(
+                    ctx.get_type_kind(t),
+                    Some(TypeKind::Struct { .. })
+                        | Some(TypeKind::Array { .. })
+                        | Some(TypeKind::Map { .. })
+                        | Some(TypeKind::Str)
+                )
+            });
+            if !owned_inner {
+                return Some(
+                    ctx.builder
+                        .build_select(is_some, payload, rhs, "coalesce_result")
+                        .ok()?,
+                );
+            }
+            return emit_null_coalesce_owned(
+                ctx, is_some, payload, rhs, rhs_op, inner_tid,
+            );
+        }
+        // Payload and fallback differ in form (e.g. an aggregate
+        // payload behind a pointer): branch and convert.
+        return emit_null_coalesce_tagged_phi(ctx, is_some, payload, rhs);
+    }
+
+    // Legacy nilable word: null pointer or zero integer. Some(0) can
+    // never occur here — those are the tagged pairs handled above.
+    let is_nil = if lhs.is_pointer_value() {
+        let ptr = lhs.into_pointer_value();
+        let is_null = ctx.builder.build_is_null(ptr, "coalesce_nullptr").ok()?;
+        // Boxed nil: a valid pointer whose first word is 0.
+        let loaded = ctx
+            .builder
+            .build_load(ctx.i64_type(), ptr, "coalesce_load_chk")
+            .ok()?;
+        let is_boxed_nil = ctx
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                loaded.into_int_value(),
+                ctx.i64_type().const_zero(),
+                "coalesce_boxed_nil",
+            )
+            .ok()?;
+        ctx.builder.build_or(is_null, is_boxed_nil, "coalesce_is_nil").ok()?
+    } else if lhs.is_int_value() {
+        let lhs_int = lhs.into_int_value();
+        let zero = lhs_int.get_type().const_zero();
+        ctx.builder
+            .build_int_compare(IntPredicate::EQ, lhs_int, zero, "coalesce_nil")
+            .ok()?
+    } else {
+        return Some(lhs);
+    };
+
+    Some(ctx.builder.build_select(is_nil, rhs, lhs, "coalesce_result").ok()?)
+}
+
+/// Branching coalesce for OWNED payloads (struct/array/map/Str inner
+/// types). A plain select cannot express the two cleanups the taken
+/// path owes:
+///   * Some: the payload is a WrapSome heap BOX — move the value into
+///     a fresh slot, free the box, and drop the eagerly-evaluated
+///     fallback (it lost the race and nothing else will drop it).
+///   * None: the fallback IS the result; its ownership continues
+///     through the phi.
+fn emit_null_coalesce_owned<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    is_some: inkwell::values::IntValue<'ctx>,
+    payload: BasicValueEnum<'ctx>,
+    rhs: BasicValueEnum<'ctx>,
+    rhs_op: &MirOperand,
+    inner_tid: Option<doo_core::types::TypeId>,
+) -> Option<BasicValueEnum<'ctx>> {
+    use doo_core::types::TypeKind;
+
+    let current_fn = ctx.current_function()?;
+    let then_bb = ctx.context.append_basic_block(current_fn, "coalesce_some");
+    let else_bb = ctx.context.append_basic_block(current_fn, "coalesce_none");
+    let merge_bb = ctx.context.append_basic_block(current_fn, "coalesce_merge");
+
+    ctx.builder
+        .build_conditional_branch(is_some, then_bb, else_bb)
+        .ok()?;
+
+    // Some: unbox the payload, free the box, drop the fallback.
+    ctx.builder.position_at_end(then_bb);
+    let inner_kind = inner_tid.and_then(|t| ctx.get_type_kind(t));
+    let boxed_kind = matches!(
+        inner_kind,
+        Some(TypeKind::Struct { .. }) | Some(TypeKind::Array { .. }) | Some(TypeKind::Map { .. })
+    );
+    let some_val = if boxed_kind {
+        // payload: the box pointer (word- or pointer-form).
+        let box_ptr = if payload.is_pointer_value() {
+            payload.into_pointer_value()
+        } else if payload.is_int_value() {
+            ctx.builder
+                .build_int_to_ptr(
+                    payload.into_int_value(),
+                    ctx.ptr_type(),
+                    "coalesce_box_i2p",
+                )
+                .ok()?
+        } else {
+            return None;
+        };
+        let inner_tid = inner_tid?;
+        let mem_ty = ctx.get_llvm_memory_type(inner_tid);
+        let loaded = ctx
+            .builder
+            .build_load(mem_ty, box_ptr, "coalesce_unbox")
+            .ok()?;
+        // A fresh stack slot — the result value's own slot (structs
+        // travel as pointers to slots; the box is transient).
+        let slot = ctx.alloca_in_entry_block(mem_ty, "coalesce_payload_slot")?;
+        ctx.builder.build_store(slot, loaded).ok()?;
+        // The box's ownership moved into the slot — release the box.
+        let free_fn = ctx
+            .module
+            .get_function(doo_core::constants::ffi_names::FREE)
+            .unwrap_or_else(|| {
+                let fn_ty = ctx.context.void_type().fn_type(&[ctx.ptr_type().into()], false);
+                ctx.module
+                    .add_function(doo_core::constants::ffi_names::FREE, fn_ty, None)
+            });
+        let _ = ctx.builder.build_call(free_fn, &[box_ptr.into()], "coalesce_free_box");
+        drop_owned_operand(ctx, rhs_op, rhs);
+        slot.into()
+    } else {
+        // Str payload: the char* itself, no box around it.
+        drop_owned_operand(ctx, rhs_op, rhs);
+        payload
+    };
+    ctx.builder.build_unconditional_branch(merge_bb).ok()?;
+
+    // None: the fallback is the result — ownership flows through the
+    // phi, dropped wherever the result's lifetime ends.
+    ctx.builder.position_at_end(else_bb);
+    ctx.builder.build_unconditional_branch(merge_bb).ok()?;
+
+    ctx.builder.position_at_end(merge_bb);
+    let phi = ctx
+        .builder
+        .build_phi(rhs.get_type(), "coalesce_owned_phi")
+        .ok()?;
+    phi.add_incoming(&[(&some_val, then_bb), (&rhs, else_bb)]);
+    Some(phi.as_basic_value())
+}
+
+/// Drop a fallback value that lost the coalesce race — its evaluation
+/// already happened (?? is eager), so this is the only drop it can
+/// get. Only owned kinds need it; primitives are plain values.
+/// Dispatches by VALUE + TypeId (emit_drop's name path skips __temps).
+fn drop_owned_operand<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    op: &MirOperand,
+    fallback_val: BasicValueEnum<'ctx>,
+) {
+    use doo_core::types::TypeKind;
+    let name = match op {
+        MirOperand::Local(n) | MirOperand::Temp(n) => resolve(*n),
+        _ => return,
+    };
+    let owned = ctx
+        .get_variable_type(&name)
+        .and_then(|t| ctx.get_type_kind(t))
+        .is_some_and(|k| {
+            matches!(
+                k,
+                TypeKind::Str
+                    | TypeKind::Struct { .. }
+                    | TypeKind::Array { .. }
+                    | TypeKind::Map { .. }
+                    | TypeKind::Optional { .. }
+            )
+        });
+    if owned {
+        if let Some(tid) = ctx.get_variable_type(&name) {
+            super::memory::emit_drop_fallback_value(ctx, fallback_val, tid);
+        }
     }
 }
+
+/// Branching form for a tagged pair whose payload and fallback values
+/// differ in LLVM form: `payload` may be behind a pointer while `rhs`
+/// is an aggregate (or vice versa).
+fn emit_null_coalesce_tagged_phi<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    is_some: inkwell::values::IntValue<'ctx>,
+    payload: BasicValueEnum<'ctx>,
+    rhs: BasicValueEnum<'ctx>,
+) -> Option<BasicValueEnum<'ctx>> {
+    let current_fn = ctx.current_function()?;
+    let then_bb = ctx.context.append_basic_block(current_fn, "coalesce_some");
+    let else_bb = ctx.context.append_basic_block(current_fn, "coalesce_none");
+    let merge_bb = ctx.context.append_basic_block(current_fn, "coalesce_merge");
+
+    ctx.builder
+        .build_conditional_branch(is_some, then_bb, else_bb)
+        .ok()?;
+
+    // Some: yield the payload, converted to the fallback's form.
+    ctx.builder.position_at_end(then_bb);
+    let some_val = if payload.get_type() == rhs.get_type() {
+        payload
+    } else if payload.is_pointer_value() && rhs.is_struct_value() {
+        if let inkwell::types::BasicTypeEnum::StructType(st) = rhs.get_type() {
+            ctx.builder
+                .build_load(st, payload.into_pointer_value(), "coalesce_payload_val")
+                .ok()?
+        } else {
+            payload
+        }
+    } else if payload.is_struct_value() && rhs.is_pointer_value() {
+        let alloca = ctx
+            .builder
+            .build_alloca(payload.into_struct_value().get_type(), "coalesce_slot")
+            .ok()?;
+        ctx.builder.build_store(alloca, payload).ok()?;
+        alloca.into()
+    } else {
+        rhs
+    };
+    ctx.builder.build_unconditional_branch(merge_bb).ok()?;
+
+    // None: yield the fallback.
+    ctx.builder.position_at_end(else_bb);
+    ctx.builder.build_unconditional_branch(merge_bb).ok()?;
+
+    ctx.builder.position_at_end(merge_bb);
+    let phi = ctx.builder.build_phi(rhs.get_type(), "coalesce_phi").ok()?;
+    phi.add_incoming(&[(&some_val, then_bb), (&rhs, else_bb)]);
+    Some(phi.as_basic_value())
+}
+
 
 /// Emit float binary operation (extracted for reuse).
 fn emit_float_binop<'ctx>(
@@ -596,7 +754,7 @@ fn emit_float_binop<'ctx>(
             .into(),
         BinaryOp::Ne => ctx
             .builder
-            .build_float_compare(FloatPredicate::ONE, lhs_float, rhs_float, "fne")
+            .build_float_compare(FloatPredicate::UNE, lhs_float, rhs_float, "fne")
             .ok()?
             .into(),
         BinaryOp::Lt => ctx
@@ -798,6 +956,58 @@ fn emit_unaryop<'ctx>(
 }
 /// Convert a value to a string for interpolation.
 /// Uses snprintf for ints, doo_format_float (ryu) for floats.
+/// String conversion for interpolation that respects the operand's
+/// STATIC type: a Bool stored as a wider integer (Ptr.Read loads it
+/// as its 1-byte memory form) still formats as true/false, matching
+/// print's behavior for Bool values.
+fn value_to_string_typed<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    val: BasicValueEnum<'ctx>,
+    op: Option<&MirOperand>,
+) -> Option<BasicValueEnum<'ctx>> {
+    use doo_core::types::TypeKind;
+
+    let is_bool = op
+        .and_then(|o| match o {
+            MirOperand::Local(name) | MirOperand::Temp(name) => {
+                ctx.get_variable_type(&resolve(*name))
+            }
+            _ => None,
+        })
+        .map_or(false, |tid| {
+            matches!(ctx.get_type_kind(tid), Some(TypeKind::Bool))
+        });
+    if is_bool && val.is_int_value() {
+        let int_val = val.into_int_value();
+        let zero = int_val.get_type().const_zero();
+        let as_bool = ctx
+            .builder
+            .build_int_compare(IntPredicate::NE, int_val, zero, "str_bool")
+            .ok()?;
+        let bool_fn = ctx
+            .module
+            .get_function(ffi_names::DOO_BOOL_TO_STR)
+            .unwrap_or_else(|| {
+                let ptr_type = ctx.ptr_type();
+                let i32_type = ctx.i32_type();
+                let fn_type = ptr_type.fn_type(&[i32_type.into()], false);
+                ctx.module
+                    .add_function(ffi_names::DOO_BOOL_TO_STR, fn_type, None)
+            });
+        let extended = ctx
+            .builder
+            .build_int_z_extend(as_bool, ctx.i32_type(), "str_bool_ext")
+            .ok()?;
+        return ctx
+            .builder
+            .build_call(bool_fn, &[extended.into()], "str_bool_fmt")
+            .ok()?
+            .try_as_basic_value()
+            .basic();
+    }
+    value_to_string(ctx, val)
+}
+
 fn value_to_string<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     val: BasicValueEnum<'ctx>,

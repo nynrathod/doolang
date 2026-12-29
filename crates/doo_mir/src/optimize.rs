@@ -307,7 +307,6 @@ impl DeadCodeElimination {
             | MirInstrKind::Drop { .. }
             // Mutation operations
 
-            | MirInstrKind::MapSet { .. }
             | MirInstrKind::FieldSet { .. }
             // Print and I/O
             | MirInstrKind::Print { .. }
@@ -674,19 +673,6 @@ impl EscapeAnalysis {
                             }
                         }
 
-                        // If a map escapes, its entries escape
-                        MirInstrKind::MapCreate { dest, entries, .. } => {
-                            if escaped.contains(dest) {
-                                for (k, v) in entries {
-                                    if Self::mark_operand_escaped(k, &mut escaped) {
-                                        changed = true;
-                                    }
-                                    if Self::mark_operand_escaped(v, &mut escaped) {
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
                         // Assignment/Move/Copy: if dest escapes, src escapes
                         MirInstrKind::Assign { dest, value } => {
                             if escaped.contains(dest) {

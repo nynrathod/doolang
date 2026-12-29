@@ -169,12 +169,15 @@ impl<'a> TypeInference<'a> {
         _arg_types: &[TypeId],
     ) -> Option<TypeId> {
         match method {
-            "len" | "isEmpty" => Some(builtin::INT),
+            "len" | "isEmpty" | "capacity" => Some(builtin::INT),
             "has" => Some(builtin::BOOL),
-            "get" => Some(self.registry.register_optional(value)),
-            "set" | "remove" | "clear" => Some(builtin::VOID),
+            "at" => Some(value),
+            "get" | "remove" => Some(self.registry.register_optional(value)),
+            "set" | "clear" | "retain" => Some(builtin::VOID),
             "keys" => Some(self.registry.register_array(key)),
             "values" => Some(self.registry.register_array(value)),
+            "toStr" => Some(builtin::STR),
+            "clone" => Some(self.registry.register_map(key, value)),
             _ => None,
         }
     }

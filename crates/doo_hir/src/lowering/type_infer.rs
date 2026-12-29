@@ -58,6 +58,16 @@ impl Lower {
                 "random" => Some(builtin::FLOAT),
                 _ => None,
             },
+            // The std Map's static constructors, like Rust's
+            // HashMap::new()/with_capacity(): the key/value types come
+            // from the annotation or the first inserts — Any until
+            // then. Returning a Map type (not Any) is what lets
+            // `for k, v in Map.new()` and chained method calls lower
+            // through the map paths.
+            doo_core::constants::STD_MAP_TYPE => match method {
+                "new" | "withCapacity" => Some(_registry.register_map(builtin::ANY, builtin::ANY)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -123,7 +133,7 @@ impl Lower {
                 // has(key) returns bool
                 Some(builtin::BOOL)
             }
-            "len" => {
+            "len" | "capacity" => {
                 // len() returns int
                 Some(builtin::INT)
             }
@@ -131,9 +141,37 @@ impl Lower {
                 // isEmpty() returns bool
                 Some(builtin::BOOL)
             }
-            "clear" | "remove" => {
-                // clear() and remove(key) return void
+            "at" => {
+                // at(key) returns V
+                Some(value_type)
+            }
+            "get" | "remove" => {
+                // get(key)/remove(key) return V?
+                Some(registry.register_optional(value_type))
+            }
+            "getOrSet" => {
+                // getOrSet(key, def) returns V (Rust entry().or_insert)
+                Some(value_type)
+            }
+            "keyAt" => {
+                // keyAt(i) returns K (direct entry access)
+                Some(key_type)
+            }
+            "valueAt" => {
+                // valueAt(i) returns V (direct entry access)
+                Some(value_type)
+            }
+            "set" | "clear" | "retain" | "reserve" | "drainInto" => {
+                // set(key, value)/clear()/retain(f)/reserve(n)/
+                // drainInto(f) return void
                 Some(builtin::VOID)
+            }
+            "toStr" => {
+                Some(builtin::STR)
+            }
+            "clone" => {
+                // clone() returns Map<K, V>
+                Some(registry.register_map(key_type, value_type))
             }
             _ => None,
         }

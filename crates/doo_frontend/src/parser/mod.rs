@@ -220,7 +220,16 @@ impl Parser {
     }
 
     /// Error recovery: skip tokens until we hit a statement boundary.
+    ///
+    /// PROGRESS GUARANTEE: synchronize may be re-entered at the very
+    /// token an error occurred on (e.g. `let f = fn ...` — `fn` in
+    /// expression position errors, and it is also a stop token below).
+    /// Without consuming at least one token per call, the block parse
+    /// loop re-parses the same statement forever, pushing an error
+    /// each pass — an unbounded memory/infinite loop. So: item-start
+    /// keywords only stop the scan once something has been consumed.
     pub fn synchronize(&mut self) {
+        let mut consumed = false;
         while !self.is_at_end() {
             match self.current().kind {
                 TokenKind::Semi => {
@@ -238,9 +247,18 @@ impl Parser {
                 | TokenKind::Interface
                 | TokenKind::Const
                 | TokenKind::Static
-                | TokenKind::Impl => return,
+                | TokenKind::Impl => {
+                    if consumed {
+                        return;
+                    }
+                    // No progress yet — consume this token so the
+                    // caller's parse loop cannot spin forever.
+                    self.advance();
+                    consumed = true;
+                }
                 _ => {
                     self.advance();
+                    consumed = true;
                 }
             }
         }

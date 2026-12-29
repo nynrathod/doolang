@@ -30,6 +30,11 @@ pub fn try_emit_intrinsic<'ctx>(
         ("Ptr", "Shift") => emit_shift(ctx, args)?,
         ("Ptr", "Transfer") => emit_transfer(ctx, args)?,
         ("Ptr", "CopyBytes") => emit_copy_bytes(ctx, args)?,
+        ("Ptr", "MoveBytes") => emit_move_bytes(ctx, args)?,
+        ("Ptr", "Rotl") => emit_rotl(ctx, args, dest)?,
+        ("Ptr", "WrapAdd") => emit_wrap_add(ctx, args, dest)?,
+        ("Ptr", "CloneValue") => emit_clone_value(ctx, args, dest)?,
+        ("Ptr", "KindCode") => emit_kind_code(ctx, args, dest)?,
         ("Ptr", "DropRange") => emit_drop_range(ctx, args)?,
         ("Ptr", "CloneRange") => emit_clone_range(ctx, args, dest)?,
         ("Ptr", "SizeOf") => emit_size_of(ctx, args, dest)?,
@@ -289,6 +294,132 @@ fn emit_transfer<'ctx>(
         .build_call(mc, &[dst.into(), src.into(), bytes.into()], "xfer_call")
         .ok()?;
     Some(dummy(ctx))
+}
+
+/// memmove of raw bytes — the overlapping-safe shift primitive.
+fn emit_move_bytes<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    args: &[MirOperand],
+) -> Option<BasicValueEnum<'ctx>> {
+    let src_val = operand_to_value(ctx, args.get(0)?)?;
+    let dst_val = operand_to_value(ctx, args.get(1)?)?;
+    let src = to_ptr(ctx, src_val, "mv_src")?;
+    let dst = to_ptr(ctx, dst_val, "mv_dst")?;
+
+    let bytes = int_val(ctx, args, 2)?;
+    let mv = ctx.module.get_function("memmove").unwrap_or_else(|| {
+        let ptr = ctx.ptr_type();
+        let fn_ty = ctx
+            .context
+            .void_type()
+            .fn_type(&[ptr.into(), ptr.into(), ctx.i64_type().into()], false);
+        ctx.module.add_function("memmove", fn_ty, None)
+    });
+    ctx.builder
+        .build_call(mv, &[dst.into(), src.into(), bytes.into()], "mv_call")
+        .ok()?;
+    Some(dummy(ctx))
+}
+
+/// A compile-time constant classifying the witness type: 1 = integer
+/// family, 2 = float, 3 = bool, 4 = string, 0 = other. Computed from
+/// the registry — the same source of truth as every other type
+/// decision. LLVM folds the branch away.
+fn emit_kind_code<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    use doo_core::types::TypeKind;
+    let ty = witness_type(ctx, args, 0)?;
+    let code: i64 = match &ctx.get_type_kind(ty)? {
+        TypeKind::Int
+        | TypeKind::Int8
+        | TypeKind::Int16
+        | TypeKind::Int32
+        | TypeKind::Int64
+        | TypeKind::UInt8
+        | TypeKind::UInt16
+        | TypeKind::UInt32
+        | TypeKind::UInt64
+        | TypeKind::UInt => 1,
+        TypeKind::Float32 | TypeKind::Float64 => 2,
+        TypeKind::Bool => 3,
+        TypeKind::Str => 4,
+        _ => 0,
+    };
+    let result = ctx.context.i64_type().const_int(code as u64, false);
+    if let Some(d) = dest {
+        ctx.set_temp(&resolve(*d), result.into());
+    }
+    Some(result.into())
+}
+
+/// Rotate-left on the 64-bit word (Ptr.Rotl) — a hashing primitive.
+fn emit_rotl<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    let x = operand_to_value(ctx, args.get(0)?)?;
+    let b = operand_to_value(ctx, args.get(1)?)?;
+    let (x, b) = (x.into_int_value(), b.into_int_value());
+    let i64_ty = ctx.i64_type();
+    // Mask the rotation amount to [0, 64) so any input word is sound.
+    let sixty_four = i64_ty.const_int(64, false);
+    let b = ctx
+        .builder
+        .build_and(b, i64_ty.const_int(63, false), "rotl_mask")
+        .ok()?;
+    // x << b | x >> (64 - b) — plain shifts, no poison flags.
+    let sh = ctx.builder.build_left_shift(x, b, "rotl_shl").ok()?;
+    let amt = ctx.builder.build_int_sub(sixty_four, b, "rotl_amt").ok()?;
+    let sr = ctx.builder.build_right_shift(x, amt, false, "rotl_shr").ok()?;
+    let result = ctx.builder.build_or(sh, sr, "rotl").ok()?;
+    if let Some(d) = dest {
+        ctx.set_temp(&resolve(*d), result.into());
+    }
+    Some(result.into())
+}
+
+/// Wrapping 64-bit addition (Ptr.WrapAdd) — hashing arithmetic needs
+/// wrap-around, not the checked/nsw default.
+fn emit_wrap_add<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    let a = operand_to_value(ctx, args.get(0)?)?;
+    let b = operand_to_value(ctx, args.get(1)?)?;
+    let (a, b) = (a.into_int_value(), b.into_int_value());
+    let result = ctx.builder.build_int_add(a, b, "wrap_add").ok()?;
+    if let Some(d) = dest {
+        ctx.set_temp(&resolve(*d), result.into());
+    }
+    Some(result.into())
+}
+
+/// Deep-clone ONE value through its type's clone glue
+/// (Ptr.CloneValue<T>(witness, value) -> T) — the primitive std's
+/// get()/at() use to hand out owned snapshots.
+fn emit_clone_value<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    let ty = witness_type(ctx, args, 0)?;
+    let dest_name = dest
+        .map(|d| resolve(d).to_string())
+        .unwrap_or_else(|| "__clone_value".to_string());
+    let kind = ctx.get_type_kind(ty);
+    let value = operand_to_value(ctx, args.get(1)?)?;
+    let cloned =
+        super::super::memory::emit_deep_clone_val(ctx, &dest_name, value, kind, None)?;
+    if let Some(d) = dest {
+        ctx.set_temp(&resolve(*d), cloned);
+        ctx.set_variable_type(&resolve(*d), ty);
+    }
+    Some(cloned)
 }
 
 fn emit_copy_bytes<'ctx>(
