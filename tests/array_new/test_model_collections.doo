@@ -1,0 +1,100 @@
+// test_model_collections.doo — randomized reference-model test for
+// Map and Set (including removal/tombstone churn): every operation
+// is applied to the Doo collection and to a simple reference model
+// (an unsorted Int array with linear search), and the two are
+// compared after every batch. Deterministic LCG; 4000 operations.
+//
+// EXPECT output (every line, in order):
+//   model  churn  1  rounds   0  mismatches
+//   model  churn  2  rounds   0  mismatches
+//   model  churn  3  rounds   0  mismatches
+//   model  churn  4  rounds   0  mismatches
+//   model  ops   4000
+//   model  map   0   set   0   live   1
+//   MODEL PASSED
+
+
+
+fn main() -> Int {
+    let mut m: {Int, Int} = {};
+    let mut s: #{Int} = #{};
+    let mut modelM: [Int] = [];
+    let mut modelS: [Int] = [];
+    let mut seed = 20261230;
+    let mut ops = 0;
+    let mut mismatches = 0;
+
+    for round in 0..4 {
+        for i in 0..1000 {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            let k = seed % 400;
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            let choice = seed % 4;
+            ops = ops + 1;
+            if choice == 0 || choice == 1 {
+                if !modelHas(modelM, k) { modelM.push(k); };
+                if !modelHas(modelS, k) { modelS.push(k); };
+                m.set(k, k * 2);
+                s.add(k);
+            } else {
+                if round >= 1 {
+                    modelM = removeModel(modelM, k);
+                    modelS = removeModel(modelS, k);
+                    m.remove(k);
+                    s.remove(k);
+                };
+            };
+            if i % 250 == 249 {
+                if m.len() != modelM.len() || s.len() != modelS.len() {
+                    mismatches = mismatches + 1;
+                };
+                for v in modelM {
+                    if (m.get(v) ?? -1) != v * 2 { mismatches = mismatches + 1; };
+                };
+                for v in modelS {
+                    if !s.contains(v) { mismatches = mismatches + 1; };
+                };
+                let mut mc = 0;
+                for k2, v2 in m {
+                    if v2 != k2 * 2 { mismatches = mismatches + 1; };
+                    mc = mc + 1;
+                };
+                if mc != modelM.len() { mismatches = mismatches + 1; };
+            };
+        };
+        // Churn: remove everything present, verify emptiness, re-add.
+        for v in modelM {
+            m.remove(v);
+        };
+        modelM = [];
+        for v in modelS {
+            s.remove(v);
+        };
+        modelS = [];
+        if m.len() != 0 || s.len() != 0 { mismatches = mismatches + 1; };
+        println("model  churn ", round + 1, " rounds  ", mismatches, " mismatches");
+    };
+    println("model  ops  ", ops);
+    println("model  map  ", m.len(), "  set  ", s.len(), "  live  ", 1);
+    if mismatches != 0 {
+        println("FAILED: ", mismatches);
+        return 1;
+    };
+    println("MODEL PASSED");
+    return 0;
+}
+
+fn modelHas(model: [Int], k: Int) -> Bool {
+    for v in model {
+        if v == k { return true; };
+    };
+    return false;
+}
+
+fn removeModel(model: [Int], k: Int) -> [Int] {
+    let mut out: [Int] = [];
+    for v in model {
+        if v != k { out.push(v); };
+    };
+    return out;
+}

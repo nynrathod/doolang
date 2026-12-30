@@ -45,17 +45,14 @@
 //   D  deep   12
 //   D  deep   10
 //   D  deep   11
-//   D  deep   12
-//   D  fbg   -9
 //   deep get  11
-//   D  deep   11
-//   D  deep   10
-//   D  deep   11
-//   D  deep   10
-//   D  deep   11
-//   D  fbr   -9
-//   deep rm  12
+//   D  fbg   -9
 //   D  deep   12
+//   D  deep   12
+//   D  deep   10
+//   D  deep   11
+//   deep rm  12
+//   D  fbr   -9
 //   D  deep   12
 //   END
 
@@ -125,7 +122,10 @@ fn main() -> Int {
     deep.set(2, d2);
     let got = deep.get(1) ?? d2;
     println("deep get ", (got.get(2) ?? Node { id: -9, tag: "fbg" }).id);
-    let rm = deep.remove(2) ?? d2;
+    // `got` above consumed `d2` as its `??` fallback (a fallback
+    // binding backs the view until the view's last use), so the second
+    // coalesce takes an owned copy instead.
+    let rm = deep.remove(2) ?? d2.clone();
     println("deep rm ", (rm.get(1) ?? Node { id: -9, tag: "fbr" }).id);
     print("END");
     return 0;

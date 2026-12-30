@@ -31,9 +31,6 @@
 //   D  alg   8
 //   D  alg   7
 //   D  alg   7
-//   D  alg   8
-//   D  alg   7
-//   D  alg   7
 //   D  alg   7
 //   D  alg   8
 //   OWN MATRIX PASSED
@@ -84,8 +81,8 @@ fn algebraSection() -> Int {
     a.add(Node { id: 7, tag: "alg" });
     b.add(Node { id: 7, tag: "alg" });
     b.add(Node { id: 8, tag: "alg" });
-    let u = a.union(b);
-    let i2 = a.intersection(b);
+    let mut u = a.union(b);
+    let mut i2 = a.intersection(b);
     if u.len() != 2 || i2.len() != 1 || a.len() != 1 || b.len() != 2 {
         return 1;
     };
@@ -122,7 +119,8 @@ fn churnSection() -> Int {
     nmv.set(5, 50);
     nm.set(1, nmv);
     nmv.set(6, 60);
-    if nmv.len() != 2 || (nm.get(1) ?? {}).len() != 1 {
+    let empty: {Int, Int} = {};
+    if nmv.len() != 2 || (nm.get(1) ?? empty).len() != 1 {
         return 1;
     };
     // A nested-map coalesce read (`nm.get(k) ?? {}`) hits the { ptr }

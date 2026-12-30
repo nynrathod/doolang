@@ -6,6 +6,7 @@
 #   bash tests/array_new/run_tests.sh --bench  # include the Rust benchmark
 set -u
 cd "$(dirname "$0")"
+TRACE="${DOO_TRACE:-$HOME/projects/draft-fd9550e5-cf24-459f-b9b6-0cab048cedc2/scripts/doo_trace.sh}"
 
 PASS=0
 FAIL=0
@@ -105,10 +106,10 @@ say "== set ownership (every destructor exactly once) =="
 OUT=$(doo run test_set_ownership.doo 2>/dev/null | grep -v "Compiled\|hint:")
 if echo "$OUT" | grep -q "SET OWNERSHIP PASSED"; then
     D_COUNT=$(echo "$OUT" | grep -c "^D ")
-    if [ "$D_COUNT" = "24" ]; then
-        ok "test_set_ownership.doo (24 drops, exactly once)"
+    if [ "$D_COUNT" = "22" ]; then
+        ok "test_set_ownership.doo (22 drops, exactly once)"
     else
-        bad "test_set_ownership.doo (want 24 drops, got $D_COUNT)"
+        bad "test_set_ownership.doo (want 22 drops, got $D_COUNT)"
         echo "$OUT" | grep "^D " | head -24
     fi
 else
@@ -307,6 +308,49 @@ else
     fi
     say "  (run with --bench for the timing comparison against Rust)"
 fi
+
+# ---- inferred-borrow model: views, `??` fallbacks, loop elements,
+# closure/method temporaries (exact drop sequence; traced leak-free)
+check_expect test_views.doo
+if TR=$(bash "$TRACE" test_views.doo 2>&1 | grep "TRACE"); then
+    if echo "$TR" | grep -q "real_leaks=0" && echo "$TR" | grep -q "dfree=ok"; then
+        ok "test_views.doo (allocation trace: 0 leaks, no double free)"
+    else
+        bad "test_views.doo (allocation trace)"
+        say "    $TR"
+    fi
+else
+    say "  (tracer unavailable: $TRACE)"
+fi
+
+# ---- zero-sized element types; randomized reference model (Map/Set)
+check_expect test_zst.doo
+check_expect test_model_collections.doo
+
+# ---- public API matrix (every Array/Map/Set method's value contract)
+check_expect test_collections_api.doo
+if TR=$(bash "$TRACE" test_collections_api.doo 2>&1 | grep "TRACE"); then
+    if echo "$TR" | grep -q "real_leaks=0" && echo "$TR" | grep -q "dfree=ok"; then
+        ok "test_collections_api.doo (allocation trace: 0 leaks, no double free)"
+    else
+        bad "test_collections_api.doo (allocation trace)"
+    fi
+fi
+
+# ------------------------------------------------- compile-time borrowing
+# Programs that MUST be rejected: the inferred-borrow model tracks
+# views (element reads, `@borrow` lookups, loop elements) without
+# `&`/`&mut` syntax. Each file must fail with a BORROW diagnostic.
+say ""
+say "== compile-time borrowing (must be rejected) =="
+for f in borrow_fail/*.doo; do
+    ERR=$(cd "$(dirname "$f")" && doo build "$(basename "$f")" 2>&1)
+    if echo "$ERR" | grep -q "BORROW\|borrowed view\|USE AFTER MOVE\|Eq+Hash" && ! echo "$ERR" | grep -q "Compiled in"; then
+        ok "$f (rejected: $(echo "$ERR" | grep -o "BORROW[A-Z ]*\|USE AFTER MOVE" | head -1))"
+    else
+        bad "$f (compiled — a borrowing violation was accepted)"
+    fi
+done
 
 # ---------------------------------------------------------------- summary
 say ""

@@ -16,7 +16,6 @@
 //   E 4
 //   E 5
 //   D 3
-//   D 3
 //   E 6
 //   E 7
 //   END
@@ -29,7 +28,9 @@
 //  - D 1: replace on key 1 drops the OLD stored value; D 3: the replace's incoming temporary
 //  - E 4: clone makes no drops (deep copies, owned by the clone)
 //  - E 5: remove moves the value OUT to the caller - no drop here
-//  - D 3, D 3: retain drops the filtered stored value immediately, plus its owned entryVal snapshot
+//  - D 3: retain drops the filtered stored value immediately (the
+// predicate receives a borrowed view of each entry: no per-entry
+// snapshot is cloned or dropped)
 //  - E 7: clear on the now-empty map drops nothing
 //  - D 2: r's removed value; D 3, D 2: the clone's two deep copies
 

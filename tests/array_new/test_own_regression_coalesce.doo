@@ -15,6 +15,11 @@
 // to a let) must drop its payload too — its hoisted temporary owns
 // it for the statement's length.
 //
+// Borrowed views (inferred-borrow model): `m.get(k) ?? fallback`
+// binds a VIEW of the stored value when the key is present — no
+// snapshot clone is made or dropped. The owned fallback is a hidden
+// temp released at the view's last use (D snap), whichever side won.
+//
 // EXPECT output (every line, in order):
 //   D  set   1
 //   D  set   2
@@ -27,7 +32,6 @@
 //   D  val   5
 //   D  val   6
 //   D  snap   -1
-//   D  val   5
 //   D  val-rm   -1
 //   D  val   5
 //   D  unbound   -1

@@ -21,10 +21,9 @@
 //   nested  52  borrowed  53
 //   E 4
 //   D  opt   60
-//   D  fb1   -1
-//   D  opt   60
 //   v1  60  v2  -2
 //   D  fb2   -2
+//   D  fb1   -1
 //   D  opt   60
 //   END
 

@@ -1,0 +1,9 @@
+// COMPILE-FAIL: mutating the collection through another path while an
+// index view is live.
+fn main() -> Int {
+    let mut a = [[1], [2]];
+    let v = a[0];
+    a.push([3]);
+    println(v.len());
+    return 0;
+}
