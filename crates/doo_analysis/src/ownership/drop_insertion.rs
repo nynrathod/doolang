@@ -52,6 +52,11 @@ pub struct DropInserter<'a> {
     /// the flat top-level drop machinery (which would leak every
     /// iteration but the last and drop a stale binding later).
     body_locals: FxHashSet<String>,
+    /// The function whose drops are being inserted — namespaces the
+    /// ownership-decision lookups (monomorphized specializations share
+    /// source spans; a specialization-blind key reads another
+    /// specialization's decision and drops moved-out values).
+    current_function: String,
 }
 
 impl<'a> DropInserter<'a> {
@@ -66,6 +71,7 @@ impl<'a> DropInserter<'a> {
             registry,
             heap_str_bindings: FxHashSet::default(),
             body_locals: FxHashSet::default(),
+            current_function: String::new(),
         }
     }
 
@@ -83,6 +89,7 @@ impl<'a> DropInserter<'a> {
             registry,
             heap_str_bindings: FxHashSet::default(),
             body_locals: FxHashSet::default(),
+            current_function: String::new(),
         }
     }
 
@@ -98,6 +105,7 @@ impl<'a> DropInserter<'a> {
     /// Insert drops into a function.
     pub fn insert_drops_function(&mut self, func: &mut HirFunction) {
         // Clear state
+        self.current_function = func.name.clone();
         self.last_use.clear();
         self.last_use_span.clear();
         self.needs_drop.clear();
@@ -1058,7 +1066,9 @@ impl<'a> DropInserter<'a> {
             // When a variable is moved, ownership is transferred - no drop needed
             if let Some(ownership_results) = self.ownership_results {
                 if let Some(span) = self.last_use_span.get(name) {
-                    if let Some(decision) = ownership_results.get_decision(name, *span) {
+                    if let Some(decision) =
+                        ownership_results.get_decision(&self.current_function, name, *span)
+                    {
                         if matches!(decision, Decision::Move) {
                             // Variable was moved at its last use - skip drop
                             continue;

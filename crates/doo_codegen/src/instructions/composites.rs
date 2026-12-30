@@ -6,7 +6,6 @@ use super::InstructionHandler;
 use crate::context::CodegenContext;
 use crate::utils::operand_to_value;
 use doo_core::constants::ffi_names;
-use doo_core::doo_debug;
 use doo_core::types::{builtin, TypeKind};
 use doo_mir::sym::resolve;
 use doo_mir::{MirInstr, MirInstrKind, MirOperand};
@@ -31,57 +30,38 @@ pub(crate) fn box_struct_field_value<'ctx>(
     if !ctx.is_struct_type_id(tid) {
         return val;
     }
-    // The value must be a slot pointer; load the aggregate.
-    if !val.is_pointer_value() {
+    // The value must be a slot pointer; an i64-coerced form (set_local's
+    // storage classes) is the slot pointer as a word — recover it.
+    // Storing the raw word would put a STACK address in the field,
+    // and the field's drop glue would free it (free(): invalid size).
+    let val_ptr: inkwell::values::PointerValue<'ctx> = if val.is_pointer_value() {
+        val.into_pointer_value()
+    } else if val.is_int_value() {
+        match ctx.builder.build_int_to_ptr(
+            val.into_int_value(),
+            ctx.ptr_type(),
+            "field_val_i2p",
+        ) {
+            Ok(p) => p,
+            Err(_) => return val,
+        }
+    } else {
         return val;
-    }
+    };
     let Some(name) = ctx.get_struct_name_from_type_id(tid) else {
         return val;
     };
     let Some(struct_ty) = ctx.get_or_build_struct_type(&name) else {
         return val;
     };
-    // An owned struct (Str/owned fields, nested collections) must be
-    // DEEP-CLONED before boxing — a bitwise box would alias the
-    // source's heap data and both drops would free it.
-    let needs_clone = ctx
-        .get_struct_field_types(&name)
-        .map(|fs| {
-            fs.iter().any(|t| {
-                ctx.get_type_kind(*t)
-                    .map(|k| {
-                        matches!(
-                            k,
-                            TypeKind::Str
-                                | TypeKind::Array { .. }
-                                | TypeKind::Map { .. }
-                                | TypeKind::Set { .. }
-                                | TypeKind::Optional { .. }
-                        )
-                    })
-                    .unwrap_or(false)
-                    || matches!(
-                        ctx.get_type_kind(*t),
-                        Some(TypeKind::Struct { .. })
-                    )
-            })
-        })
-        .unwrap_or(false);
-    let boxed_source: inkwell::values::PointerValue<'ctx> = if needs_clone {
-        let fp: Vec<_> = ctx
-            .get_struct_field_types(&name)
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (format!("f{}", i), *t))
-            .collect();
-        match super::memory::clone_struct(ctx, val.into_pointer_value(), &name, &fp) {
-            Some(clone_slot) => clone_slot,
-            None => return val,
-        }
-    } else {
-        val.into_pointer_value()
-    };
+    // Struct-literal fields are MOVES: the ownership analysis marks a
+    // local consumed by a struct literal (its drop never runs), so
+    // the box takes the source's bytes BITWISE and becomes their
+    // single owner. The drop glue then frees the field boxes and the
+    // contents (drop_struct's field arms). Cloning here instead
+    // would orphan the consumed source's heap data — its bytes would
+    // never be freed by anyone (the set/map-field leak).
+    let boxed_source: inkwell::values::PointerValue<'ctx> = val_ptr;
     let Ok(agg) = ctx
         .builder
         .build_load(struct_ty, boxed_source, "field_load")
@@ -903,19 +883,48 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                     "fieldset_ptr",
                                 )
                             } {
-                                // Owned fields store OWNED values: a Str
-                                // field stores a fresh clone (the struct
-                                // frees it in its drop); a struct field
-                                // stores a boxed deep clone. POD fields
-                                // store bitwise as before.
+                                // Owned fields store OWNED values, with
+                                // the SAME ownership rules as struct
+                                // literals: a Str field stores a fresh
+                                // clone; a Map/Set/Array/struct field
+                                // stores a boxed deep clone
+                                // (box_struct_field_value — the field's
+                                // lifetime is the struct's, and the box
+                                // owns bytes that survive this frame);
+                                // POD fields store bitwise as before.
                                 let field_tid = ctx
                                     .get_struct_field_types(&struct_name)
                                     .and_then(|fs| {
                                         fs.get(field_index as usize).copied()
                                     });
-                                let stored = match field_tid
-                                    .and_then(|t| ctx.get_type_kind(t))
-                                {
+                                let field_kind = field_tid
+                                    .and_then(|t| ctx.get_type_kind(t));
+                                // Owned fields store OWNED values, with
+                                // the SAME ownership rules as struct
+                                // literals: a Str field stores a fresh
+                                // clone; a Map/Set/Array/struct field
+                                // stores a boxed deep clone
+                                // (box_struct_field_value — the field's
+                                // lifetime is the struct's, and the box
+                                // owns bytes that survive this frame);
+                                // POD fields store bitwise as before.
+                                let field_tid = ctx
+                                    .get_struct_field_types(&struct_name)
+                                    .and_then(|fs| {
+                                        fs.get(field_index as usize).copied()
+                                    });
+                                let field_kind = field_tid
+                                    .and_then(|t| ctx.get_type_kind(t));
+                                // Compute the NEW owned value FIRST
+                                // (deep clone) — then release the OLD
+                                // field value (contents + box), then
+                                // store. Structs are fully initialized
+                                // at creation so there is always an old
+                                // value; taken (zeroed) slots drop as
+                                // no-ops (std drops null-guard,
+                                // free(NULL) is a no-op). Clone-before-
+                                // drop keeps `obj.m = obj.m` safe.
+                                let stored = match &field_kind {
                                     Some(TypeKind::Str) if val.is_pointer_value() => {
                                         super::memory::clone_string(
                                             ctx,
@@ -924,27 +933,103 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                         .map(|p| p.into())
                                         .unwrap_or(val)
                                     }
-                                    Some(TypeKind::Struct { def })
-                                        if val.is_pointer_value() =>
-                                    {
-                                        let fp: Vec<_> = def
-                                            .fields
-                                            .iter()
-                                            .map(|f| {
-                                                (f.name.resolve().to_string(), f.type_id)
-                                            })
-                                            .collect();
-                                        super::memory::clone_struct(
-                                            ctx,
-                                            val.into_pointer_value(),
-                                            &struct_name,
-                                            &fp,
-                                        )
-                                        .map(|p| p.into())
-                                        .unwrap_or(val)
+                                    Some(TypeKind::Struct { .. })
+                                    | Some(TypeKind::Map { .. })
+                                    | Some(TypeKind::Set { .. })
+                                    | Some(TypeKind::Array { .. }) => {
+                                        box_struct_field_value(ctx, val, field_tid)
                                     }
                                     _ => val,
                                 };
+                                if let Some(old_kind) = &field_kind {
+                                    if let Ok(old_val) = ctx.builder.build_load(
+                                        ctx.ptr_type(),
+                                        field_ptr,
+                                        "fieldset_old",
+                                    ) {
+                                        let old_ptr = if old_val.is_pointer_value() {
+                                            Some(old_val.into_pointer_value())
+                                        } else if old_val.is_int_value() {
+                                            ctx.builder.build_int_to_ptr(
+                                                old_val.into_int_value(),
+                                                ctx.ptr_type(),
+                                                "fieldset_old_i2p",
+                                            ).ok()
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(old) = old_ptr {
+                                            match old_kind {
+                                                TypeKind::Str => {
+                                                    super::memory::drop_pointer(ctx, old);
+                                                }
+                                                TypeKind::Map { key, value } => {
+                                                    super::memory::drop_map(
+                                                        ctx, old, *key, *value,
+                                                    );
+                                                    super::memory::drop_pointer(ctx, old);
+                                                }
+                                                TypeKind::Set { element } => {
+                                                    super::memory::drop_std_set_at(
+                                                        ctx, old, *element,
+                                                    );
+                                                    super::memory::drop_pointer(ctx, old);
+                                                }
+                                                TypeKind::Array { element } => {
+                                                    super::memory::drop_std_array_at(
+                                                        ctx, old, *element,
+                                                    );
+                                                    super::memory::drop_pointer(ctx, old);
+                                                }
+                                                TypeKind::Struct { def } => {
+                                                    let std_array_elem = field_tid
+                                                        .and_then(|ftid| {
+                                                            ctx.type_registry
+                                                                .struct_type_args(ftid)
+                                                                .and_then(
+                                                                    |(origin, args)| {
+                                                                        if origin == doo_core::constants::STD_ARRAY_TYPE {
+                                                                            args.first().copied()
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    },
+                                                                )
+                                                        });
+                                                    if let Some(elem) = std_array_elem {
+                                                        super::memory::drop_std_array_at(
+                                                            ctx, old, elem,
+                                                        );
+                                                        super::memory::drop_pointer(ctx, old);
+                                                    } else {
+                                                        let nname =
+                                                            def.name.resolve().to_string();
+                                                        let npairs: Vec<_> = def
+                                                            .fields
+                                                            .iter()
+                                                            .map(|f| {
+                                                                (
+                                                                    f.name
+                                                                        .resolve()
+                                                                        .to_string(),
+                                                                    f.type_id,
+                                                                )
+                                                            })
+                                                            .collect();
+                                                        super::memory::drop_struct_box(
+                                                            ctx,
+                                                            old,
+                                                            field_tid,
+                                                            &nname,
+                                                            &npairs,
+                                                        );
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
                                 ctx.builder.build_store(field_ptr, stored).ok();
                             }
                         }
@@ -980,7 +1065,10 @@ fn box_escaping_payload<'ctx>(
     };
     let boxed_kind = matches!(
         ctx.get_type_kind(tid),
-        Some(TypeKind::Struct { .. }) | Some(TypeKind::Array { .. }) | Some(TypeKind::Map { .. })
+        Some(TypeKind::Struct { .. })
+            | Some(TypeKind::Array { .. })
+            | Some(TypeKind::Map { .. })
+            | Some(TypeKind::Set { .. })
     );
     if !boxed_kind || !val.is_pointer_value() {
         return val;

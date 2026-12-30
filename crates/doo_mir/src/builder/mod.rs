@@ -54,6 +54,16 @@ pub struct MirBuilder<'a> {
     /// The enclosing HIR function's declared return TypeId — used by
     /// reserved constructors (`None`) to size the Option payload.
     pub(crate) current_return_type: Option<CoreTypeId>,
+    /// The current function's (mangled, monomorphized) name —
+    /// namespaces ownership-decision lookups. Specializations of one
+    /// generic share source spans, so (name, span) alone reads
+    /// another specialization's decision.
+    pub(crate) current_function_name: String,
+    /// The current function's parameter names. Struct args travel as
+    /// pointers to CALLER slots (the call ABI borrows) — a consuming
+    /// use of a param (Move decision) must deep-clone, never move the
+    /// bytes out: the caller drops the argument after the call.
+    pub(crate) current_params: std::collections::BTreeSet<String>,
     /// Current block index.
     pub(crate) current_block: usize,
     /// Temporary counter for unique names.
@@ -147,6 +157,8 @@ impl<'a> MirBuilder<'a> {
         Self {
             current_func: None,
             current_return_type: None,
+            current_function_name: String::new(),
+            current_params: std::collections::BTreeSet::new(),
             current_block: 0,
             temp_counter: 0,
             block_counter: 0,
@@ -179,6 +191,8 @@ impl<'a> MirBuilder<'a> {
         Self {
             current_func: None,
             current_return_type: None,
+            current_function_name: String::new(),
+            current_params: std::collections::BTreeSet::new(),
             current_block: 0,
             temp_counter: 0,
             block_counter: 0,
@@ -210,7 +224,9 @@ impl<'a> MirBuilder<'a> {
 
     /// Get the ownership decision for a variable at a specific span.
     pub(crate) fn get_ownership_decision(&self, name: &str, span: CoreSpan) -> Option<Decision> {
-        self.ownership_results.as_ref()?.get_decision(name, span)
+        self.ownership_results
+            .as_ref()?
+            .get_decision(&self.current_function_name, name, span)
     }
 
     /// Check if a name is a known module — either a core module or an imported package module.
@@ -487,8 +503,12 @@ impl<'a> MirBuilder<'a> {
         let saved_label = self.block_counter;
         let saved_temp_types = std::mem::take(&mut self.temp_types);
         let saved_container_kinds = std::mem::take(&mut self.container_kinds);
+        let saved_fn_name = std::mem::take(&mut self.current_function_name);
+        let saved_params = std::mem::take(&mut self.current_params);
 
         // Reset counters for closure
+        self.current_function_name = name.to_string();
+        self.current_params = params.iter().map(|(p, _)| p.clone()).collect();
         self.temp_counter = 0;
         self.block_counter = 0;
 
@@ -630,12 +650,20 @@ impl<'a> MirBuilder<'a> {
         self.block_counter = saved_label;
         self.temp_types = saved_temp_types;
         self.container_kinds = saved_container_kinds;
+        self.current_function_name = saved_fn_name;
+        self.current_params = saved_params;
 
         closure_func
     }
 
     /// Build MIR for a function.
     fn build_function(&mut self, hir: &HirFunction) -> MirFunction {
+        self.current_function_name = hir.name.clone();
+        self.current_params = hir
+            .params
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
         self.temp_counter = 0;
         self.block_counter = 0;
         self.container_kinds.clear();

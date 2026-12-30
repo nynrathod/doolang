@@ -49,6 +49,12 @@ pub struct Lower {
     /// Known qualified methods: maps (TypeName, MethodName) pairs for associated functions.
     /// e.g., Server.get -> ("Server", "get"), Database.Postgres -> ("Database", "Postgres")
     known_qualified_methods: FxHashMap<String, FxHashSet<String>>,
+    /// Standalone function return-type annotations (name -> TypeExpr),
+    /// collected in the pre-pass. The ownership hoisting peek resolves
+    /// call results through them: a call returning an owning kind
+    /// (Str/struct/collection) in an argument or discarded position is
+    /// an unowned temp that never drops unless hoisted into a binding.
+    pub(crate) fn_return_types: FxHashMap<String, ast::TypeExpr>,
     /// Compile-time constants declared at module level (name -> AST expression).
     /// When an identifier resolves to a known const, its expression is inlined at the use site.
     pub(crate) known_consts: FxHashMap<String, ast::Expr>,
@@ -119,6 +125,8 @@ impl Lower {
             hoisted_items: Vec::new(),
             known_functions: FxHashSet::default(),
             known_qualified_methods: FxHashMap::default(),
+            /// Standalone function return annotations (name -> TypeExpr)
+            fn_return_types: FxHashMap::default(),
             known_consts: FxHashMap::default(),
             method_self_mut: FxHashMap::default(),
             binding_muts: FxHashMap::default(),
@@ -202,7 +210,7 @@ impl Lower {
     /// Structs/collections/Optionals always (their drop glue runs);
     /// Str only with heap provenance (it needs an explicit free —
     /// binding-level Str drops stay no-op for statics).
-    pub(crate) fn arg_needs_hoisting(&self, expr: &ast::Expr, registry: &mut TypeRegistry) -> bool {
+    pub(crate) fn arg_needs_hoisting(&mut self, expr: &ast::Expr, registry: &mut TypeRegistry) -> bool {
         match &expr.kind {
             ast::ExprKind::Ident(_) => false, // bindings own themselves
             ast::ExprKind::IntLit(_)
@@ -233,7 +241,7 @@ impl Lower {
 
     /// Struct/collection/Str-typed expression probe. Ints/floats/
     /// bools never hoist (no drop, zero cost).
-    fn expr_owning_kind(&self, expr: &ast::Expr, registry: &mut TypeRegistry) -> bool {
+    fn expr_owning_kind(&mut self, expr: &ast::Expr, registry: &mut TypeRegistry) -> bool {
         use doo_core::types::TypeKind;
         // The expression's own shape tells the type for literals;
         // identifiers resolve through var_types.
@@ -242,20 +250,51 @@ impl Lower {
                 true
             }
             ast::ExprKind::StructLit { .. } => true,
-            ast::ExprKind::Binary { op, .. } => {
-                // Concat and coalesce both materialize owned
-                // temporaries (a Str-typed coalesce's fallback is
-                // heap-ified at lowering; the payload is an owned
-                // snapshot by the call contract).
-                (matches!(op, ast::BinaryOp::Add | ast::BinaryOp::NullCoalesce))
-                    && self.expr_type_is_strish(expr)
+            ast::ExprKind::Binary { op, left, right } => {
+                // Concat materializes an owned Str temporary (the
+                // heap-ified concat result).
+                if matches!(op, ast::BinaryOp::Add) && self.expr_type_is_strish(expr) {
+                    return true;
+                }
+                // A coalesce's result type IS its fallback's type.
+                // Owned-kind results (Str fallbacks, struct/collection
+                // literals, or an Optional<owned> identifier lhs)
+                // must hoist: the unbound coalesce result is a temp
+                // whose drop never runs otherwise (the missing
+                // coalesce-receiver destructor).
+                if matches!(op, ast::BinaryOp::NullCoalesce) {
+                    if self.expr_type_is_strish(expr) {
+                        return true;
+                    }
+                    if self.expr_owning_kind(right, registry) {
+                        return true;
+                    }
+                    if let ast::ExprKind::Ident(_) = left.kind {
+                        if let Some(t) = self.peek_expr_type(left, registry) {
+                            if let Some(TypeKind::Optional { inner }) =
+                                registry.get(t).map(|i| i.kind.clone())
+                            {
+                                return matches!(
+                                    registry.get(inner).map(|i| i.kind.clone()),
+                                    Some(TypeKind::Str)
+                                        | Some(TypeKind::Struct { .. })
+                                        | Some(TypeKind::Array { .. })
+                                        | Some(TypeKind::Map { .. })
+                                        | Some(TypeKind::Set { .. })
+                                );
+                            }
+                        }
+                    }
+                }
+                false
             }
             _ => {
-                // Calls/method calls/field reads: try the typed
-                // lowering's recorded types via a light peek —
-                // only Str-typed results matter here (struct returns
-                // travel as pointers whose drop the callee never
-                // runs — hoisting gives them one owner).
+                // Calls (resolved through their return annotations)
+                // and field reads: the light peek decides. A result of
+                // an owning kind in an argument or discarded position
+                // is an unowned temp — hoisting gives it exactly one
+                // owner, the binding, whose drop runs at the
+                // statement's end.
                 let ty = self.peek_expr_type(expr, registry);
                 ty.map(|t| {
                     matches!(
@@ -274,12 +313,27 @@ impl Lower {
     }
 
     /// A type peek WITHOUT lowering: identifiers through var_types;
-    /// calls/methods are NOT resolved here (they return None — the
-    /// hoist decision then falls back to the syntactic shape only).
-    fn peek_expr_type(&self, expr: &ast::Expr, _registry: &mut TypeRegistry) -> Option<TypeId> {
+    /// standalone function calls resolve through the pre-collected
+    /// return annotations (methods stay unresolved — their return
+    /// depends on the receiver's instantiation, which the syntactic
+    /// peek cannot know).
+    fn peek_expr_type(&mut self, expr: &ast::Expr, registry: &mut TypeRegistry) -> Option<TypeId> {
         match &expr.kind {
             ast::ExprKind::Ident(name) => {
                 self.var_types.get(&self.resolve_name(name)).copied()
+            }
+            // A standalone call's declared return annotation, resolved
+            // through the registry. A call result of an owning kind in
+            // an argument or discarded position is an unowned temp —
+            // without the hoist it never drops (the discarded-call and
+            // call-argument leak class).
+            ast::ExprKind::Call { func, .. } => {
+                if let ast::ExprKind::Ident(name) = &func.kind {
+                    if let Some(rt) = self.fn_return_types.get(name).cloned() {
+                        return Some(self.resolve_type_expr(&rt, registry));
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -315,7 +369,19 @@ impl Lower {
         registry: &mut TypeRegistry,
     ) {
         match &mut stmt.kind {
-            ast::StmtKind::Expr(e) => self.hoist_in_expr(e, hoists, registry),
+            ast::StmtKind::Expr(e) => {
+                self.hoist_in_expr(e, hoists, registry);
+                // A discarded standalone-call statement whose result
+                // OWNS heap data (`makeRec(50);`) must not leak: bind
+                // the temp so it drops at the statement's end (Rust:
+                // expression temporaries drop at the statement's end).
+                // Method-call results are excluded — their MIR temps
+                // already drop through the collection machinery, and
+                // hoisting would double-drop.
+                if matches!(e.kind, ast::ExprKind::Call { .. }) {
+                    self.hoist_one_arg(e, hoists, registry);
+                }
+            }
             ast::StmtKind::Let { value, .. } => self.hoist_in_expr(value, hoists, registry),
             ast::StmtKind::Assign { value, .. } => self.hoist_in_expr(value, hoists, registry),
             // `if cond(args) { ... }`: the condition evaluates once;
@@ -336,6 +402,16 @@ impl Lower {
             ast::StmtKind::Return(values) => {
                 for v in values.iter_mut() {
                     self.hoist_in_expr(v, hoists, registry);
+                }
+            }
+            // `print(a, (r ?? d).x, ...)`: the statement's owned
+            // temporaries live to the statement's end — hoist the
+            // owned-kind args so their drops run (an unbound nested
+            // temp otherwise never drops — the missing
+            // coalesce-receiver destructor).
+            ast::StmtKind::Print(exprs) => {
+                for e in exprs.iter_mut() {
+                    self.hoist_one_arg(e, hoists, registry);
                 }
             }
             _ => {}
@@ -378,7 +454,13 @@ impl Lower {
                 self.hoist_in_expr(right, hoists, registry);
             }
             ast::ExprKind::Field { object, .. } => {
-                self.hoist_in_expr(object, hoists, registry);
+                // The object of a field access may be an owned
+                // temporary (`(r ?? fallback).id`, `makeNode().id`):
+                // hoist it so its release runs at the statement's end
+                // — an unbound nested temp's drop never runs (the
+                // missing coalesce-receiver destructor). Ident
+                // objects (bindings) own themselves and never hoist.
+                self.hoist_one_arg(object, hoists, registry);
             }
             ast::ExprKind::Index { object, index } => {
                 self.hoist_in_expr(object, hoists, registry);
@@ -437,6 +519,20 @@ impl Lower {
             ast::ExprKind::TupleLit(elems) => {
                 for e in elems.iter_mut() {
                     self.hoist_in_expr(e, hoists, registry);
+                }
+            }
+            // Set literals: the desugared per-element add() calls are
+            // SYNTHETIC statements — the source-level hoisting pass
+            // must hoist the owned element temporaries itself, or
+            // their ownership leaks (the set-literal element leak:
+            // add stores a CLONE, but the incoming literal never
+            // dropped). Array/map literals are NOT here: their
+            // elements MOVE into the buffer bitwise (no incoming
+            // temp drop is owed — hoisting them would drop moved
+            // bytes twice).
+            ast::ExprKind::SetLit(els) => {
+                for e in els.iter_mut() {
+                    self.hoist_one_arg(e, hoists, registry);
                 }
             }
             _ => {}
@@ -794,6 +890,9 @@ impl Lower {
                 } else {
                     // Standalone function only
                     self.known_functions.insert(f.name.clone());
+                    if let Some(ref rt) = f.return_type {
+                        self.fn_return_types.insert(f.name.clone(), rt.clone());
+                    }
                 }
             }
         }
@@ -845,6 +944,9 @@ impl Lower {
                     } else {
                         // Standalone function only
                         self.known_functions.insert(f.name.clone());
+                        if let Some(ref rt) = f.return_type {
+                            self.fn_return_types.insert(f.name.clone(), rt.clone());
+                        }
                     }
                 }
                 Item::Impl(impl_decl) => {

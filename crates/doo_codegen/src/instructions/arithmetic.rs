@@ -435,16 +435,31 @@ fn emit_null_coalesce<'ctx>(
         ctx.set_variable_type(&resolve(*dest), t);
     }
 
-    // The pair {tag, payload}, in whichever form it arrived.
-    let pair = if lhs.is_struct_value() {
+    // A pair VALUE (an aggregate return / rebuilt pair) materializes
+    // into a fresh slot, and the source TEMP retargets to the slot:
+    // the owned-payload move below zeroes the slot's tag, so the
+    // temp's own statement-end drop reads a consumed pair instead of
+    // re-dropping the moved payload (the `m.remove(k) ?? d` stray
+    // destructor on freed bytes + the double free after it).
+    let lhs = if lhs.is_struct_value() {
         let s = lhs.into_struct_value();
         let fields = s.get_type().get_field_types();
         if fields.len() == 2 && fields[0].is_int_type() {
-            Some(s)
+            let slot = ctx.alloca_in_entry_block(s.get_type(), "coalesce_pair_slot")?;
+            ctx.builder.build_store(slot, s).ok()?;
+            if let MirOperand::Temp(name) = lhs_op {
+                ctx.set_temp(&resolve(*name), slot.into());
+            }
+            slot.into()
         } else {
-            None
+            lhs
         }
-    } else if lhs.is_pointer_value() {
+    } else {
+        lhs
+    };
+
+    // The pair {tag, payload}, in whichever form it arrived.
+    let pair = if lhs.is_pointer_value() {
         let elem = payload_ty?;
         let pair_ty = ctx
             .context
@@ -652,6 +667,11 @@ fn emit_null_coalesce_owned<'ctx>(
             .build_store(slot, ctx.context.i64_type().const_zero());
     }
     ctx.builder.build_unconditional_branch(merge_bb).ok()?;
+    // The some-path's LAST block: the fallback drop and box releases
+    // inside this branch SPLIT basic blocks (null-checked frees,
+    // clone phis) — the merge phi's predecessor is whatever block
+    // the builder sits in NOW, not the branch's entry block.
+    let then_end = ctx.builder.get_insert_block()?;
 
     // None: the fallback is the result — ownership flows through the
     // phi, dropped wherever the result's lifetime ends.
@@ -663,7 +683,7 @@ fn emit_null_coalesce_owned<'ctx>(
         .builder
         .build_phi(rhs.get_type(), "coalesce_owned_phi")
         .ok()?;
-    phi.add_incoming(&[(&some_val, then_bb), (&rhs, else_bb)]);
+    phi.add_incoming(&[(&some_val, then_end), (&rhs, else_bb)]);
     Some(phi.as_basic_value())
 }
 
@@ -759,6 +779,10 @@ fn emit_null_coalesce_tagged_phi<'ctx>(
         rhs
     };
     ctx.builder.build_unconditional_branch(merge_bb).ok()?;
+    // The some-path's LAST block (block-splitting helpers above —
+    // payload loads through pointer conversions — may have split
+    // then_bb; the phi's predecessor must be the actual final block).
+    let then_end = ctx.builder.get_insert_block()?;
 
     // None: yield the fallback.
     ctx.builder.position_at_end(else_bb);
@@ -766,7 +790,7 @@ fn emit_null_coalesce_tagged_phi<'ctx>(
 
     ctx.builder.position_at_end(merge_bb);
     let phi = ctx.builder.build_phi(rhs.get_type(), "coalesce_phi").ok()?;
-    phi.add_incoming(&[(&some_val, then_bb), (&rhs, else_bb)]);
+    phi.add_incoming(&[(&some_val, then_end), (&rhs, else_bb)]);
     Some(phi.as_basic_value())
 }
 

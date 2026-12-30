@@ -21,6 +21,14 @@ pub(crate) fn map_spec_name(key_display: String, value_display: String) -> Strin
     )
 }
 
+/// The Set<T> specialization struct name for an element's display
+/// name — the same formula the monomorphizer's
+/// `get_or_create_struct_specialization` uses, so a `#{T}` TypeId
+/// and the corresponding Set__T struct resolve to one LLVM layout.
+pub(crate) fn set_spec_name(elem_display: String) -> String {
+    doo_core::constants::mangle_specialization("Set", &[elem_display])
+}
+
 use super::CodegenContext;
 use rustc_hash::FxHashMap;
 
@@ -199,6 +207,14 @@ impl<'ctx> CodegenContext<'ctx> {
             TypeKind::Map { key, value } => Some(map_spec_name(
                 self.type_registry.display_name(*key),
                 self.type_registry.display_name(*value),
+            )),
+            // Same for `#{T}` / Set<T>: the syntax kind names the
+            // Set__<T> specialization. Without this, a set's memory
+            // representation degenerates to a bare i64 word — buffers
+            // stored it bitwise (aliasing the source) and drop glue
+            // emitted nothing (the map-of-set teardown leak).
+            TypeKind::Set { element } => Some(set_spec_name(
+                self.type_registry.display_name(*element),
             )),
             _ => None,
         }

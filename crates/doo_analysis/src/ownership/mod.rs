@@ -32,15 +32,27 @@ use rustc_hash::{FxHashMap, FxHashSet};
 // ============================================================================
 
 /// Key for identifying a specific variable use location.
+///
+/// `function` namespaces the key: monomorphization runs BEFORE the
+/// ownership analysis, so every specialization of one generic (e.g.
+/// Map<Int, Node> and Map<Node, Unit>) shares identical source spans
+/// for its locals. Keying by (name, span) alone let one
+/// specialization's decision OVERWRITE another's — a Copy decision
+/// from a POD instantiation replaced the Move decision of an
+/// owned-value instantiation, and the drop inserter then released a
+/// moved-out value (the set-remove + map-remove `??` extra
+/// destructor and double free).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UseLocation {
+    pub function: String,
     pub name: String,
     pub span: Span,
 }
 
 impl UseLocation {
-    pub fn new(name: impl Into<String>, span: Span) -> Self {
+    pub fn new(function: impl Into<String>, name: impl Into<String>, span: Span) -> Self {
         Self {
+            function: function.into(),
             name: name.into(),
             span,
         }
@@ -60,14 +72,26 @@ impl OwnershipResults {
         }
     }
 
-    pub fn record(&mut self, name: impl Into<String>, span: Span, decision: Decision) {
+    pub fn record(
+        &mut self,
+        function: impl Into<String>,
+        name: impl Into<String>,
+        span: Span,
+        decision: Decision,
+    ) {
         self.decisions
-            .insert(UseLocation::new(name, span), decision);
+            .insert(UseLocation::new(function, name, span), decision);
     }
 
-    pub fn get_decision(&self, name: &str, span: Span) -> Option<Decision> {
+    pub fn get_decision(
+        &self,
+        function: impl AsRef<str>,
+        name: &str,
+        span: Span,
+    ) -> Option<Decision> {
         self.decisions
             .get(&UseLocation {
+                function: function.as_ref().to_string(),
                 name: name.to_string(),
                 span,
             })
@@ -421,6 +445,12 @@ impl ClosureCaptureAnalyzer {
 
 #[derive(Debug, Clone, Default)]
 pub struct ThirOwnershipResults {
+    /// The function the decisions belong to — set by the analyzer
+    /// before each function's pass (monomorphized specializations of
+    /// one generic share source spans; without this namespace one
+    /// specialization's decision overwrites another's at the same
+    /// (name, span) key).
+    current_function: String,
     decisions: FxHashMap<UseLocation, OwnershipDecision>,
     moved: FxHashMap<String, Span>,
     needs_drop_set: FxHashSet<String>,
@@ -432,16 +462,33 @@ impl ThirOwnershipResults {
         Self::default()
     }
 
+    pub fn set_current_function(&mut self, function: impl Into<String>) {
+        self.current_function = function.into();
+    }
+
+    pub fn current_function(&self) -> &str {
+        &self.current_function
+    }
+
     pub fn record(&mut self, name: &str, span: Span, decision: OwnershipDecision) {
-        self.decisions
-            .insert(UseLocation::new(name, span), decision);
+        self.decisions.insert(
+            UseLocation::new(self.current_function.clone(), name, span),
+            decision,
+        );
         if decision == OwnershipDecision::Move {
             self.moved.insert(name.to_string(), span);
         }
     }
 
-    pub fn get_decision(&self, name: &str, span: Span) -> Option<OwnershipDecision> {
-        self.decisions.get(&UseLocation::new(name, span)).copied()
+    pub fn get_decision(
+        &self,
+        function: impl AsRef<str>,
+        name: &str,
+        span: Span,
+    ) -> Option<OwnershipDecision> {
+        self.decisions
+            .get(&UseLocation::new(function.as_ref(), name, span))
+            .copied()
     }
 
     pub fn is_moved(&self, name: &str) -> bool {
@@ -498,6 +545,11 @@ pub struct ThirOwnershipAnalyzer<'a> {
     /// Functions, statics, consts, globals: program-level names that are
     /// never move-tracked (they are not owned local values).
     non_movable: FxHashSet<String>,
+    /// The current function's parameter names. A param's storage is the
+    /// CALLER's slot (the call ABI borrows); a last READ of a param is
+    /// still a read — the liveness fallback must not Move it (a Move
+    /// would suppress the caller's drop and alias the bytes).
+    current_params: std::collections::BTreeSet<String>,
     errors: Vec<OwnershipError>,
 }
 
@@ -509,6 +561,7 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
             use_counts: FxHashMap::default(),
             mutable_vars: FxHashSet::default(),
             non_movable: FxHashSet::default(),
+            current_params: std::collections::BTreeSet::new(),
             errors: Vec::new(),
         }
     }
@@ -524,6 +577,10 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
     pub fn analyze_function(&mut self, func: &ThirFunction) -> ThirOwnershipResults {
         self.use_counts.clear();
         self.mutable_vars.clear();
+        self.current_params = func.params.iter().map(|p| p.name.clone()).collect();
+        // Namespace this function's decisions — specializations of
+        // one generic share source spans (see UseLocation).
+        self.results.set_current_function(&func.name);
 
         for param in &func.params {
             if let Some(ty) = param.ty {
@@ -1097,7 +1154,11 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
 
         if consuming {
             // Consuming position (let/assign/return/literal element/go):
-            // full ownership transfers (Part III §5).
+            // full ownership transfers (Part III §5). For a PARAM the
+            // "transfer" is realized as a deep clone downstream (the
+            // MIR builder turns a param Move into a clone) — the
+            // caller's storage is borrowed by the call ABI and stays
+            // the caller's to drop.
             self.results.record(name, use_span, OwnershipDecision::Move);
             return;
         }
@@ -1110,8 +1171,27 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
             .map(|uses| uses.iter().filter(|s| s.start > use_span.start).count())
             .unwrap_or(0);
 
+        // A non-Copy PARAM's last read is still a READ: params travel
+        // as pointers to caller slots, so a liveness Move would (a)
+        // suppress the caller's drop of the same bytes and (b) emit a
+        // bitwise alias into whatever consumed the value — a double
+        // free (struct-literal fields of params, the wrap() defect) or
+        // a leaked defensive clone (the Str.eq last-read). The caller
+        // owns the storage; reads borrow.
         if future_uses == 0 {
-            self.results.record(name, use_span, OwnershipDecision::Move);
+            let is_param = self.current_params.contains(name);
+            let param_owned = is_param
+                && self
+                    .results
+                    .var_type(name)
+                    .map(|t| !is_copy(t, self.registry))
+                    .unwrap_or(false);
+            if param_owned {
+                self.results
+                    .record(name, use_span, OwnershipDecision::Borrow);
+            } else {
+                self.results.record(name, use_span, OwnershipDecision::Move);
+            }
         } else {
             self.results
                 .record(name, use_span, OwnershipDecision::Borrow);

@@ -99,15 +99,17 @@ say "== set ownership (every destructor exactly once) =="
 #   D12 D11  operand b at its last use
 #   D12 D10 D11  the union result u
 # (v1 gaps fixed: incoming temps in `if` conditions now hoist and
-# release; insertIfAbsent no longer double-drops the duplicate key.)
+# release; insertIfAbsent no longer double-drops the duplicate key;
+# set-literal element temps hoist with the synthetic add statements
+# — 24 total, verified leak-free.)
 OUT=$(doo run test_set_ownership.doo 2>/dev/null | grep -v "Compiled\|hint:")
 if echo "$OUT" | grep -q "SET OWNERSHIP PASSED"; then
     D_COUNT=$(echo "$OUT" | grep -c "^D ")
-    if [ "$D_COUNT" = "20" ]; then
-        ok "test_set_ownership.doo (20 drops, exactly once)"
+    if [ "$D_COUNT" = "24" ]; then
+        ok "test_set_ownership.doo (24 drops, exactly once)"
     else
-        bad "test_set_ownership.doo (want 20 drops, got $D_COUNT)"
-        echo "$OUT" | grep "^D " | head -20
+        bad "test_set_ownership.doo (want 24 drops, got $D_COUNT)"
+        echo "$OUT" | grep "^D " | head -24
     fi
 else
     bad "test_set_ownership.doo"
@@ -115,6 +117,19 @@ else
 fi
 
 # ---------------------------------------------------------------- drop glue
+say "== ownership regressions (R1–R4 + expression re-audit, exact drop sequences) =="
+
+# Every known repro from the 0.5.0 ownership audit, as permanent
+# regression tests. Each carries its EXACT expected output (destructor
+# sequence) in an EXPECT header; every live value drops exactly once,
+# verified leak-free under an LD_PRELOAD allocation tracer when the
+# fixes landed (see the audit report for the traces).
+check_expect test_own_regression_field_boxes.doo  # R1: aggregate-return/box leaks
+check_expect test_own_regression_churn.doo        # R2: swap-removal double-drop
+check_expect test_own_regression_coalesce.doo     # R3: cross-function ?? destruction
+check_expect test_own_regression_nested.doo       # R4: nested collection teardown
+check_expect test_own_regression_expr.doo          # §7: expression re-audit shapes
+
 say "== drop-glue sequence (every destructor exactly once) =="
 
 # The expected exact sequence: every element drops exactly once, at the

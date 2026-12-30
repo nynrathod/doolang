@@ -14,6 +14,8 @@ mod locals;
 mod metadata;
 mod type_cache;
 
+pub(crate) use metadata::set_spec_name;
+
 use doo_core::types::{builtin, TypeId, TypeKind, TypeRegistry};
 use inkwell::attributes::AttributeLoc;
 use inkwell::builder::Builder;
@@ -351,6 +353,7 @@ impl<'ctx> CodegenContext<'ctx> {
                         TypeKind::Struct { .. }
                             | TypeKind::Array { .. }
                             | TypeKind::Map { .. }
+                            | TypeKind::Set { .. }
                             | TypeKind::Function { .. }
                     )
                 })
@@ -378,7 +381,10 @@ impl<'ctx> CodegenContext<'ctx> {
             .map(|info| {
                 matches!(
                     info.kind,
-                    TypeKind::Struct { .. } | TypeKind::Array { .. } | TypeKind::Map { .. }
+                    TypeKind::Struct { .. }
+                        | TypeKind::Array { .. }
+                        | TypeKind::Map { .. }
+                        | TypeKind::Set { .. }
                 )
             })
             .unwrap_or(false)

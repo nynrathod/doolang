@@ -301,6 +301,14 @@ impl<'ctx> InstructionHandler<'ctx> for MemoryHandler {
                 if let Some(name) = struct_name {
                     ctx.set_temp_struct_type(&dest_str, &name);
                 }
+                // Propagate the variable type too — the deep-clone
+                // dispatch (emit_deep_clone) reads the source's type
+                // through it; without the propagation a borrow temp
+                // falls to the unknown-type pass-through and a
+                // consuming clone would alias instead of copy.
+                if let Some(src_type) = ctx.get_variable_type(&src_str) {
+                    ctx.set_variable_type(&dest_str, src_type);
+                }
                 ctx.set_local(dest_str.clone(), val);
                 // Track borrow origin so mutating operations can store back
                 ctx.set_borrow_origin(&dest_str, &src_str);
@@ -438,6 +446,16 @@ pub(crate) fn emit_deep_clone<'ctx>(
     // Try to get the TypeId for the source variable
     let type_id = get_operand_name(src).and_then(|name| ctx.get_variable_type(&name));
 
+    // A deep clone preserves the source's Doo type by construction —
+    // propagate the variable type to the clone's dest. Downstream
+    // consumers read it off the RESULT name: the ClosureCall resolves
+    // its calling convention through the closure operand's type (a
+    // clone without it falls to the uniform i64 ABI and typed
+    // params/returns corrupt), and drop glue reads element kinds.
+    if let Some(tid) = type_id {
+        ctx.set_variable_type(dest, tid);
+    }
+
     // Get the TypeKind if we have a TypeId
     // CRITICAL: Resolve TypeRef to the actual type to handle imported types correctly
     let type_kind = type_id.and_then(|tid| {
@@ -513,7 +531,18 @@ pub(crate) fn emit_deep_clone_val<'ctx>(
         Some(TypeKind::Struct { def }) => {
             // Propagate struct type association
             ctx.set_temp_struct_type(dest, def.name.resolve());
-            if val.is_pointer_value() {
+            let src = if val.is_pointer_value() {
+                Some(val.into_pointer_value())
+            } else if val.is_int_value() {
+                // An i64-coerced struct value is the slot pointer as
+                // a word — clone through it, never bitwise.
+                ctx.builder
+                    .build_int_to_ptr(val.into_int_value(), ctx.ptr_type(), "clone_struct_i2p")
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(src_ptr) = src {
                 // Extract just name and type for clone_struct (visibility not needed)
                 let struct_name = def.name.resolve().to_string();
                 let field_pairs: Vec<_> = def
@@ -521,7 +550,7 @@ pub(crate) fn emit_deep_clone_val<'ctx>(
                     .iter()
                     .map(|f| (f.name.resolve().to_string(), f.type_id))
                     .collect();
-                clone_struct(ctx, val.into_pointer_value(), &struct_name, &field_pairs)
+                clone_struct(ctx, src_ptr, &struct_name, &field_pairs)
                     .map(|p| p.into())
                     .unwrap_or(val)
             } else {
@@ -531,8 +560,17 @@ pub(crate) fn emit_deep_clone_val<'ctx>(
 
         // Array: allocate new array and clone elements
         Some(TypeKind::Array { element }) => {
-            if val.is_pointer_value() {
-                clone_array(ctx, val.into_pointer_value(), *element)
+            let src = if val.is_pointer_value() {
+                Some(val.into_pointer_value())
+            } else if val.is_int_value() {
+                ctx.builder
+                    .build_int_to_ptr(val.into_int_value(), ctx.ptr_type(), "clone_arr_i2p")
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(src_ptr) = src {
+                clone_array(ctx, src_ptr, *element)
                     .map(|p| p.into())
                     .unwrap_or(val)
             } else {
@@ -549,6 +587,17 @@ pub(crate) fn emit_deep_clone_val<'ctx>(
             } else if val.is_struct_value() {
                 let slot = val_alloca(ctx, val);
                 clone_map(ctx, slot, *key, *value)
+                    .map(|p| p.into())
+                    .unwrap_or(val)
+            } else if val.is_int_value() {
+                // A map value coerced to i64 (the slot pointer as a
+                // word): recover the pointer and clone — returning it
+                // bitwise would alias the source's buffers.
+                let slot = ctx
+                    .builder
+                    .build_int_to_ptr(val.into_int_value(), ctx.ptr_type(), "clone_map_i2p")
+                    .ok();
+                slot.and_then(|p| clone_map(ctx, p, *key, *value))
                     .map(|p| p.into())
                     .unwrap_or(val)
             } else {
@@ -569,6 +618,16 @@ pub(crate) fn emit_deep_clone_val<'ctx>(
             } else if val.is_struct_value() {
                 let slot = val_alloca(ctx, val);
                 clone_set(ctx, slot, *element)
+                    .map(|p| p.into())
+                    .unwrap_or(val)
+            } else if val.is_int_value() {
+                // Same recovery as maps: an i64-coerced set value is
+                // the slot pointer as a word.
+                let slot = ctx
+                    .builder
+                    .build_int_to_ptr(val.into_int_value(), ctx.ptr_type(), "clone_set_i2p")
+                    .ok();
+                slot.and_then(|p| clone_set(ctx, p, *element))
                     .map(|p| p.into())
                     .unwrap_or(val)
             } else {
@@ -740,6 +799,37 @@ pub(crate) fn clone_string<'ctx>(
     Some(safe_result)
 }
 
+/// Box an aggregate value: copy the bytes living at `slot` (an
+/// aggregate's stack slot) into a fresh heap box and return the box
+/// pointer. This is the store convention for struct fields and
+/// container boundaries — the box owns bytes that survive the
+/// creating frame (a stack slot would dangle once it returns).
+pub(crate) fn box_aggregate<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    slot: inkwell::values::PointerValue<'ctx>,
+    ty: doo_core::types::TypeId,
+) -> Option<inkwell::values::PointerValue<'ctx>> {
+    let mem_ty = ctx.get_llvm_memory_type(ty);
+    let agg = ctx.builder.build_load(mem_ty, slot, "box_agg_load").ok()?;
+    let size = mem_ty.size_of()?;
+    let malloc_fn = ctx
+        .module
+        .get_function(ffi_names::MALLOC)
+        .unwrap_or_else(|| {
+            let fn_ty = ctx.ptr_type().fn_type(&[ctx.context.i64_type().into()], false);
+            ctx.module.add_function(ffi_names::MALLOC, fn_ty, None)
+        });
+    let box_ptr = ctx
+        .builder
+        .build_call(malloc_fn, &[size.into()], "field_box")
+        .ok()?
+        .try_as_basic_value()
+        .basic()?
+        .into_pointer_value();
+    ctx.builder.build_store(box_ptr, agg).ok()?;
+    Some(box_ptr)
+}
+
 /// Clone a struct by allocating new memory and copying/cloning fields.
 ///
 /// IMPORTANT: Handles null pointers safely - if src_ptr is null, returns null.
@@ -859,7 +949,10 @@ pub(crate) fn clone_struct<'ctx>(
                     .unwrap_or(src_val)
             }
             Some(TypeKind::Struct { def }) if src_val.is_pointer_value() => {
-                // Deep-clone nested struct fields to prevent use-after-free
+                // Deep-clone nested struct fields. The clone lives in
+                // a stack slot — BOX it (the same convention as
+                // struct-literal stores) so the field owns heap bytes
+                // that survive the cloning frame.
                 let sn = def.name.resolve().to_string();
                 let fp: Vec<_> = def
                     .fields
@@ -867,19 +960,29 @@ pub(crate) fn clone_struct<'ctx>(
                     .map(|f| (f.name.resolve().to_string(), f.type_id))
                     .collect();
                 clone_struct(ctx, src_val.into_pointer_value(), &sn, &fp)
+                    .and_then(|slot| box_aggregate(ctx, slot, *field_type_id))
                     .map(|p| p.into())
                     .unwrap_or(src_val)
             }
             Some(TypeKind::Array { element }) if src_val.is_pointer_value() => {
-                // Deep-clone nested array fields
-                let elem_ty = element;
-                clone_array(ctx, src_val.into_pointer_value(), elem_ty)
+                // Deep-clone nested array fields, then box the clone.
+                clone_array(ctx, src_val.into_pointer_value(), element)
+                    .and_then(|slot| box_aggregate(ctx, slot, *field_type_id))
                     .map(|p| p.into())
                     .unwrap_or(src_val)
             }
             Some(TypeKind::Map { key, value }) if src_val.is_pointer_value() => {
-                // Deep-clone nested map fields
+                // Deep-clone nested map fields, then box the clone.
                 clone_map(ctx, src_val.into_pointer_value(), key, value)
+                    .and_then(|slot| box_aggregate(ctx, slot, *field_type_id))
+                    .map(|p| p.into())
+                    .unwrap_or(src_val)
+            }
+            Some(TypeKind::Set { element }) if src_val.is_pointer_value() => {
+                // Deep-clone nested set fields through the std Set
+                // clone (fresh inner map + fresh m box), then box it.
+                clone_set(ctx, src_val.into_pointer_value(), element)
+                    .and_then(|slot| box_aggregate(ctx, slot, *field_type_id))
                     .map(|p| p.into())
                     .unwrap_or(src_val)
             }
@@ -963,23 +1066,122 @@ pub(crate) fn clone_array<'ctx>(
 /// Clone a Map value: the std specialization
 /// `_method_Map_clone__<K>_<V>` implements the deep copy (hash table
 /// rebuild + per-entry value clone). The compiler only dispatches.
-/// Drop a Set value through the std Set drop specialization
-/// (Set.doo owns the algorithm — this is dispatch only).
+/// Drop a Set value COMPLETELY: the std Set drop specialization runs
+/// the contents teardown (Set.doo's drop → self.m.drop() releases the
+/// inner map's key/value drops and buffers), then the set's own heap
+/// box for that map — the `m` field box every Set struct create
+/// allocates — is released. One owner, exactly once.
 fn drop_set<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     ptr: inkwell::values::PointerValue<'ctx>,
     element: doo_core::types::TypeId,
 ) {
+    drop_std_set_at(ctx, ptr, element);
+}
+
+/// Full drop of a Set value at `set_ptr` (its `{ m: *mapbox }`
+/// storage — a binding slot, an inline buffer element, or a heap
+/// box; the storage itself is never freed here). Contents through
+/// the std Set drop spec, then the inner map's field box.
+pub(crate) fn drop_std_set_at<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    set_ptr: inkwell::values::PointerValue<'ctx>,
+    element: doo_core::types::TypeId,
+) {
     let elem_name = ctx.type_registry.display_name(element);
-    let fn_name = doo_core::constants::mangle_specialization(
+    let set_fn_name = doo_core::constants::mangle_specialization(
         &doo_core::constants::mangle_method("Set", "drop"),
-        &[elem_name],
+        &[elem_name.clone()],
     );
-    let f = ctx.module.get_function(&fn_name).unwrap_or_else(|| {
-        let fn_ty = ctx.context.void_type().fn_type(&[ctx.ptr_type().into()], false);
-        ctx.module.add_function(&fn_name, fn_ty, None)
-    });
-    let _ = ctx.builder.build_call(f, &[ptr.into()], "drop_std_set");
+    // The set struct type: { m: *mapbox } — the specialization the
+    // `#{T}` TypeId names (the same set_spec_name formula).
+    let set_struct_name = crate::context::set_spec_name(elem_name);
+    let set_struct_ty = ctx.get_or_build_struct_type(&set_struct_name);
+
+    // Load the m box pointer: field 0 of the set struct.
+    let load_m =
+        |ctx: &mut CodegenContext<'ctx>| -> Option<inkwell::values::PointerValue<'ctx>> {
+            let ty = set_struct_ty?;
+            let field = unsafe {
+                ctx.builder
+                    .build_gep(
+                        ty,
+                        set_ptr,
+                        &[
+                            ctx.context.i32_type().const_zero(),
+                            ctx.context.i32_type().const_zero(),
+                        ],
+                        "set_m_field",
+                    )
+                    .ok()?
+            };
+            let m = ctx.builder.build_load(ctx.ptr_type(), field, "set_m_box").ok()?;
+            if m.is_pointer_value() {
+                Some(m.into_pointer_value())
+            } else if m.is_int_value() {
+                ctx.builder
+                    .build_int_to_ptr(m.into_int_value(), ctx.ptr_type(), "set_m_i2p")
+                    .ok()
+            } else {
+                None
+            }
+        };
+
+    // Null-check the set pointer itself.
+    let is_null = match ctx.builder.build_is_null(set_ptr, "set_drop_is_null") {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let current_block = match ctx.builder.get_insert_block() {
+        Some(b) => b,
+        None => return,
+    };
+    let func = match current_block.get_parent() {
+        Some(f) => f,
+        None => return,
+    };
+    let do_block = ctx.context.append_basic_block(func, "set_drop_do");
+    let end_block = ctx.context.append_basic_block(func, "set_drop_end");
+    if ctx
+        .builder
+        .build_conditional_branch(is_null, end_block, do_block)
+        .is_err()
+    {
+        return;
+    }
+    ctx.builder.position_at_end(do_block);
+
+    // Contents: the std Set drop spec when stamped (always, for any
+    // Set__T the program instantiated); else the inner Map drop spec
+    // on the m box directly (the same teardown Set.doo would run).
+    if let Some(f) = ctx.module.get_function(&set_fn_name) {
+        let _ = ctx.builder.build_call(f, &[set_ptr.into()], "drop_std_set");
+    } else if let Some(m_box) = load_m(ctx) {
+        if let Ok(m_is_null) = ctx.builder.build_is_null(m_box, "set_m_null") {
+            let m_do = ctx.context.append_basic_block(func, "set_m_do");
+            let m_end = ctx.context.append_basic_block(func, "set_m_end");
+            // Skip (branch to m_end) when the box is null.
+            if ctx
+                .builder
+                .build_conditional_branch(m_is_null, m_end, m_do)
+                .is_ok()
+            {
+                ctx.builder.position_at_end(m_do);
+                if let Some(unit) = ctx.type_registry.lookup("Unit") {
+                    drop_map(ctx, m_box, element, unit);
+                }
+                ctx.builder.build_unconditional_branch(m_end).ok();
+                ctx.builder.position_at_end(m_end);
+            }
+        }
+    }
+
+    // The m field box: exactly-once release.
+    if let Some(m_box) = load_m(ctx) {
+        drop_pointer(ctx, m_box);
+    }
+    ctx.builder.build_unconditional_branch(end_block).ok();
+    ctx.builder.position_at_end(end_block);
 }
 
 /// Clone a Set value through the std Set clone specialization.
@@ -1004,27 +1206,22 @@ pub(crate) fn clone_set<'ctx>(
         .ok()?
         .try_as_basic_value()
         .basic()?;
-    let ptr = if cloned.is_pointer_value() {
-        cloned.into_pointer_value()
-    } else if cloned.is_struct_value() {
-        // A { ptr } boxed return: the set box pointer is field 0.
-        let field = ctx
-            .builder
-            .build_extract_value(cloned.into_struct_value(), 0, "set_clone_box")
-            .ok()?;
-        if field.is_pointer_value() {
-            field.into_pointer_value()
-        } else {
-            ctx.builder
-                .build_int_to_ptr(field.into_int_value(), ctx.ptr_type(), "set_clone_i2p")
-                .ok()?
-        }
+    // The clone returns the Set aggregate by value (a fresh { m }
+    // struct whose m is a fresh heap box) — materialize it into a
+    // slot and hand out the slot pointer, the value every consumer
+    // of a set value works through.
+    if cloned.is_struct_value() {
+        let struct_ty = cloned.into_struct_value().get_type();
+        let slot = ctx.alloca_in_entry_block(struct_ty, "std_clone_set_slot")?;
+        ctx.builder.build_store(slot, cloned).ok()?;
+        Some(slot)
+    } else if cloned.is_pointer_value() {
+        Some(cloned.into_pointer_value())
     } else {
         ctx.builder
             .build_int_to_ptr(cloned.into_int_value(), ctx.ptr_type(), "set_clone_i2p")
-            .ok()?
-    };
-    Some(ptr)
+            .ok()
+    }
 }
 
 pub(crate) fn clone_map<'ctx>(
@@ -1243,8 +1440,9 @@ pub fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, name: &str) {
                 }
             }
             // Set values (the #{T} kind, or Set__T struct
-            // specializations) drop through the std Set spec — the
-            // same rule as Map.
+            // specializations) drop COMPLETELY: the std Set spec runs
+            // the contents (inner map teardown), then the set's own
+            // m field box is released — one owner, exactly once.
             let set_element = match &kind {
                 TypeKind::Set { element } => Some(*element),
                 TypeKind::Struct { .. } => match ctx.type_registry.struct_type_args(ty) {
@@ -1254,6 +1452,23 @@ pub fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, name: &str) {
                 _ => None,
             };
             if let Some(element) = set_element {
+                if let Some(val) = ctx.get_value(name) {
+                    let ptr = if val.is_pointer_value() {
+                        Some(val.into_pointer_value())
+                    } else if val.is_int_value() {
+                        ctx.builder
+                            .build_int_to_ptr(val.into_int_value(), ctx.ptr_type(), "set_drop_i2p")
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if let Some(ptr) = ptr {
+                        drop_std_set_at(ctx, ptr, element);
+                        return;
+                    }
+                }
+                // Value unavailable (never-used binding): the std Set
+                // spec alone, best effort.
                 let elem_name = ctx.type_registry.display_name(element);
                 let fn_name = doo_core::constants::mangle_specialization(
                     &doo_core::constants::mangle_method("Set", "drop"),
@@ -1311,7 +1526,7 @@ fn get_or_declare_free<'ctx>(
 }
 
 /// Drop a pointer by calling free (with null check).
-fn drop_pointer<'ctx>(ctx: &mut CodegenContext<'ctx>, ptr: inkwell::values::PointerValue<'ctx>) {
+pub(crate) fn drop_pointer<'ctx>(ctx: &mut CodegenContext<'ctx>, ptr: inkwell::values::PointerValue<'ctx>) {
     // Null check before freeing
     let is_null = match ctx.builder.build_is_null(ptr, "is_null") {
         Ok(v) => v,
@@ -1354,11 +1569,140 @@ fn drop_string<'ctx>(ctx: &mut CodegenContext<'ctx>, ptr: inkwell::values::Point
     drop_pointer(ctx, ptr);
 }
 
+/// Release the heap BOXES of a struct's aggregate fields — after a
+/// user `drop` method ran. The convention: the user drop owns field
+/// CONTENTS (std Set's drop tears down its inner map; user drops
+/// release what they own); the glue owns the BOXES — mallocs made by
+/// box_struct_field_value that no user-visible pointer can name.
+/// Without this pass every struct with a user `drop` and a Map/Set/
+/// Array/struct field would leak its field boxes.
+fn release_struct_field_boxes<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    ptr: inkwell::values::PointerValue<'ctx>,
+    struct_name: &str,
+    fields: &[(String, doo_core::types::TypeId)],
+) {
+    let Some(struct_type) = ctx.lookup_struct_type(struct_name) else {
+        return;
+    };
+    for (idx, (_field_name, field_type_id)) in fields.iter().enumerate() {
+        let physical_idx = ctx.physical_field_index(struct_name, idx);
+        let field_kind = ctx.get_type_kind(*field_type_id);
+        // Str fields are plain char* pointers the user drop has no way
+        // to release (no user-visible free intrinsic) — the glue owns
+        // them, exactly like the field boxes.
+        if matches!(field_kind, Some(TypeKind::Str)) {
+            if let Ok(field_ptr) = (unsafe {
+                ctx.builder.build_gep(
+                    struct_type,
+                    ptr,
+                    &[
+                        ctx.context.i32_type().const_zero(),
+                        ctx.context.i32_type().const_int(physical_idx as u64, false),
+                    ],
+                    "relbox_str",
+                )
+            }) {
+                if let Ok(s) = ctx.builder.build_load(ctx.ptr_type(), field_ptr, "relstr_val") {
+                    if s.is_pointer_value() {
+                        drop_pointer(ctx, s.into_pointer_value());
+                    }
+                }
+            }
+            continue;
+        }
+        // Only the boxed aggregate kinds. Std container struct
+        // specializations hold raw words (Array/Map: all Int fields —
+        // skipped); a Set's `m` field IS a Map-kind box (freed here);
+        // std Array specializations' `data` is an Int word, not a box.
+        let is_boxed_aggregate = match &field_kind {
+            Some(TypeKind::Map { .. }) | Some(TypeKind::Set { .. }) => true,
+            Some(TypeKind::Array { .. }) => true,
+            Some(TypeKind::Struct { .. }) => {
+                // Struct fields are boxed — except std container
+                // specializations (their drop owns the whole layout).
+                match ctx.type_registry.struct_type_args(*field_type_id) {
+                    Some((origin, _)) if origin == doo_core::constants::STD_ARRAY_TYPE => false,
+                    Some((origin, _)) if origin == doo_core::constants::STD_MAP_TYPE => false,
+                    Some((origin, _)) if origin == "Set" => false,
+                    _ => true,
+                }
+            }
+            _ => false,
+        };
+        if !is_boxed_aggregate {
+            continue;
+        }
+        let Ok(field_ptr) = (unsafe {
+            ctx.builder.build_gep(
+                struct_type,
+                ptr,
+                &[
+                    ctx.context.i32_type().const_zero(),
+                    ctx.context.i32_type().const_int(physical_idx as u64, false),
+                ],
+                "relbox_field",
+            )
+        }) else {
+            continue;
+        };
+        let Ok(field_val) = ctx.builder.build_load(ctx.ptr_type(), field_ptr, "relbox_val") else {
+            continue;
+        };
+        let as_ptr = |ctx: &mut CodegenContext<'ctx>,
+                      v: BasicValueEnum<'ctx>|
+         -> Option<inkwell::values::PointerValue<'ctx>> {
+            if v.is_pointer_value() {
+                Some(v.into_pointer_value())
+            } else if v.is_int_value() {
+                ctx.builder
+                    .build_int_to_ptr(v.into_int_value(), ctx.ptr_type(), "relbox_i2p")
+                    .ok()
+            } else {
+                None
+            }
+        };
+        // A Set-kind field's box contains a set { m: *mapbox } — the
+        // inner m box is also glue-owned (the user drop ran the
+        // contents). Release both, contents untouched.
+        if let Some(TypeKind::Set { element }) = &field_kind {
+            let elem_name = ctx.type_registry.display_name(*element);
+            let set_struct_name = crate::context::set_spec_name(elem_name);
+            let set_ty = ctx.get_or_build_struct_type(&set_struct_name);
+            if let (Some(box_ptr), Some(set_ty)) = (as_ptr(ctx, field_val), set_ty) {
+                let m_field = unsafe {
+                    ctx.builder.build_gep(
+                        set_ty,
+                        box_ptr,
+                        &[
+                            ctx.context.i32_type().const_zero(),
+                            ctx.context.i32_type().const_zero(),
+                        ],
+                        "relbox_set_m",
+                    )
+                };
+                if let Ok(m_field) = m_field {
+                    if let Ok(m) = ctx.builder.build_load(ctx.ptr_type(), m_field, "relbox_m") {
+                        if let Some(m_ptr) = as_ptr(ctx, m) {
+                            drop_pointer(ctx, m_ptr);
+                        }
+                    }
+                }
+                drop_pointer(ctx, box_ptr);
+            }
+            continue;
+        }
+        if let Some(p) = as_ptr(ctx, field_val) {
+            drop_pointer(ctx, p);
+        }
+    }
+}
+
 /// Drop one struct box: the user `drop` method when the type
 /// declares one (which replaces the generic field glue — the std
 /// convention), else the compiler-generated field drops — then the
 /// box release in both cases. One malloc, one free.
-fn drop_struct_box<'ctx>(
+pub(crate) fn drop_struct_box<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     box_ptr: inkwell::values::PointerValue<'ctx>,
     ty: Option<doo_core::types::TypeId>,
@@ -1372,6 +1716,9 @@ fn drop_struct_box<'ctx>(
         if let Some(fn_name) = struct_drop_fn_name(ctx, ty, struct_name) {
             if let Some(f) = ctx.module.get_function(&fn_name) {
                 let _ = ctx.builder.build_call(f, &[box_ptr.into()], "drop_struct_user");
+                // The user drop owns field CONTENTS; the glue releases
+                // the field BOXES it allocated, then this box.
+                release_struct_field_boxes(ctx, box_ptr, struct_name, fields);
                 drop_pointer(ctx, box_ptr);
                 return;
             }
@@ -1396,6 +1743,9 @@ fn drop_struct_slot<'ctx>(
         if let Some(fn_name) = struct_drop_fn_name(ctx, ty, struct_name) {
             if let Some(f) = ctx.module.get_function(&fn_name) {
                 let _ = ctx.builder.build_call(f, &[slot_ptr.into()], "drop_struct_user");
+                // The user drop owns field CONTENTS; the glue releases
+                // the field BOXES it allocated.
+                release_struct_field_boxes(ctx, slot_ptr, struct_name, fields);
                 return;
             }
         }
@@ -1459,6 +1809,7 @@ fn drop_struct<'ctx>(
                 Some(TypeKind::Str)
                     | Some(TypeKind::Array { .. })
                     | Some(TypeKind::Map { .. })
+                    | Some(TypeKind::Set { .. })
                     | Some(TypeKind::Struct { .. })
                     | Some(TypeKind::Optional { .. })
             );
@@ -1480,6 +1831,15 @@ fn drop_struct<'ctx>(
                     }
                 };
 
+                // Optional fields are INLINE tagged pairs — the drop
+                // takes the pair's address (field_ptr) directly; the
+                // loaded value is a struct, never a pointer, and the
+                // payload would leak if skipped.
+                if let Some(TypeKind::Optional { inner }) = field_kind {
+                    drop_optional(ctx, field_ptr, inner);
+                    continue;
+                }
+
                 // Load field value
                 let field_llvm_type = ctx.get_llvm_type(*field_type_id);
                 let field_val =
@@ -1494,9 +1854,12 @@ fn drop_struct<'ctx>(
                 if field_val.is_pointer_value() {
                     let field_ptr_val = field_val.into_pointer_value();
 
-                    // Recursively drop based on field type
-                    // NOTE: DO NOT free strings - they're either static constants
-                    // or borrowed. We don't have dynamic string allocation yet.
+                    // Recursively drop based on field type.
+                    //
+                    // Aggregate struct fields (Map/Set/Array/struct)
+                    // are stored as HEAP BOXES (box_struct_field_value
+                    // at every store path) — after the contents drop,
+                    // the box itself is released: one malloc, one free.
                     match field_kind {
                         Some(TypeKind::Str) => {
                             // Struct-held strings are OWNED: every
@@ -1521,6 +1884,9 @@ fn drop_struct<'ctx>(
                                 });
                             if let Some(elem) = std_array_elem {
                                 drop_std_array_at(ctx, field_ptr_val, elem);
+                                // The Array struct itself was boxed into
+                                // the field — release the box.
+                                drop_pointer(ctx, field_ptr_val);
                             } else {
                                 let nested_name = def.name.resolve().to_string();
                                 // Extract just name and type for nested drop_struct
@@ -1540,11 +1906,23 @@ fn drop_struct<'ctx>(
                         }
                         Some(TypeKind::Array { element }) => {
                             // std [T] field: run the std drop specialization
-                            // (the builtin layout differs from std Array).
+                            // (the builtin layout differs from std Array),
+                            // then release the field box.
                             drop_std_array_at(ctx, field_ptr_val, element);
+                            drop_pointer(ctx, field_ptr_val);
                         }
                         Some(TypeKind::Map { key, value }) => {
                             drop_map(ctx, field_ptr_val, key, value);
+                            // The map struct was boxed into the field —
+                            // release the box (the R1 field-box leak).
+                            drop_pointer(ctx, field_ptr_val);
+                        }
+                        Some(TypeKind::Set { element }) => {
+                            // A set field: contents + its inner m box
+                            // through the full set drop, then the set's
+                            // own field box.
+                            drop_std_set_at(ctx, field_ptr_val, element);
+                            drop_pointer(ctx, field_ptr_val);
                         }
                         _ => drop_pointer(ctx, field_ptr_val),
                     }
@@ -1823,7 +2201,7 @@ fn drop_array<'ctx>(
 /// Drop a Map value through the std specialization
 /// `_method_Map_drop__<K>_<V>` — every key and value drops exactly
 /// once inside library code; the compiler only dispatches.
-fn drop_map<'ctx>(
+pub(crate) fn drop_map<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     ptr: inkwell::values::PointerValue<'ctx>,
     key_type: doo_core::types::TypeId,
@@ -1863,6 +2241,7 @@ fn drop_by_type_kind<'ctx>(
         }
         Some(TypeKind::Array { element }) => drop_array(ctx, ptr, *element),
         Some(TypeKind::Map { key, value }) => drop_map(ctx, ptr, *key, *value),
+        Some(TypeKind::Set { element }) => drop_std_set_at(ctx, ptr, *element),
         Some(TypeKind::Optional { inner }) => drop_optional(ctx, ptr, *inner),
         _ => drop_pointer(ctx, ptr),
     }
@@ -1953,6 +2332,7 @@ fn drop_optional<'ctx>(
                 Some(doo_core::types::TypeKind::Struct { .. })
                     | Some(doo_core::types::TypeKind::Array { .. })
                     | Some(doo_core::types::TypeKind::Map { .. })
+                    | Some(doo_core::types::TypeKind::Set { .. })
             ) {
                 let free_fn = ctx
                     .module
@@ -2046,7 +2426,7 @@ pub(crate) fn emit_drop_range_glue<'ctx>(
 /// Run the std Array drop specialization on a raw Array box pointer.
 /// No-op when the specialization is not in the module (the element type
 /// never appeared in the program).
-fn drop_std_array_at<'ctx>(
+pub(crate) fn drop_std_array_at<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     arr: inkwell::values::PointerValue<'ctx>,
     element: doo_core::types::TypeId,
@@ -2131,6 +2511,13 @@ pub(crate) fn emit_drop_at<'ctx>(
             // Map values travel as pointers to their struct slot —
             // the std drop specialization runs the table teardown.
             drop_map(ctx, ptr, *key, *value);
+        }
+
+        TypeKind::Set { element } => {
+            // A set stored INLINE in a buffer (map value, array
+            // element): the { m: *mapbox } struct — the std Set drop
+            // spec runs the contents, then the m box is released.
+            drop_std_set_at(ctx, ptr, *element);
         }
 
         TypeKind::Optional { inner } => {
@@ -2285,6 +2672,26 @@ pub(crate) fn emit_clone_range_glue<'ctx>(
             let cloned_slot = clone_array(ctx, src_elem, *element)?;
             ctx.builder
                 .build_load(struct_ty, cloned_slot, "cr_ar_load")
+                .ok()?
+        }
+        // Map-valued elements: a bitwise copy would alias the source
+        // map's buffers — both drops would free them (the nested-map
+        // clone/clear double free). Deep-clone through the std Map
+        // clone and store the fresh descriptor inline.
+        Some(TypeKind::Map { key, value }) => {
+            let struct_ty = elem.into_struct_type();
+            let cloned_slot = clone_map(ctx, src_elem, *key, *value)?;
+            ctx.builder
+                .build_load(struct_ty, cloned_slot, "cr_map_load")
+                .ok()?
+        }
+        // Set-valued elements: same rule through the std Set clone
+        // (which clones the inner map and its element boxes).
+        Some(TypeKind::Set { element }) => {
+            let struct_ty = elem.into_struct_type();
+            let cloned_slot = clone_set(ctx, src_elem, *element)?;
+            ctx.builder
+                .build_load(struct_ty, cloned_slot, "cr_set_load")
                 .ok()?
         }
         _ => ctx.builder.build_load(elem, src_elem, "cr_v").ok()?,

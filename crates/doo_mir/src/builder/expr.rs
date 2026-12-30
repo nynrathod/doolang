@@ -148,14 +148,56 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
 
                 match decision {
                     Decision::Move => {
-                        builder.emit(
-                            MirInstrKind::Move {
-                                dest,
-                                src: MirOperand::Local(sym(name)),
-                            },
-                            span,
-                        );
-                        MirOperand::Temp(dest)
+                        // A consuming use of a PARAM cannot be a shallow
+                        // move: struct args travel as pointers to CALLER
+                        // slots (the call ABI borrows — the caller drops
+                        // the argument after the call). Moving the
+                        // param's bytes into a local, a struct-literal
+                        // field, or a return value would alias the
+                        // caller-owned buffers — both owners drop, a
+                        // double free. Non-Copy params in consuming
+                        // positions deep-clone instead; the clone is the
+                        // sole owner.
+                        if builder.current_params.contains(name)
+                            && builder
+                                .get_local_type(name)
+                                .map(|t| !super::is_copy_type(t))
+                                .unwrap_or(false)
+                        {
+                            let ptype = builder.get_local_type(name);
+                            let b = builder.new_temp();
+                            builder.emit(
+                                MirInstrKind::Borrow {
+                                    dest: b,
+                                    src: sym(name),
+                                    mutable: false,
+                                },
+                                span,
+                            );
+                            if let Some(t) = ptype {
+                                builder.set_temp_type(b, t);
+                            }
+                            builder.emit(
+                                MirInstrKind::Clone {
+                                    dest,
+                                    src: MirOperand::Temp(b),
+                                },
+                                span,
+                            );
+                            if let Some(t) = ptype {
+                                builder.set_temp_type(dest, t);
+                            }
+                            MirOperand::Temp(dest)
+                        } else {
+                            builder.emit(
+                                MirInstrKind::Move {
+                                    dest,
+                                    src: MirOperand::Local(sym(name)),
+                                },
+                                span,
+                            );
+                            MirOperand::Temp(dest)
+                        }
                     }
                     Decision::Copy => {
                         builder.emit(
@@ -195,8 +237,10 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         MirOperand::Temp(dest)
                     }
 										Decision::Drop => {
-											// Dropping acts like a move: the value is consumed and 
-											// ownership is transferred to the drop logic.
+											// Dropping acts like a move: the value is consumed and
+											// ownership is transferred to the drop logic. A param
+											// never drops in the callee (the caller owns it) —
+											// see the Move arm above for the param rule.
 											builder.emit(
 															MirInstrKind::Move {
 																			dest,

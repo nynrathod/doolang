@@ -184,7 +184,148 @@ impl<'ctx> CodegenContext<'ctx> {
                             )
                         };
                         if let Ok(field_ptr) = gep {
-                            let _ = self.builder.build_store(field_ptr, value);
+                            // `obj.field = value` — the SAME ownership
+                            // semantics as the FieldSet instruction:
+                            // owned-kind values store a fresh owned
+                            // copy (Str → clone; Map/Set/Array/struct
+                            // → boxed), the OLD field value releases
+                            // exactly once (contents + box) BEFORE
+                            // the store. A raw bitwise store would
+                            // alias the source's memory (its drop
+                            // would free it under the struct's feet)
+                            // and leak the replaced value.
+                            let field_tid = struct_name
+                                .as_ref()
+                                .and_then(|sn| self.get_struct_field_types(sn))
+                                .and_then(|fs| fs.get(idx as usize).copied());
+                            let field_kind =
+                                field_tid.and_then(|t| self.get_type_kind(t));
+                            let stored = match &field_kind {
+                                Some(doo_core::types::TypeKind::Str)
+                                    if value.is_pointer_value() =>
+                                {
+                                    crate::instructions::memory::clone_string(
+                                        self,
+                                        value.into_pointer_value(),
+                                    )
+                                    .map(|p| p.into())
+                                    .unwrap_or(value)
+                                }
+                                Some(doo_core::types::TypeKind::Struct { .. })
+                                | Some(doo_core::types::TypeKind::Map { .. })
+                                | Some(doo_core::types::TypeKind::Set { .. })
+                                | Some(doo_core::types::TypeKind::Array { .. }) => {
+                                    crate::instructions::composites::box_struct_field_value(
+                                        self, value, field_tid,
+                                    )
+                                }
+                                _ => value,
+                            };
+                            // Release the OLD value (clone-before-drop
+                            // keeps `obj.f = obj.f` safe).
+                            if let Some(old_kind) = &field_kind {
+                                if let Ok(old_val) = self.builder.build_load(
+                                    self.ptr_type(),
+                                    field_ptr,
+                                    "setlocal_old",
+                                ) {
+                                    let old_ptr = if old_val.is_pointer_value() {
+                                        Some(old_val.into_pointer_value())
+                                    } else if old_val.is_int_value() {
+                                        self.builder
+                                            .build_int_to_ptr(
+                                                old_val.into_int_value(),
+                                                self.ptr_type(),
+                                                "setlocal_old_i2p",
+                                            )
+                                            .ok()
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(old) = old_ptr {
+                                        match old_kind {
+                                            doo_core::types::TypeKind::Str => {
+                                                crate::instructions::memory::drop_pointer(
+                                                    self, old,
+                                                );
+                                            }
+                                            doo_core::types::TypeKind::Map { key, value: v } => {
+                                                crate::instructions::memory::drop_map(
+                                                    self, old, *key, *v,
+                                                );
+                                                crate::instructions::memory::drop_pointer(
+                                                    self, old,
+                                                );
+                                            }
+                                            doo_core::types::TypeKind::Set { element } => {
+                                                crate::instructions::memory::drop_std_set_at(
+                                                    self, old, *element,
+                                                );
+                                                crate::instructions::memory::drop_pointer(
+                                                    self, old,
+                                                );
+                                            }
+                                            doo_core::types::TypeKind::Array { element } => {
+                                                crate::instructions::memory::drop_std_array_at(
+                                                    self, old, *element,
+                                                );
+                                                crate::instructions::memory::drop_pointer(
+                                                    self, old,
+                                                );
+                                            }
+                                            doo_core::types::TypeKind::Struct { def } => {
+                                                let std_array_elem = field_tid.and_then(
+                                                    |ftid| {
+                                                        self.type_registry
+                                                            .struct_type_args(ftid)
+                                                            .and_then(|(origin, args)| {
+                                                                if origin
+                                                                    == doo_core::constants::STD_ARRAY_TYPE
+                                                                {
+                                                                    args.first().copied()
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            })
+                                                    },
+                                                );
+                                                if let Some(elem) = std_array_elem {
+                                                    crate::instructions::memory::drop_std_array_at(
+                                                        self, old, elem,
+                                                    );
+                                                    crate::instructions::memory::drop_pointer(
+                                                        self, old,
+                                                    );
+                                                } else {
+                                                    let nname =
+                                                        def.name.resolve().to_string();
+                                                    let npairs: Vec<_> = def
+                                                        .fields
+                                                        .iter()
+                                                        .map(|f| {
+                                                            (
+                                                                f.name
+                                                                    .resolve()
+                                                                    .to_string(),
+                                                                f.type_id,
+                                                            )
+                                                        })
+                                                        .collect();
+                                                    crate::instructions::memory::drop_struct_box(
+                                                        self,
+                                                        old,
+                                                        field_tid,
+                                                        &nname,
+                                                        &npairs,
+                                                    );
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = self.builder.build_store(field_ptr, stored);
                             return;
                         }
                     }

@@ -200,15 +200,27 @@ fn emit_write<'ctx>(
     }
 
     // Struct elements store inline: the value operand is a slot
-    // pointer — load the aggregate out of it first.
-    let store_val = if elem.is_struct_type() && value.is_pointer_value() {
-        ctx.builder
-            .build_load(
-                elem.into_struct_type(),
-                value.into_pointer_value(),
-                "write_agg",
-            )
-            .unwrap_or(value)
+    // pointer — load the aggregate out of it first. The slot pointer
+    // may arrive coerced to i64 (set_local's storage classes); a raw
+    // word store would write the POINTER into the buffer, not the
+    // struct's bytes (the entry would alias a dead stack slot).
+    let store_val = if elem.is_struct_type() {
+        let val_ptr = if value.is_pointer_value() {
+            Some(value.into_pointer_value())
+        } else if value.is_int_value() {
+            ctx.builder
+                .build_int_to_ptr(value.into_int_value(), ctx.ptr_type(), "write_agg_i2p")
+                .ok()
+        } else {
+            None
+        };
+        match val_ptr {
+            Some(p) => ctx
+                .builder
+                .build_load(elem.into_struct_type(), p, "write_agg")
+                .unwrap_or(value),
+            None => value,
+        }
     } else {
         coerce(ctx, value, elem)
     };
@@ -477,11 +489,36 @@ fn clone_struct_fields_into<'ctx>(
                 ok = false;
             }
             doo_core::types::TypeKind::Struct { def: fdef } => {
-                // Nested owned struct: recurse field-wise.
+                // Nested owned struct: deep-clone (the clone's own
+                // owned fields get boxed recursively), then BOX the
+                // clone — the parent's field is a pointer slot, and
+                // writing the nested aggregate's bytes through it
+                // would overwrite the parent's subsequent fields.
                 let fname = fdef.name.resolve().to_string();
-                if !clone_struct_fields_into(ctx, dst_f, src_f, &fname, fdef) {
-                    // POD or unresolvable: bitwise fallback.
-                    let _ = ctx.builder.build_store(dst_f, loaded);
+                let src_slot = src_f;
+                let cloned = crate::instructions::memory::clone_struct(
+                    ctx,
+                    src_slot,
+                    &fname,
+                    &fdef
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.resolve().to_string(), f.type_id))
+                        .collect::<Vec<_>>(),
+                );
+                match cloned.and_then(|slot| {
+                    crate::instructions::memory::box_aggregate(
+                        ctx,
+                        slot,
+                        field.type_id,
+                    )
+                }) {
+                    Some(box_ptr) => {
+                        let _ = ctx.builder.build_store(dst_f, box_ptr);
+                    }
+                    None => {
+                        ok = false;
+                    }
                 }
             }
             doo_core::types::TypeKind::Array { element } => {
@@ -503,17 +540,90 @@ fn clone_struct_fields_into<'ctx>(
                     continue;
                 };
                 if let Some(slot) = crate::instructions::memory::clone_array(ctx, loaded_ptr, *element) {
-                    let _ = store_aggregate_inline(ctx, dst_f, slot, f_elem);
+                    // The field slot holds a BOX pointer, not inline
+                    // aggregate bytes — box the clone and store the ptr.
+                    match crate::instructions::memory::box_aggregate(
+                        ctx,
+                        slot,
+                        field.type_id,
+                    ) {
+                        Some(box_ptr) => {
+                            let _ = ctx.builder.build_store(dst_f, box_ptr);
+                        }
+                        None => {
+                            ok = false;
+                        }
+                    }
                 } else {
-                    let _ = ctx.builder.build_store(dst_f, loaded);
+                    ok = false;
                 }
             }
             doo_core::types::TypeKind::Map { key, value } => {
-                let _ = (key, value);
-                // Fall back to bitwise for nested maps inside user
-                // structs (rare); the std-clone path covers the
-                // collection kinds directly.
-                let _ = ctx.builder.build_store(dst_f, loaded);
+                // The field slot holds a BOX pointer (the struct-field
+                // convention): deep-clone the map, box the clone, store
+                // the box ptr. A bitwise store would alias the source's
+                // buffers — both drops would free them.
+                let loaded_ptr = if loaded.is_pointer_value() {
+                    loaded.into_pointer_value()
+                } else if loaded.is_int_value() {
+                    match ctx
+                        .builder
+                        .build_int_to_ptr(loaded.into_int_value(), ctx.ptr_type(), "own_map_i2p")
+                    {
+                        Ok(p) => p,
+                        Err(_) => {
+                            ok = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    ok = false;
+                    continue;
+                };
+                match crate::instructions::memory::clone_map(ctx, loaded_ptr, *key, *value)
+                    .and_then(|slot| {
+                        crate::instructions::memory::box_aggregate(ctx, slot, field.type_id)
+                    }) {
+                    Some(box_ptr) => {
+                        let _ = ctx.builder.build_store(dst_f, box_ptr);
+                    }
+                    None => {
+                        ok = false;
+                    }
+                }
+            }
+            doo_core::types::TypeKind::Set { element } => {
+                // Same box convention: deep-clone through the std Set
+                // clone (fresh inner map + m box), box, store the ptr.
+                let loaded_ptr = if loaded.is_pointer_value() {
+                    loaded.into_pointer_value()
+                } else if loaded.is_int_value() {
+                    match ctx
+                        .builder
+                        .build_int_to_ptr(loaded.into_int_value(), ctx.ptr_type(), "own_set_i2p")
+                    {
+                        Ok(p) => p,
+                        Err(_) => {
+                            ok = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    ok = false;
+                    continue;
+                };
+                match crate::instructions::memory::clone_set(ctx, loaded_ptr, *element).and_then(
+                    |slot| {
+                        crate::instructions::memory::box_aggregate(ctx, slot, field.type_id)
+                    },
+                ) {
+                    Some(box_ptr) => {
+                        let _ = ctx.builder.build_store(dst_f, box_ptr);
+                    }
+                    None => {
+                        ok = false;
+                    }
+                }
             }
             _ => {
                 let _ = ctx.builder.build_store(dst_f, loaded);
