@@ -3,7 +3,8 @@
 // count is exactly the number of live values ever created (each
 // exactly once, none twice, none missing).
 //
-// The expected accounting (20 drops — every live value exactly once):
+// The expected accounting (24 drops — every live value exactly once;
+// verified leak-free by the allocation tracer — 0 live blocks):
 //   D 1, D 2, D 3  the three add() incoming temporaries (the set
 //                  stores clones; the temps release at stmt end)
 //   D 2  duplicate add: the incoming temporary releases caller-side
@@ -16,7 +17,14 @@
 //   D 3  the taken value dies at its last use (transferred out by take)
 //   D 1  clone's own copy dies in clear()
 //   D 1  the original's last element dies in clear()
-//   D 11, D 12     union's per-element owned snapshots (elemAt clones)
+//   D 10, D 11     set a's literal element temps (hoisted — the
+//                  set-literal element leak: the desugared add() is
+//                  a synthetic statement whose incoming literal
+//                  needs the source-level hoist to release)
+//   D 11, D 12     set b's literal element temps
+//   D 10, D 11, D 11, D 12  union's per-element owned snapshots
+//                  (elemAt clones) — the 11-from-b duplicate's
+//                  incoming disposed by insertIfAbsent
 //   D 10, D 11     set a dies at its last use (the union call)
 //   D 11, D 12     set b dies at its last use
 //   D 10, D 11, D 12  the union result u (independent copies)

@@ -1,0 +1,132 @@
+// R4 regression: nested collection teardown and constructor-valued
+// maps — one consistent ownership model, no dependence on the
+// construction path.
+//
+// The pre-fix defects: a Map stored as a Map value double-freed at
+// teardown after clone + clear (the per-entry CloneRange copied the
+// inner map BITWISE, aliasing its buffers), and a Set stored as a
+// Map value leaked its buffers and its boxed inner map (the Set
+// kind's memory representation was a bare i64 word — no owned store,
+// no teardown glue). Shapes covered: nested map teardown, map of
+// set, set as a struct field (local, moved, cloned paths), and
+// teardown of a clone.
+//
+// EXPECT output (every line, in order):
+//   S1
+//   D  clone   4
+//   D  clone   4
+//   D  clone   4
+//   nested-map ok  1
+//   D  clone   4
+//   S2
+//   D  inner   1
+//   D  inner   2
+//   inner survives:  2
+//   D  inner   1
+//   D  inner   2
+//   done  1
+//   D  inner   1
+//   D  inner   2
+//   S3
+//   D  field   7
+//   field has  true
+//   D  q   7
+//   D  field2   8
+//   D  field   7
+//   reassigned  true
+//   D  q   8
+//   D  field2   8
+//   cloned  true
+//   D  q   7
+//   D  field   7
+//   S4
+//   D  deep   10
+//   D  deep   11
+//   D  deep   12
+//   D  deep   10
+//   D  deep   11
+//   D  deep   12
+//   D  fbg   -9
+//   deep get  11
+//   D  deep   11
+//   D  deep   10
+//   D  deep   11
+//   D  deep   10
+//   D  deep   11
+//   D  fbr   -9
+//   deep rm  12
+//   D  deep   12
+//   D  deep   12
+//   END
+
+struct Node {
+    id: Int,
+    tag: Str,
+}
+
+impl Node {
+    fn eq(self, o: Node) -> Bool { return self.id == o.id; }
+    fn hashInto(self, s0: Int, s1: Int) -> Int { return self.id.hashInto(s0, s1); }
+    fn drop(mut self) -> Void { println("D ", self.tag, " ", self.id); }
+}
+
+struct Holder {
+    s: #{Node},
+}
+
+fn main() -> Int {
+    // Shape 1: map of map — clone, clear the clone, verify the
+    // original, then teardown. Pre-fix: double free at teardown.
+    print("S1");
+    let mut nm: {Int, {Int, Node}} = {};
+    let mut nmv: {Int, Node} = {};
+    nmv.set(5, Node { id: 4, tag: "clone" });
+    nm.set(1, nmv);
+    let mut c = nm.clone();
+    c.clear();
+    println("nested-map ok ", nm.len());
+
+    // Shape 2: set as a map value — the stored set is an independent
+    // clone; clearing the source leaves the stored one intact.
+    print("S2");
+    let mut outer: {Int, #{Node}} = {};
+    let mut inner: #{Node} = #{};
+    inner.add(Node { id: 1, tag: "inner" });
+    inner.add(Node { id: 2, tag: "inner" });
+    outer.set(10, inner);
+    println("inner survives: ", inner.len());
+    inner.clear();
+    println("done ", outer.len());
+
+    // Shape 3: set as a struct field — literal move, field
+    // reassignment (old field releases), clone path.
+    print("S3");
+    let s: #{Node} = #{Node { id: 7, tag: "field" }};
+    let mut holder = Holder { s: s };
+    println("field has ", holder.s.contains(Node { id: 7, tag: "q" }));
+    let holder2 = Holder { s: holder.s.clone() };
+    let s2: #{Node} = #{Node { id: 8, tag: "field2" }};
+    holder.s = s2;
+    println("reassigned ", holder.s.contains(Node { id: 8, tag: "q" }));
+    println("cloned ", holder2.s.contains(Node { id: 7, tag: "q" }));
+
+    // Shape 4: destructor-valued map keys AND values, removal churn
+    // inside a nested value. (The coalesce fallback must match the
+    // payload's type — a Node — not an Int: `?? -1` on an
+    // Optional<Node> is ill-typed and always takes the fallback.)
+    print("S4");
+    let mut deep: {Int, {Int, Node}} = {};
+    let mut d1: {Int, Node} = {};
+    d1.set(1, Node { id: 10, tag: "deep" });
+    d1.set(2, Node { id: 11, tag: "deep" });
+    let mut d2: {Int, Node} = {};
+    d2.set(1, Node { id: 12, tag: "deep" });
+    deep.set(1, d1);
+    deep.set(2, d2);
+    let got = deep.get(1) ?? d2;
+    println("deep get ", (got.get(2) ?? Node { id: -9, tag: "fbg" }).id);
+    let rm = deep.remove(2) ?? d2;
+    println("deep rm ", (rm.get(1) ?? Node { id: -9, tag: "fbr" }).id);
+    print("END");
+    return 0;
+}
