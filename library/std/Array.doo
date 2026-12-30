@@ -27,11 +27,12 @@ fn IndexGet<T>(a: Array<T>, i: Int) -> T {
     if i < 0 || i >= a.len() {
         Panic("index out of bounds: the len is " + a.len() + " but the index is " + i);
     };
-    // Owned snapshot (same contract as Map.get/keyAt): a raw read would
-    // hand out the buffer's own pointer for Str/owned elements, so the
-    // caller's drop would free the array's data (the iteration
-    // double-free). Primitives clone bitwise — no cost.
-    return Ptr.CloneValue(T, Ptr.Read(T, a.data, i));
+    // A BORROWED VIEW of the element: the compiler infers `a[i]` as a
+    // read-only borrow of `a` (the index-get lang item) — the view is
+    // never dropped and the borrow checker proves `a` is not mutated
+    // or moved while it lives. Nothing is cloned; `a[i].clone()` is the
+    // explicit owned copy. Primitives copy bitwise.
+    return Ptr.Read(T, a.data, i);
 }
 
 @lang("index_set")
@@ -39,6 +40,10 @@ fn IndexSet<T>(a: Array<T>, i: Int, v: T) -> Void {
     if i < 0 || i >= a.len() {
         Panic("index out of bounds: the len is " + a.len() + " but the index is " + i);
     };
+    // The slot's previous owner is disposed BEFORE the store: Ptr.Write
+    // clones the incoming value into the slot but never releases what
+    // it overwrites (owned kinds leaked, one element per assign).
+    Ptr.DropRange(T, a.data, i, i + 1);
     Ptr.Write(T, a.data, i, v);
 }
 
@@ -141,16 +146,23 @@ impl Array<T> {
     fn isEmpty(self) -> Bool { return self.len == 0; }
     fn capacity(self) -> Int { return self.cap; }
 
+    // first/last/get/find return a BORROWED VIEW of the element
+    // (`@borrow`): Some(...) holds the element itself, not a clone.
+    // Bind the result and read it; `??` may fall back to a binding or a
+    // Copy value; `.clone()` for an owned copy.
+    @borrow
     fn first(self) -> T? {
         if self.len == 0 { return None; };
         return Some(Ptr.Read(T, self.data, 0));
     }
 
+    @borrow
     fn last(self) -> T? {
         if self.len == 0 { return None; };
         return Some(Ptr.Read(T, self.data, self.len - 1));
     }
 
+    @borrow
     fn get(self, index: Int) -> T? {
         if index < 0 || index >= self.len { return None; };
         return Some(Ptr.Read(T, self.data, index));
@@ -193,8 +205,18 @@ impl Array<T> {
             self.cap = MaxCount();
             return;
         };
-        let mut newCap = self.cap * 2;
-        if newCap < need { newCap = need; };
+        // The doubling is overflow-checked BEFORE it happens: Doo's
+        // `*` is nsw (overflow is UB), so a `cap * 2` could not be
+        // diagnosed after the fact.
+        let mut newCap = need;
+        if self.cap <= MaxCount() / 2 {
+            if self.cap * 2 > newCap {
+                newCap = self.cap * 2;
+            };
+        };
+        if newCap > MaxCount() / Ptr.SizeOf(T) {
+            Panic("capacity overflow");
+        };
         if self.cap == 0 {
             let sz = Ptr.SizeOf(T);
             if sz == 1 {
@@ -259,9 +281,13 @@ impl Array<T> {
             Panic("swap_remove index out of bounds: the len is " + self.len + " but the index is " + index);
         };
         let last = self.len - 1;
+        // Take the removed element's bytes out (the slot dies with the
+        // length below), then MOVE the last element into the hole
+        // bitwise. A cloning store here left the last slot's original
+        // owner alive beyond `len` — leaked, one per call.
         let val = Ptr.Take(T, self.data, index);
         if index != last {
-            Ptr.Write(T, self.data, index, Ptr.Read(T, self.data, last));
+            Ptr.Transfer(T, self.data + last * Ptr.SizeOf(T), self.data + index * Ptr.SizeOf(T), 1);
         };
         self.len = last;
         return val;
@@ -271,6 +297,9 @@ impl Array<T> {
         if index < 0 || index >= self.len {
             Panic("index out of bounds: the len is " + self.len + " but the index is " + index);
         };
+        // Dispose the replaced owner before the store (Ptr.Write never
+        // releases what it overwrites).
+        Ptr.DropRange(T, self.data, index, index + 1);
         Ptr.Write(T, self.data, index, val);
     }
 
@@ -289,6 +318,9 @@ impl Array<T> {
     }
 
     fn fill(mut self, val: T) -> Void {
+        // The old elements are disposed exactly once before their slots
+        // are overwritten (each slot stores a fresh owned clone).
+        Ptr.DropRange(T, self.data, 0, self.len);
         for i in 0..self.len {
             Ptr.Write(T, self.data, i, val);
         };
@@ -335,22 +367,26 @@ impl Array<T> {
             if j >= total {
                 break;
             };
+            // Merge writes are bitwise moves from the scratch buffer:
+            // every element was transferred OUT of the array into `buf`
+            // above, so each write puts its single owner back. A cloning
+            // store leaked the scratch copy of every owned element.
             if !f(Ptr.Read(T, buf, j), Ptr.Read(T, buf, i)) {
-                Ptr.Write(T, self.data, k, Ptr.Read(T, buf, i));
+                Ptr.Transfer(T, buf + i * sz, self.data + k * sz, 1);
                 i = i + 1;
             } else {
-                Ptr.Write(T, self.data, k, Ptr.Read(T, buf, j));
+                Ptr.Transfer(T, buf + j * sz, self.data + k * sz, 1);
                 j = j + 1;
             };
             k = k + 1;
         };
         for _ in i..leftLen {
-            Ptr.Write(T, self.data, k, Ptr.Read(T, buf, i));
+            Ptr.Transfer(T, buf + i * sz, self.data + k * sz, 1);
             i = i + 1;
             k = k + 1;
         };
         for _ in j..total {
-            Ptr.Write(T, self.data, k, Ptr.Read(T, buf, j));
+            Ptr.Transfer(T, buf + j * sz, self.data + k * sz, 1);
             j = j + 1;
             k = k + 1;
         };
@@ -386,7 +422,11 @@ impl Array<T> {
                 Ptr.DropRange(T, self.data, read, read + 1);
             } else {
                 if write != read {
-                    Ptr.Write(T, self.data, write, Ptr.Read(T, self.data, read));
+                    // Bitwise move (the slot at `write` holds an
+                    // already-disposed duplicate): the kept element's
+                    // single owner relocates, nothing is cloned.
+                    let sz = Ptr.SizeOf(T);
+                    Ptr.Transfer(T, self.data + read * sz, self.data + write * sz, 1);
                 };
                 write = write + 1;
             };
@@ -403,7 +443,9 @@ impl Array<T> {
         for idx in 0..n {
             if f(Ptr.Read(T, self.data, idx)) {
                 if keep != idx {
-                    Ptr.Write(T, self.data, keep, Ptr.Read(T, self.data, idx));
+                    // Bitwise move into the slot of a disposed element.
+                    let sz = Ptr.SizeOf(T);
+                    Ptr.Transfer(T, self.data + idx * sz, self.data + keep * sz, 1);
                 };
                 keep = keep + 1;
             } else {
@@ -494,12 +536,20 @@ impl Array<T> {
         return result;
     }
 
-    // NOTE: unlike Rust's `[a, b].concat()` (which allocates a new
-    // array), this extends SELF in place and returns it — `mut self`
-    // is honest here.
-    fn concat(mut self, other: Array<T>) -> Array<T> {
-        self.extend(other);
-        return self;
+    // Concatenation (Rust's `[T]::concat` / `Vec::extend` result): a
+    // NEW array holding this array's elements followed by `other`'s.
+    // This array is unchanged; `other` is consumed (its elements move
+    // into the result, its length becomes 0).
+    //
+    // The earlier version extended self in place and returned `self`
+    // — under Doo's borrowed-receiver ABI that returned value ALIASED
+    // the caller's array (two owners of one buffer; `let z =
+    // x.concat(y)` crashed on the second drop). Use `extend` for the
+    // in-place form.
+    fn concat(self, other: Array<T>) -> Array<T> {
+        let mut result = self.clone();
+        result.extend(other);
+        return result;
     }
 
     // Append all of `other`, moving its elements bitwise. `other`
@@ -510,10 +560,10 @@ impl Array<T> {
         if other.len > 0 && self.data == other.data {
             Panic("cannot extend an array with itself");
         };
-        let need = self.len + other.len;
-        if need < 0 {
+        if other.len > MaxCount() - self.len {
             Panic("capacity overflow");
         };
+        let need = self.len + other.len;
         if need > self.cap {
             self.reserve(need - self.len);
         };
@@ -579,6 +629,9 @@ impl Array<T> {
         let removed = self.drain(start, end);
         let count = other.len;
         if count > 0 {
+            if count > MaxCount() - self.len {
+                Panic("capacity overflow");
+            };
             let need = self.len + count;
             if need > self.cap {
                 self.reserve(need - self.len);
@@ -599,10 +652,18 @@ impl Array<T> {
     }
 
     // Consuming map with exact preallocation — the one allocation
-    // iter().map().collect() performs. The result's Array<U>
+    // iter().map().collect() performs. The callback BORROWS each
+    // element (it may not retain it); every source element is dropped
+    // once after the pass, and each result slot owns the value the
+    // callback produced. The result's Array<U>
     // annotation is load-bearing: the monomorphizer specializes the
     // generic-struct literal from the declared type (U), not the
     // ambient receiver param (T).
+    // Consumes the source (its elements move into the result and its
+    // length becomes 0): the compiler rejects any later use of the
+    // binding (`@consume`). Chain on a temporary, or `.clone()` first
+    // to keep the source.
+    @consume
     fn map<U>(self, f: (T) -> U) -> Array<U> {
         let n = self.len;
         let mut result: Array<U> = Array { data: 0, len: 0, cap: 0 };
@@ -621,6 +682,8 @@ impl Array<T> {
     // Consuming filter with exact preallocation. Failing elements
     // are dropped exactly once; kept elements transfer ownership
     // bitwise into the result.
+    // Consumes the source like `map` (`@consume`).
+    @consume
     fn filter(self, f: (T) -> Bool) -> Array<T> {
         let n = self.len;
         let mut result = Array { data: 0, len: 0, cap: 0 };
@@ -630,7 +693,12 @@ impl Array<T> {
         };
         for idx in 0..n {
             if f(Ptr.Read(T, self.data, idx)) {
-                result.push(Ptr.Read(T, self.data, idx));
+                // Ownership transfers bitwise into the result; the
+                // source slot dies with `len = 0` below (push would
+                // clone it and orphan the source original).
+                let sz = Ptr.SizeOf(T);
+                Ptr.Transfer(T, self.data + idx * sz, result.data + result.len * sz, 1);
+                result.len = result.len + 1;
             } else {
                 Ptr.DropRange(T, self.data, idx, idx + 1);
             };
@@ -647,6 +715,7 @@ impl Array<T> {
         return acc;
     }
 
+    @borrow
     fn find(self, f: (T) -> Bool) -> T? {
         for i in 0..self.len {
             if f(Ptr.Read(T, self.data, i)) {

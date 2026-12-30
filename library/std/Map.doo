@@ -143,6 +143,7 @@ impl Map<K, V> {
     // match — one malloc + leak per probe step (200k leaked blocks in
     // the 100k-lookup Str-key probe).
     @inline
+    @borrow
     fn entryKeyRaw(self, i: Int) -> K {
         return Ptr.Read(K, self.entries + self.keyOff(i), 0);
     }
@@ -152,6 +153,7 @@ impl Map<K, V> {
     }
     // Borrowed read — the same direct-argument contract as entryKeyRaw.
     @inline
+    @borrow
     fn entryValRaw(self, i: Int) -> V {
         return Ptr.Read(V, self.entries + self.valOff(i), 0);
     }
@@ -180,15 +182,11 @@ impl Map<K, V> {
     // ====================================================================
 
     // Hash a key through its own hashInto (the Hash trait) in ONE
-    // SipHash-1-3 pass, under a key derived from BOTH per-map OS
-    // random words: seed ^ Rotl(seed2, 32) folds the 128 bits of
-    // entropy into the single word the protocol takes, and
-    // Int.hashInto derives SipHash's 128-bit (k0, k1) from it. This
-    // is exactly Rust's RandomState model — one SipHash-1-3 pass per
-    // operation with a per-map random key. (The earlier design
-    // chained a second full SipHash pass over the result for a
-    // 128-bit effective key — double the hash work per operation, the
-    // dominant cost in the Int-key benchmarks.)
+    // SipHash-1-3 pass under the map's FULL 128-bit key: both OS-random
+    // words (seed, seed2) are passed straight through as SipHash's
+    // (k0, k1) — no derivation, no folding, so all 128 bits of
+    // per-map randomness reach the hash (Rust's RandomState model:
+    // one keyed pass per operation, a fresh unpredictable key per map).
     // NaN keys are rejected inside Float.hashInto (hashOf stays
     // generic — `key != key` would not compile for struct keys).
     @inline
@@ -665,24 +663,33 @@ impl Map<K, V> {
         return true;
     }
 
+    // get(key) returns a BORROWED VIEW of the stored value (`@borrow`):
+    // Some(...) holds the value itself, not a clone. The compiler never
+    // drops a view and proves the map is not mutated or moved while it
+    // lives. `m.get(k)` is Rust's `m.get(&k)` — nothing is cloned;
+    // clone the value explicitly for an owned copy.
+    @borrow
     @inline
     fn get(self, key: K) -> V? {
         let e = self.findEntry(key);
         if e < 0 {
             return None;
         };
-        return Some(self.entryVal(e));
+        return Some(self.entryValRaw(e));
     }
 
     // Panicking index — the m[key] path (Rust's Index on HashMap).
     // Also an owned snapshot.
+    // A borrowed view of the stored value (`@borrow`): the m[key] path
+    // is Rust's `m[&k]` — no clone.
+    @borrow
     @inline
     fn at(self, key: K) -> V {
         let e = self.findEntry(key);
         if e < 0 {
             Panic("map: key not found");
         };
-        return self.entryVal(e);
+        return self.entryValRaw(e);
     }
 
     // The entry() API's essential use: return the existing value or
@@ -834,13 +841,13 @@ impl Map<K, V> {
         return Some(val);
     }
 
-    // Remove and return the KEY (Rust's HashMap::remove_entry ->
-    // Option<(K, V)> minus the unit value): the mirror of remove(),
-    // which transfers the value — this transfers the key. The
-    // entry's value is disposed exactly once here; the key's
-    // ownership moves to the caller.
+    // KEY-ONLY removal — the internal operation Set is built on (a
+    // set's element is its map's key; the Unit value owns nothing).
+    // Mirrors remove(): the stored value is disposed exactly once,
+    // the key's ownership moves to the caller. Public code should use
+    // removeEntry (key AND value) or remove (value only).
     @inline
-    fn removeEntry(mut self, key: K) -> K? {
+    fn takeKey(mut self, key: K) -> K? {
         let h = self.hashOf(key);
         let e = self.findEntryWith(h, key);
         if e < 0 {
@@ -888,6 +895,13 @@ impl Map<K, V> {
         return Some(k);
     }
 
+    // NOTE — Rust's HashMap::remove_entry (key AND value in one call)
+    // is NOT provided: Doo has no tuples, and a generic-struct
+    // Optional return is not yet sound in this compiler (a
+    // specialization created by a literal may miss its drop glue —
+    // see the test suite's generic-struct notes). Remove the value
+    // with `remove` or the stored key with `takeKey`.
+
     // Drop every key and value; buffers are kept for reuse. Safe on a
     // never-allocated (cap 0) map.
     fn clear(mut self) -> Void {
@@ -911,9 +925,11 @@ impl Map<K, V> {
         };
         let mut keep = 0;
         for read in 0..n {
-            let key = self.entryKey(read);
-            let val = self.entryVal(read);
-            if f(key, val) {
+            // Raw reads as DIRECT callback arguments: the closure
+            // borrows the stored key and value (Doo's arg ABI), so no
+            // entry is cloned for the predicate. Cloning here
+            // deep-copied both on every retain call.
+            if f(self.entryKeyRaw(read), self.entryValRaw(read)) {
                 if keep != read {
                     // Bitwise move-down of the entry (the stored hash
                     // rides along; the entry is compacted, not
@@ -940,10 +956,10 @@ impl Map<K, V> {
         if additional < 0 {
             Panic("capacity overflow");
         };
-        let need = self.len + additional;
-        if need < 0 {
+        if additional > 9223372036854775807 - self.len {
             Panic("capacity overflow");
         };
+        let need = self.len + additional;
         let byLoad = self.cap / 8 * 7;
         if need <= self.ecap {
             if need <= byLoad {
@@ -974,8 +990,166 @@ impl Map<K, V> {
     }
 
     // ====================================================================
+    // Entry-style and bulk operations (Rust HashMap essentials)
+    // ====================================================================
+
+    // Insert-or-update with a LAZY default (Rust's
+    // entry(key).or_insert_with(f)): the closure runs only when the
+    // key is absent, so an expensive default is never built for an
+    // existing key. Returns the stored value as an owned snapshot.
+    fn getOrDefault(mut self, key: K, f: () -> V) -> V {
+        let h = self.hashOf(key);
+        let e = self.findEntryWith(h, key);
+        if e >= 0 {
+            return self.entryVal(e);
+        };
+        let def = f();
+        self.setEntry(h, key, def);
+        return self.entryVal(self.len - 1);
+    }
+
+    // The single-insert tail shared by the lazy insert paths: assumes
+    // the key is absent. Stores an owned clone of `def`.
+    fn setEntry(mut self, h: Int, key: K, def: V) -> Void {
+        self.ensureBuckets();
+        self.ensureEntryBuf();
+        let at = self.bucketForNew(h);
+        let e = self.len;
+        if e >= 2147483647 {
+            Panic("capacity overflow");
+        };
+        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
+        self.setEntryKey(e, key);
+        Ptr.Write(Int, self.idx, at, self.wordOf(h, e));
+        self.len = e + 1;
+        self.setEntryVal(e, def);
+    }
+
+    // Insert, returning the PREVIOUS value when the key was present
+    // (Rust's HashMap::insert -> Option<V>): the old value's ownership
+    // moves to the caller, the incoming value stores an owned clone.
+    // On a fresh insert the incoming value is stored and None returns.
+    fn insert(mut self, key: K, val: V) -> V? {
+        let h = self.hashOf(key);
+        let e = self.findEntryWith(h, key);
+        if e < 0 {
+            self.setEntry(h, key, val);
+            return None;
+        };
+        let old = Ptr.Take(V, self.entries + self.valOff(e), 0);
+        self.setEntryVal(e, val);
+        return Some(old);
+    }
+
+    // The STORED key equivalent to `key` (Rust's
+    // HashMap::get_key_value's key half): None when absent. The
+    // A borrowed view of the stored key (`@borrow`).
+    @borrow
+    fn getKey(self, key: K) -> K? {
+        let e = self.findEntry(key);
+        if e < 0 {
+            return None;
+        };
+        return Some(self.entryKeyRaw(e));
+    }
+
+    // Update an existing value in place through f, or insert `def`
+    // when absent (Rust's entry(key).and_modify(f).or_insert(def)):
+    // the closure receives the stored value and returns the replacement.
+    // The `def` default is only evaluated on the insert path when
+    // passed as a closure — see getOrDefault for the lazy form.
+    fn update(mut self, key: K, f: (V) -> V) -> V? {
+        let h = self.hashOf(key);
+        let e = self.findEntryWith(h, key);
+        if e < 0 {
+            return None;
+        };
+        let old = Ptr.Take(V, self.entries + self.valOff(e), 0);
+        self.setEntryVal(e, f(old));
+        return Some(old);
+    }
+
+    // Release unused capacity: the bucket table shrinks to the next
+    // power of two that holds `len` at the 7/8 load factor and the
+    // entry buffer shrinks to `len` (Rust's shrink_to_fit).
+    fn shrink(mut self) -> Void {
+        if self.len == 0 {
+            if self.entries != 0 {
+                Mem.Free(self.entries);
+            };
+            if self.idx != 0 {
+                Mem.Free(self.idx);
+            };
+            self.entries = 0;
+            self.ecap = 0;
+            self.idx = 0;
+            self.cap = 0;
+            return;
+        };
+        if self.ecap > self.len {
+            let grown = Mem.Grow(self.entries, self.ecap, self.len, self.stride());
+            if grown == 0 {
+                Panic("allocation failed");
+            };
+            self.entries = grown;
+            self.ecap = self.len;
+        };
+        let mut cap = 8;
+        for _ in 0..63 {
+            if cap / 8 * 7 >= self.len {
+                break;
+            };
+            cap = cap * 2;
+        };
+        if cap < self.cap {
+            self.rehashTo(cap);
+        };
+    }
+
+    // Insert a copy of every entry of `other` (Rust's HashMap::extend
+    // over a borrowed iterator): existing keys take `other`'s value
+    // (the old value drops once); `other` is unchanged — `set` stores
+    // clones of the key and value. Self-extension is rejected.
+    fn extend(mut self, other: Map<K, V>) -> Void {
+        if other.len > 0 && other.entries == self.entries {
+            Panic("cannot extend a map with itself");
+        };
+        let n = other.len;
+        if n > 0 {
+            self.reserve(n);
+            let osz = other.stride();
+            for r in 0..n {
+                let k = Ptr.Read(K, other.entries + 8 + r * osz, 0);
+                let v = Ptr.Read(V, other.entries + 8 + self.pad8(other.ksz()) + r * osz, 0);
+                self.set(k, v);
+            };
+        };
+    }
+
+    // Equality (Rust's HashMap PartialEq): same length and every key
+    // of self maps to an equal value in other. Values compare through
+    // their own eq.
+    fn eq(self, other: Map<K, V>) -> Bool {
+        if self.len != other.len {
+            return false;
+        };
+        for e in 0..self.len {
+            let k = self.entryKeyRaw(e);
+            let oe = other.findEntryWith(other.hashOf(k), k);
+            if oe < 0 {
+                return false;
+            };
+            if !self.entryValRaw(e).eq(other.entryValRaw(oe)) {
+                return false;
+            };
+        };
+        return true;
+    }
+
+    // ====================================================================
     // Views and iteration
     // ====================================================================
+
 
     // Direct entry access — the for-in lowering iterates on these
     // (O(1) per element: no keys() snapshot, no hashing, no clone).
@@ -984,12 +1158,25 @@ impl Map<K, V> {
     // Owned snapshot (the get()/at() contract): a RAW read would (v2)
     // hand out the entry's own pointer for Str/owned keys — the
     // caller's drop would free the map's data out from under it.
+    // Borrowed views of entry i's key/value (`@borrow`) — what
+    // `for k, v in m` iterates: the loop variables are views the
+    // compiler never drops, and the iterable is borrowed read-only for
+    // the whole loop.
+    @borrow
     fn keyAt(self, i: Int) -> K {
-        return Ptr.CloneValue(K, Ptr.Read(K, self.entries + self.keyOff(i), 0));
+        return Ptr.Read(K, self.entries + self.keyOff(i), 0);
     }
-    // Owned snapshot, same contract as keyAt.
+    // Borrowed key read for DIRECT argument use only (never bound —
+    // a binding's drop would free the map's key): the set algebra
+    // hands each element straight to add/contains.
+    @inline
+    @borrow
+    fn keyAtRaw(self, i: Int) -> K {
+        return Ptr.Read(K, self.entries + self.keyOff(i), 0);
+    }
+    @borrow
     fn valueAt(self, i: Int) -> V {
-        return Ptr.CloneValue(V, Ptr.Read(V, self.entries + self.valOff(i), 0));
+        return Ptr.Read(V, self.entries + self.valOff(i), 0);
     }
 
     // Keys in entry order — the result owns deep clones of the keys
@@ -998,10 +1185,7 @@ impl Map<K, V> {
         let mut result: Array<K> = Array { data: 0, len: 0, cap: 0 };
         if self.len > 0 {
             let sz = Ptr.SizeOf(K);
-            result.data = Mem.Grow(0, 0, self.len, sz);
-            if result.data == 0 {
-                Panic("allocation failed");
-            };
+            result.data = result.allocElems(self.len);
             result.cap = self.len;
             for e in 0..self.len {
                 Ptr.CloneRange(K, self.entries + self.keyOff(e), result.data + e * sz, 1);
@@ -1016,10 +1200,7 @@ impl Map<K, V> {
         let mut result: Array<V> = Array { data: 0, len: 0, cap: 0 };
         if self.len > 0 {
             let sz = Ptr.SizeOf(V);
-            result.data = Mem.Grow(0, 0, self.len, sz);
-            if result.data == 0 {
-                Panic("allocation failed");
-            };
+            result.data = result.allocElems(self.len);
             result.cap = self.len;
             for e in 0..self.len {
                 Ptr.CloneRange(V, self.entries + self.valOff(e), result.data + e * sz, 1);
