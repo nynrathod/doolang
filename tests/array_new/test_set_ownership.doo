@@ -1,0 +1,117 @@
+// test_set_ownership.doo — exactly-once destruction for every set
+// operation. Node.drop prints "D <id>"; the runner verifies the total
+// count is exactly the number of live values ever created (each
+// exactly once, none twice, none missing).
+//
+// The expected accounting (20 drops — every live value exactly once):
+//   D 1, D 2, D 3  the three add() incoming temporaries (the set
+//                  stores clones; the temps release at stmt end)
+//   D 2  duplicate add: the incoming temporary releases caller-side
+//         (insertIfAbsent no longer double-disposes it)
+//   D 2  remove(): the stored element drops
+//   D 2  remove(): the incoming key temporary drops (hoisted even in
+//         an `if` condition position)
+//   D 3  take(): the incoming key temporary drops
+//   D -1 the ?? default (eagerly evaluated) loses the coalesce
+//   D 3  the taken value dies at its last use (transferred out by take)
+//   D 1  clone's own copy dies in clear()
+//   D 1  the original's last element dies in clear()
+//   D 11, D 12     union's per-element owned snapshots (elemAt clones)
+//   D 10, D 11     set a dies at its last use (the union call)
+//   D 11, D 12     set b dies at its last use
+//   D 10, D 11, D 12  the union result u (independent copies)
+
+struct Node {
+    id: Int,
+}
+
+impl Node {
+    fn eq(self, other: Node) -> Bool {
+        return self.id == other.id;
+    }
+    fn hashInto(self, seed0: Int, seed1: Int) -> Int {
+        return self.id.hashInto(seed0, seed1);
+    }
+    fn drop(mut self) -> Void {
+        println("D ", self.id);
+    }
+}
+
+fn main() -> Int {
+    // 1. add(): duplicate's incoming copy is disposed exactly once.
+    let mut s: #{Node} = #{};
+    s.add(Node { id: 1 });
+    s.add(Node { id: 2 });
+    s.add(Node { id: 3 });
+    if s.add(Node { id: 2 }) {
+        println("FAILED: dup add must return false");
+        return 1;
+    };
+    if s.len() != 3 {
+        println("FAILED: len after adds");
+        return 1;
+    };
+
+    // 2. remove(): the stored element drops exactly once.
+    if !s.remove(Node { id: 2 }) {
+        println("FAILED: remove present");
+        return 1;
+    };
+    if s.len() != 2 {
+        println("FAILED: len after remove");
+        return 1;
+    };
+
+    // 3. take(): ownership transfers OUT — no drop at take time; the
+    //    caller's binding owns the element until scope end. (The ??
+    //    default is eagerly evaluated and disposed when Some wins —
+    //    its D -1 is part of the exact accounting. Binding the
+    //    unwrap result keeps its ownership observable: unbound
+    //    intermediate temps are the documented leak class.)
+    let taken = s.take(Node { id: 3 });
+    let taken_elem = taken ?? Node { id: -1 };
+    if taken_elem.id != 3 {
+        println("FAILED: take returns the element");
+        return 1;
+    };
+    if s.len() != 1 {
+        println("FAILED: len after take");
+        return 1;
+    };
+
+    // 4. clone(): independent copies — clearing the clone drops only
+    //    the clone's copies.
+    let mut c = s.clone();
+    c.clear();
+    if s.len() != 1 {
+        println("FAILED: original survives clone clear");
+        return 1;
+    };
+
+    // 5. clear(): remaining elements drop exactly once.
+    s.clear();
+    if s.len() != 0 {
+        println("FAILED: clear");
+        return 1;
+    };
+
+    // 6. set algebra: results own independent copies; the operands
+    //    survive untouched.
+    let a = #{Node { id: 10 }, Node { id: 11 }};
+    let b = #{Node { id: 11 }, Node { id: 12 }};
+    let u = a.union(b);
+    if u.len() != 3 {
+        println("FAILED: union len");
+        return 1;
+    };
+    if a.len() != 2 || b.len() != 2 {
+        println("FAILED: operands survive union");
+        return 1;
+    };
+
+    // 7. Scope end: a, b, u, taken — every remaining live value drops
+    //    exactly once (printed, counted by the runner).
+
+    println("SET OWNERSHIP PASSED");
+    return 0;
+}

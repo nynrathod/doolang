@@ -1,0 +1,26 @@
+// User-defined struct keys: a Point key with its own hashInto/eq (the
+// Eq+Hash protocol), inserted and looked up 1M times.
+struct Point {
+    x: Int,
+    y: Int,
+}
+impl Point {
+    fn hashInto(self, seed0: Int, seed1: Int) -> Int {
+        return (self.x.hashInto(seed0, seed1)) + (self.y.hashInto(seed1, seed0));
+    }
+    fn eq(self, other: Point) -> Bool {
+        return self.x == other.x && self.y == other.y;
+    }
+}
+fn main() -> Int {
+    let mut m: {Point, Int} = {};
+    for i in 0..1000000 {
+        m.set(Point { x: i, y: i * 3 }, i);
+    };
+    let mut total = 0;
+    for i in 0..1000000 {
+        total = total + (m.get(Point { x: i, y: i * 3 }) ?? -1);
+    };
+    print(m.len() + total);
+    return 0;
+}

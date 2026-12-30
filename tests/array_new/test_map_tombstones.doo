@@ -1,0 +1,165 @@
+// Tombstone-probing regression suite (the audit's §3A bug class).
+//
+// A tombstone does NOT prove absence: the key may live farther along
+// the probe chain (inserted past the slot before it was vacated). All
+// insertion paths must remember the first tombstone, keep probing to
+// an empty bucket or a match, and only then insert — reusing the
+// tombstone or taking the empty slot. The historical bug: set() of an
+// existing key behind a tombstone DUPLICATED it.
+//
+// Every round runs on a fresh map (fresh OS-random seeds), so the
+// collision layouts differ per round; 300+ rounds make the patterns
+// statistically certain. Exit code = failure count.
+
+fn main() -> Int {
+    let mut failures = 0;
+
+    // ---------------------------------------------------------- P1
+    // Survivors re-set while tombstones are still in their chains:
+    // must update in place, never duplicate.
+    for round in 0..300 {
+        let mut m: {Int, Int} = Map.new();
+        for i in 0..12 {
+            m.set(i * 1000 + round, i);
+        };
+        for i in 0..9 {
+            m.remove(i * 1000 + round);
+        };
+        for i in 9..12 {
+            m.set(i * 1000 + round, i + 50);
+        };
+        if m.len() != 3 {
+            print("P1 round ", round, ": len ", m.len(), " != 3");
+            failures = failures + 1;
+        };
+        for i in 0..9 {
+            m.set(i * 1000 + round, i + 50);
+        };
+        if m.len() != 12 {
+            print("P1 round ", round, ": re-add len ", m.len());
+            failures = failures + 1;
+        };
+        for i in 0..12 {
+            if m.get(i * 1000 + round) ?? -1 != i + 50 {
+                print("P1 round ", round, ": key ", i, " wrong");
+                failures = failures + 1;
+            };
+        };
+    };
+
+    // ---------------------------------------------------------- P2
+    // Interleaved remove/re-add churn with getOrSet: the getOrSet of
+    // an existing key behind a tombstone must return the EXISTING
+    // value and never insert a second entry.
+    for round in 0..300 {
+        let mut m: {Int, Int} = Map.new();
+        for i in 0..10 {
+            m.set(i * 77 + round, i);
+        };
+        for i in 0..7 {
+            m.remove(i * 77 + round);
+        };
+        for i in 7..10 {
+            let got = m.getOrSet(i * 77 + round, -99);
+            if got != i {
+                print("P2 round ", round, ": getOrSet returned ", got, " want ", i);
+                failures = failures + 1;
+            };
+        };
+        if m.len() != 3 {
+            print("P2 round ", round, ": len ", m.len(), " != 3");
+            failures = failures + 1;
+        };
+        // Now the removed keys re-insert via getOrSet.
+        for i in 0..7 {
+            let got = m.getOrSet(i * 77 + round, -99);
+            if got != -99 {
+                print("P2 round ", round, ": reinsert want -99 got ", got);
+                failures = failures + 1;
+            };
+        };
+        if m.len() != 10 {
+            print("P2 round ", round, ": final len ", m.len(), " != 10");
+            failures = failures + 1;
+        };
+    };
+
+    // ---------------------------------------------------------- P3
+    // Wraparound: keys near the end of the table probe past the last
+    // bucket and wrap to bucket 0. Removal + reinsertion across the
+    // wrap point must preserve lookups.
+    for round in 0..300 {
+        let mut m: {Int, Int} = Map.new();
+        // Fill to 13 of 16 — dense table forces long probe chains
+        // that wrap the table boundary.
+        for i in 0..13 {
+            m.set(i * 991 + round, i);
+        };
+        for i in 0..11 {
+            m.remove(i * 991 + round);
+        };
+        for i in 11..13 {
+            m.set(i * 991 + round, i + 7);
+        };
+        if m.len() != 2 {
+            print("P3 round ", round, ": len ", m.len(), " != 2");
+            failures = failures + 1;
+        };
+        for i in 11..13 {
+            if m.get(i * 991 + round) ?? -1 != i + 7 {
+                print("P3 round ", round, ": wrap key ", i, " wrong");
+                failures = failures + 1;
+            };
+        };
+        for i in 0..11 {
+            m.set(i * 991 + round, i + 7);
+        };
+        for i in 0..13 {
+            if m.get(i * 991 + round) ?? -1 != i + 7 {
+                print("P3 round ", round, ": full key ", i, " wrong");
+                failures = failures + 1;
+            };
+        };
+        if m.len() != 13 {
+            print("P3 round ", round, ": full len ", m.len(), " != 13");
+            failures = failures + 1;
+        };
+    };
+
+    // ---------------------------------------------------------- P4
+    // Full remove-then-reinsert cycles at scale (tombstone-heavy):
+    // every cycle must return to the exact same membership.
+    let mut m: {Int, Int} = Map.new();
+    for i in 0..500 {
+        m.set(i, i);
+    };
+    for cycle in 0..10 {
+        for i in 0..450 {
+            m.remove(i);
+        };
+        if m.len() != 50 {
+            print("P4 cycle ", cycle, ": len ", m.len(), " != 50");
+            failures = failures + 1;
+        };
+        for i in 0..500 {
+            m.set(i, i + cycle);
+        };
+        if m.len() != 500 {
+            print("P4 cycle ", cycle, ": refilled len ", m.len(), " != 500");
+            failures = failures + 1;
+        };
+        for i in 0..500 {
+            if m.get(i) ?? -1 != i + cycle {
+                print("P4 cycle ", cycle, ": key ", i, " wrong");
+                failures = failures + 1;
+            };
+        };
+    };
+
+    if failures == 0 {
+        println("ALL TOMBSTONE TESTS PASSED");
+        return 0;
+    };
+    print("FAILURES: ", failures);
+    return failures;
+}

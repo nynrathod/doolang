@@ -1,0 +1,12 @@
+fn probe(a: Int) -> Int {
+    let mut i = 0;
+    while i < 10 {
+        let e = a + i;
+        if e > 5 {
+            return e;
+        };
+        i = i + 1;
+    };
+    return 0;
+}
+fn main() -> Int { println(probe(3)); return 0; }

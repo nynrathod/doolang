@@ -1,0 +1,230 @@
+// Set — the std generic hash set, built ENTIRELY on the Map table.
+//
+// Architecture (the audit's requirement: no duplicated hash-table
+// algorithm): a Set<T> is its inner Map<T, Unit>. Hashing, probing,
+// tombstones, growth, removal, clone and drop are Map's — this file
+// is a thin adapter, one algorithm in one place. The value column is
+// a ZERO-FIELD STRUCT: Ptr.SizeOf(Unit) is 0, so the entry stride is
+// hash + key — no dummy value bytes per element (the earlier Bool
+// dummy cost 8 padded bytes per element, a measurable memory
+// footprint difference in the set benchmarks; Rust's HashSet stores
+// no value either).
+//
+// Type syntax: #{T}.   Literals: #{v1, v2, ...} and #{} (with an
+// annotated binding). No user-facing Set<T> or Set.new().
+//
+// Element requirements (Doo's Eq+Hash bound): the element type must
+// implement the hash protocol — hashInto + eq (std/Hash.doo provides
+// Int, Float, Bool, Str; user structs implement their own). The
+// compiler rejects invalid element types at specialization time with
+// an actionable message (the inner Map's key validation fires).
+//
+// Ownership: membership is by value; duplicate adds of an owned value
+// dispose of the incoming copy exactly once (Rust's HashSet::insert
+// drops the duplicate input). take() transfers the element out.
+// clone() owns independent copies. drain-style consumption is
+// iteration + removal through the map.
+
+// The zero-sized value type (LLVM {}: SizeOf 0). A private std
+// detail — user code never names it.
+struct Unit {}
+
+struct Set<T> {
+    m: {T, Unit},
+}
+
+impl Set<T> {
+
+    // The internal constructor — the `#{}` literal desugars to this.
+    fn new() -> Set<T> {
+        return Set { m: Map.new() };
+    }
+
+    // Pre-size for n elements (the inner map reserves both buffers).
+    fn withCapacity(n: Int) -> Set<T> {
+        return Set { m: Map.withCapacity(n) };
+    }
+
+    // Insert only if absent. Returns true when the insertion happened,
+    // false when the element was already present (Rust's
+    // HashSet::insert). A duplicate add's incoming ownership is
+    // disposed exactly once — the element already in the set stays.
+    @inline
+    fn add(mut self, value: T) -> Bool {
+        // ONE probe: the inner map's insertIfAbsent decides and
+        // inserts in the same chain walk (Rust's HashSet::insert).
+        // On duplicate the incoming ownership is disposed exactly
+        // once there; the stored element and its slot stay. The value
+        // column stores a zero-byte Unit.
+        return self.m.insertIfAbsent(value, Unit {});
+    }
+
+    @inline
+    fn contains(self, value: T) -> Bool {
+        return self.m.has(value);
+    }
+
+    // Remove the element. Returns true when it was present. The
+    // inner map's remove disposes the stored element's ownership (its
+    // key slot) exactly once.
+    @inline
+    fn remove(mut self, value: T) -> Bool {
+        // The inner map's remove disposes the stored element's
+        // ownership exactly once (its key slot); the Unit value
+        // carries none. Detection is by length — a zero-byte payload
+        // has no Some/None value worth unwrapping.
+        let before = self.m.len();
+        self.m.remove(value);
+        return self.m.len() != before;
+    }
+
+    // Remove and return the element (owned transfer — Rust's
+    // HashSet::take). The inner map's removeEntry transfers the KEY
+    // out (the Unit value owns nothing). None when absent.
+    @inline
+    fn take(mut self, value: T) -> T? {
+        return self.m.removeEntry(value);
+    }
+
+    @inline
+    fn len(self) -> Int {
+        return self.m.len();
+    }
+
+    // Direct element access — the for-in lowering iterates on this
+    // (O(1) per element, same shape as Map's keyAt/valueAt).
+    @inline
+    fn elemAt(self, i: Int) -> T {
+        return self.m.keyAt(i);
+    }
+
+    @inline
+    fn isEmpty(self) -> Bool {
+        return self.m.len() == 0;
+    }
+
+    fn clear(mut self) -> Void {
+        self.m.clear();
+    }
+
+    fn reserve(mut self, additional: Int) -> Void {
+        self.m.reserve(additional);
+    }
+
+    fn capacity(self) -> Int {
+        return self.m.capacity();
+    }
+
+    fn clone(self) -> Set<T> {
+        return Set { m: self.m.clone() };
+    }
+
+    // ------------------------------------------------------------ set
+    // algebra. Every operation builds its result by iterating one side
+    // and testing the other — O(len) expected, no table logic here.
+
+    fn union(self, other: Set<T>) -> Set<T> {
+        let mut result = self.clone();
+        for i in 0..other.len() {
+            let v = other.elemAt(i);
+            result.add(v);
+        };
+        return result;
+    }
+
+    fn intersection(self, other: Set<T>) -> Set<T> {
+        let mut result = Set.new();
+        for i in 0..self.len() {
+            let v = self.elemAt(i);
+            if other.contains(v) {
+                result.add(v);
+            };
+        };
+        return result;
+    }
+
+    fn difference(self, other: Set<T>) -> Set<T> {
+        let mut result = Set.new();
+        for i in 0..self.len() {
+            let v = self.elemAt(i);
+            if !other.contains(v) {
+                result.add(v);
+            };
+        };
+        return result;
+    }
+
+    fn symmetricDifference(self, other: Set<T>) -> Set<T> {
+        let mut result = Set.new();
+        for i in 0..self.len() {
+            let v = self.elemAt(i);
+            if !other.contains(v) {
+                result.add(v);
+            };
+        };
+        for i in 0..other.len() {
+            let v = other.elemAt(i);
+            if !self.contains(v) {
+                result.add(v);
+            };
+        };
+        return result;
+    }
+
+    fn isSubsetOf(self, other: Set<T>) -> Bool {
+        for i in 0..self.len() {
+            let v = self.elemAt(i);
+            if !other.contains(v) {
+                return false;
+            };
+        };
+        return true;
+    }
+
+    fn isSupersetOf(self, other: Set<T>) -> Bool {
+        for i in 0..other.len() {
+            let v = other.elemAt(i);
+            if !self.contains(v) {
+                return false;
+            };
+        };
+        return true;
+    }
+
+    fn isDisjointWith(self, other: Set<T>) -> Bool {
+        for i in 0..self.len() {
+            let v = self.elemAt(i);
+            if other.contains(v) {
+                return false;
+            };
+        };
+        return true;
+    }
+
+    // ------------------------------------------------- Eq, deliberately
+    // not Hash: order-independent equality (Rust's HashSet PartialEq
+    // is exactly this len-equal + subset test). NO hashInto — hashing
+    // would have to be order-independent over an unspecified
+    // iteration order; Rust's HashSet makes the same choice (its
+    // BTreeSet gains Hash only from its ordered iteration), so a set
+    // is not a map key type. The compiler's Eq+Hash bound rejects
+    // such keys with an actionable message.
+    fn eq(self, other: Set<T>) -> Bool {
+        if self.len() != other.len() {
+            return false;
+        };
+        for i in 0..self.len() {
+            let v = self.elemAt(i);
+            if !other.contains(v) {
+                return false;
+            };
+        };
+        return true;
+    }
+
+    // ------------------------------------------------------------ drop
+
+    fn drop(mut self) -> Void {
+        self.m.drop();
+    }
+}

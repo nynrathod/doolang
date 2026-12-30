@@ -1,0 +1,18 @@
+// Set algebra over 500k-element sets: union, intersection,
+// difference, symmetric difference, subset/superset probes.
+fn main() -> Int {
+    let mut a: #{Int} = #{};
+    let mut b: #{Int} = #{};
+    for i in 0..500000 {
+        a.add(i);
+    };
+    for i in 250000..750000 {
+        b.add(i);
+    };
+    let u = a.union(b);
+    let i2 = a.intersection(b);
+    let d = a.difference(b);
+    let sd = a.symmetricDifference(b);
+    print(u.len() + i2.len() + d.len() + sd.len());
+    return 0;
+}

@@ -1,0 +1,19 @@
+fn main() -> Int {
+    let mut s: #{Int} = #{};
+    for i in 0..1000000 {
+        s.add(i);
+    };
+    let mut total = 0;
+    for i in 0..1000000 {
+        if s.contains(i) {
+            total = total + 1;
+        };
+    };
+    for i in 1000000..2000000 {
+        if !s.contains(i) {
+            total = total - 1;
+        };
+    };
+    print(total);
+    return 0;
+}

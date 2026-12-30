@@ -1,0 +1,7 @@
+// fail_null_coalesce_non_optional.doo — `??` requires an
+// Optional/Result on the left; a plain Int is a type error.
+fn main() -> Int {
+    let n: Int = 5;
+    let v = n ?? 3;
+    return 0;
+}
