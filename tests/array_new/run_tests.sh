@@ -61,6 +61,58 @@ check_expect() { # file
 check_expect test_map_types.doo
 check_expect test_map_iter.doo
 check_expect test_map_drop.doo
+check_expect test_own_matrix.doo
+check_expect test_public_surface.doo
+check_expect test_model_random.doo
+
+check_runs_clean() { # file, expected-final-line
+    if OUT=$(doo run "$1" 2>/dev/null | grep -v "Compiled\|hint:"); then
+        if echo "$OUT" | grep -q "$2"; then
+            ok "$1"
+        else
+            bad "$1 (missing success marker)"
+            say "    got: $(echo "$OUT" | tail -2 | tr '\n' '|')"
+        fi
+    else
+        bad "$1 (nonzero exit)"
+    fi
+}
+
+check_runs_clean test_map_tombstones.doo "ALL TOMBSTONE TESTS PASSED"
+
+# ---------------------------------------------------------------- set
+say "== set functional suite (#{T} syntax, algebra, iteration) =="
+check_runs_clean test_set.doo "ALL SET TESTS PASSED"
+
+say "== set ownership (every destructor exactly once) =="
+# Exactly 20 drops — every live value ever created dies exactly once:
+#   3x add() incoming temporaries (D1 D2 D3) — set stores clones
+#   D2  duplicate add: the incoming temporary releases caller-side
+#   2x D2 remove(): the stored element + the incoming key temp
+#   D3  take(): the incoming key temp (the element transfers OUT)
+#   D-1 the ?? default (eagerly evaluated) loses the coalesce
+#   D3  taken_elem dies at its last use
+#   D1  c.clear(): the clone's own copy
+#   D1  s.clear(): the original's element
+#   D11 D12  union's per-element owned snapshots (elemAt clones)
+#   D10 D11  operand a at its last use (the union call)
+#   D12 D11  operand b at its last use
+#   D12 D10 D11  the union result u
+# (v1 gaps fixed: incoming temps in `if` conditions now hoist and
+# release; insertIfAbsent no longer double-drops the duplicate key.)
+OUT=$(doo run test_set_ownership.doo 2>/dev/null | grep -v "Compiled\|hint:")
+if echo "$OUT" | grep -q "SET OWNERSHIP PASSED"; then
+    D_COUNT=$(echo "$OUT" | grep -c "^D ")
+    if [ "$D_COUNT" = "20" ]; then
+        ok "test_set_ownership.doo (20 drops, exactly once)"
+    else
+        bad "test_set_ownership.doo (want 20 drops, got $D_COUNT)"
+        echo "$OUT" | grep "^D " | head -20
+    fi
+else
+    bad "test_set_ownership.doo"
+    echo "$OUT" | head -5
+fi
 
 # ---------------------------------------------------------------- drop glue
 say "== drop-glue sequence (every destructor exactly once) =="
@@ -189,6 +241,11 @@ check_fail fail_repeat_str.doo       "TYPE MISMATCH"
 check_fail fail_repeat_noncopy.doo   "TYPE MISMATCH"
 check_fail fail_map_key_no_protocol.doo "Eq+Hash requirements"
 check_fail fail_map_key_no_eq.doo        "Eq+Hash requirements"
+check_fail fail_empty_map_no_type.doo    'empty .* needs the key and value types'
+check_fail fail_empty_set_no_type.doo    'empty .* needs the element type'
+check_fail fail_null_coalesce_non_optional.doo "needs an Optional or Result"
+check_fail fail_mut_method_immutable.doo "ASSIGN TO IMMUTABLE"
+check_fail fail_mutate_during_iteration.doo "ASSIGN TO IMMUTABLE"
 
 # ---------------------------------------------------------------- benchmark
 say "== benchmark (Doo vs Rust, 4x1M-element workloads) =="
@@ -196,7 +253,7 @@ say "== benchmark (Doo vs Rust, 4x1M-element workloads) =="
 if [ "${1:-}" = "--bench" ] || [ "${1:-}" = "bench" ]; then
     # Median-of-5 methodology: single runs jitter with scheduler noise;
     # the median is the honest central estimate (audit requirement).
-    BENCHES="push iter map clone map_insert map_lookup map_remove map_strkeys map_iter map_clone"
+    BENCHES="push iter map clone map_insert map_lookup map_remove map_strkeys map_iter map_clone set set_insert set_lookup set_remove set_dup set_algebra map_userkeys map_presized map_heapvals map_collide"
     for b in $BENCHES; do
         doo build "bench_$b.doo" >/dev/null 2>&1 || { bad "bench_$b.doo (build)"; continue; }
         mv output ".bench_doo_$b"

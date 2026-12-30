@@ -1,16 +1,21 @@
 // Map drop-glue sequence — every value drops exactly once, at the
 // right moment (the same proof style as test_array_drop.doo).
 //
-// The map owns its values: set moves in, replace/remove/retain/clear/
+// The map owns its values: set stores an owned clone (the incoming
+// temporary drops at its statement's end), replace/remove/retain/clear/
 // drop release exactly once, and a clone owns its own copies.
 //
 // EXPECT output (every line, in order):
 //   E 1
+//   D 1
+//   D 2
 //   E 2
 //   D 1
+//   D 3
 //   E 3
 //   E 4
 //   E 5
+//   D 3
 //   D 3
 //   E 6
 //   E 7
@@ -18,6 +23,15 @@
 //   D 2
 //   D 3
 //   D 2
+//
+// Line-by-line accounting:
+//  - D 1, D 2: the two set() incoming temporaries (the map stores clones, the temps release at stmt end)
+//  - D 1: replace on key 1 drops the OLD stored value; D 3: the replace's incoming temporary
+//  - E 4: clone makes no drops (deep copies, owned by the clone)
+//  - E 5: remove moves the value OUT to the caller - no drop here
+//  - D 3, D 3: retain drops the filtered stored value immediately, plus its owned entryVal snapshot
+//  - E 7: clear on the now-empty map drops nothing
+//  - D 2: r's removed value; D 3, D 2: the clone's two deep copies
 
 struct Track {
     id: Int,
@@ -30,14 +44,16 @@ impl Track {
 }
 
 fn main() -> Int {
-    // Two values move into the map; nothing drops yet.
+    // Two values move into the map; the map owns clones of them, the
+    // incoming temporaries drop at their statements' end.
     print("E 1");
     let mut m: Map<Int, Track> = Map.new();
     m.set(1, Track { id: 1 });
     m.set(2, Track { id: 2 });
     print("E 2");
 
-    // Replacing a key drops the old value exactly once.
+    // Replacing a key drops the old value exactly once; the incoming
+    // temporary also drops exactly once (its clone lives in the map).
     m.set(1, Track { id: 3 });
     print("E 3");
 
@@ -50,7 +66,8 @@ fn main() -> Int {
     let r = m.remove(2);
     print("E 5");
 
-    // retain drops the filtered value immediately.
+    // retain drops the filtered value immediately (plus its owned
+    // per-entry snapshot).
     m.retain((k: Int, v: Track) -> Bool => v.id != 3);
     print("E 6");
 

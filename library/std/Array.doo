@@ -27,7 +27,11 @@ fn IndexGet<T>(a: Array<T>, i: Int) -> T {
     if i < 0 || i >= a.len() {
         Panic("index out of bounds: the len is " + a.len() + " but the index is " + i);
     };
-    return Ptr.Read(T, a.data, i);
+    // Owned snapshot (same contract as Map.get/keyAt): a raw read would
+    // hand out the buffer's own pointer for Str/owned elements, so the
+    // caller's drop would free the array's data (the iteration
+    // double-free). Primitives clone bitwise — no cost.
+    return Ptr.CloneValue(T, Ptr.Read(T, a.data, i));
 }
 
 @lang("index_set")
@@ -39,6 +43,35 @@ fn IndexSet<T>(a: Array<T>, i: Int, v: T) -> Void {
 }
 
 impl Array<T> {
+    // ------------------------------------------------- Vec<T> parity:
+    // element-wise, ORDER-DEPENDENT Eq + Hash (Rust's Vec<T> impls).
+    // Enables Array as map key / set element when T is a key type.
+    fn eq(self, other: Array<T>) -> Bool {
+        if self.len != other.len {
+            return false;
+        };
+        for i in 0..self.len {
+            if !Ptr.Read(T, self.data, i).eq(Ptr.Read(T, other.data, i)) {
+                return false;
+            };
+        };
+        return true;
+    }
+
+    fn hashInto(self, seed0: Int, seed1: Int) -> Int {
+        // Rust's Hash for [T]: write_length_prefix(len), then each
+        // element. The chain is order-sensitive — rotate+wrap-add are
+        // non-commutative, so [a,b] and [b,a] differ — then one full
+        // SipHash-1-3 pass avalanches the state.
+        let mut acc = self.len.hashInto(seed0, seed1);
+        for i in 0..self.len {
+            let eh = Ptr.Read(T, self.data, i).hashInto(seed0, seed1);
+            acc = acc ^ eh;
+            acc = Ptr.Rotl(acc, 13);
+            acc = Ptr.WrapAdd(acc, 7237128888997146477);
+        };
+        return acc.hashInto(seed0, seed1);
+    }
 
     // RawVec role: the ONE checked allocation entry point for
     // element buffers. Panics on capacity overflow (count beyond
@@ -461,6 +494,9 @@ impl Array<T> {
         return result;
     }
 
+    // NOTE: unlike Rust's `[a, b].concat()` (which allocates a new
+    // array), this extends SELF in place and returns it — `mut self`
+    // is honest here.
     fn concat(mut self, other: Array<T>) -> Array<T> {
         self.extend(other);
         return self;
@@ -556,7 +592,7 @@ impl Array<T> {
         return removed;
     }
 
-    fn forEach(mut self, f: (T) -> Void) -> Void {
+    fn forEach(self, f: (T) -> Void) -> Void {
         for i in 0..self.len {
             f(Ptr.Read(T, self.data, i));
         };
@@ -567,7 +603,7 @@ impl Array<T> {
     // annotation is load-bearing: the monomorphizer specializes the
     // generic-struct literal from the declared type (U), not the
     // ambient receiver param (T).
-    fn map<U>(mut self, f: (T) -> U) -> Array<U> {
+    fn map<U>(self, f: (T) -> U) -> Array<U> {
         let n = self.len;
         let mut result: Array<U> = Array { data: 0, len: 0, cap: 0 };
         if n > 0 {
@@ -585,7 +621,7 @@ impl Array<T> {
     // Consuming filter with exact preallocation. Failing elements
     // are dropped exactly once; kept elements transfer ownership
     // bitwise into the result.
-    fn filter(mut self, f: (T) -> Bool) -> Array<T> {
+    fn filter(self, f: (T) -> Bool) -> Array<T> {
         let n = self.len;
         let mut result = Array { data: 0, len: 0, cap: 0 };
         if n > 0 {
@@ -603,7 +639,7 @@ impl Array<T> {
         return result;
     }
 
-    fn reduce<U>(mut self, f: (U, T) -> U, init: U) -> U {
+    fn reduce<U>(self, f: (U, T) -> U, init: U) -> U {
         let mut acc = init;
         for i in 0..self.len {
             acc = f(acc, Ptr.Read(T, self.data, i));
@@ -611,7 +647,7 @@ impl Array<T> {
         return acc;
     }
 
-    fn find(mut self, f: (T) -> Bool) -> T? {
+    fn find(self, f: (T) -> Bool) -> T? {
         for i in 0..self.len {
             if f(Ptr.Read(T, self.data, i)) {
                 return Some(Ptr.Read(T, self.data, i));
@@ -620,21 +656,21 @@ impl Array<T> {
         return None;
     }
 
-    fn every(mut self, f: (T) -> Bool) -> Bool {
+    fn every(self, f: (T) -> Bool) -> Bool {
         for i in 0..self.len {
             if !f(Ptr.Read(T, self.data, i)) { return false; };
         };
         return true;
     }
 
-    fn some(mut self, f: (T) -> Bool) -> Bool {
+    fn some(self, f: (T) -> Bool) -> Bool {
         for i in 0..self.len {
             if f(Ptr.Read(T, self.data, i)) { return true; };
         };
         return false;
     }
 
-    fn join(mut self, sep: Str) -> Str {
+    fn join(self, sep: Str) -> Str {
         let mut result = "";
         for i in 0..self.len {
             if i > 0 {

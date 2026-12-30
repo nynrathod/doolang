@@ -13,7 +13,7 @@ impl Key {
 }
 
 fn main() -> Int {
-    let m: Map<Key, Int> = Map.new();
+    let mut m: {Key, Int} = {};
     m.set(Key { id: 1 }, 9);
     return 0;
 }

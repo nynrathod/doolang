@@ -10,9 +10,9 @@ struct Point {
 }
 
 impl Point {
-    fn hashInto(self, seed: Int) -> Int {
-        let a = self.x.hashInto(seed);
-        return self.y.hashInto(a);
+    fn hashInto(self, seed0: Int, seed1: Int) -> Int {
+        let a = self.x.hashInto(seed0, seed1);
+        return self.y.hashInto(a, seed1);
     }
     fn eq(self, other: Point) -> Bool {
         return self.x == other.x && self.y == other.y;

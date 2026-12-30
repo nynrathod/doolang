@@ -87,55 +87,92 @@ impl Map<K, V> {
     // Layout helpers (byte-accurate, driven by Ptr.SizeOf)
     // ====================================================================
 
+    @inline
     fn ksz(self) -> Int { return Ptr.SizeOf(K); }
+    @inline
     fn vsz(self) -> Int { return Ptr.SizeOf(V); }
 
+    // Round a byte size up to a multiple of 8. The explicit bound
+    // keeps `n + 7` overflow-checked; n comes from Ptr.SizeOf, so the
+    // guard is a pair of constants the optimizer folds away entirely.
+    @inline
     fn pad8(self, n: Int) -> Int {
+        if n < 0 || n > 9223372036854775807 - 7 {
+            Panic("map layout overflow");
+        };
         return (n + 7) / 8 * 8;
     }
 
     // Entry stride: hash(8) + key (padded) + value (padded).
+    @inline
     fn stride(self) -> Int {
         return 8 + self.pad8(self.ksz()) + self.pad8(self.vsz());
     }
 
     // Byte offset of entry i's hash / key / value.
+    @inline
     fn hashOff(self, i: Int) -> Int { return i * self.stride(); }
+    @inline
     fn keyOff(self, i: Int) -> Int { return i * self.stride() + 8; }
+    @inline
     fn valOff(self, i: Int) -> Int {
         return i * self.stride() + 8 + self.pad8(self.ksz());
     }
 
+    @inline
     fn entryHash(self, i: Int) -> Int {
         return Ptr.Read(Int, self.entries + self.hashOff(i), 0);
     }
+    // Owned snapshots — the uniform call contract (every returned
+    // value is owned by the caller). Raw reads here handed out the
+    // entry's own pointer for Str/owned keys; a caller binding's drop
+    // then freed the map's data (the retain double-free). The hot
+    // probe path compares via DIRECT arguments (never bound), which
+    // never hit the drop machinery.
+    @inline
     fn entryKey(self, i: Int) -> K {
+        return Ptr.CloneValue(K, Ptr.Read(K, self.entries + self.keyOff(i), 0));
+    }
+    // Borrowed read for PROBE comparisons and byte-copying consumers
+    // (toString, concat operands): the raw slot value — for Str and
+    // owned kinds this aliases the map's own bytes, which is safe
+    // ONLY as a direct argument (never bound — a binding's drop would
+    // free the map's data) and only into read-only consumers (eq is a
+    // pure predicate; concat copies the bytes). Using the owned
+    // entryKey here instead deep-cloned the stored key on EVERY hash
+    // match — one malloc + leak per probe step (200k leaked blocks in
+    // the 100k-lookup Str-key probe).
+    @inline
+    fn entryKeyRaw(self, i: Int) -> K {
         return Ptr.Read(K, self.entries + self.keyOff(i), 0);
     }
+    @inline
     fn entryVal(self, i: Int) -> V {
+        return Ptr.CloneValue(V, Ptr.Read(V, self.entries + self.valOff(i), 0));
+    }
+    // Borrowed read — the same direct-argument contract as entryKeyRaw.
+    @inline
+    fn entryValRaw(self, i: Int) -> V {
         return Ptr.Read(V, self.entries + self.valOff(i), 0);
     }
+    @inline
     fn setEntryKey(self, i: Int, key: K) -> Void {
         Ptr.Write(K, self.entries + self.keyOff(i), 0, key);
     }
+    @inline
     fn setEntryVal(self, i: Int, val: V) -> Void {
         Ptr.Write(V, self.entries + self.valOff(i), 0, val);
     }
 
     // One-element drops: the exactly-once guarantee for replaced and
     // removed entries. Copy keys/values are no-ops.
+    @inline
     fn dropKeyAt(self, i: Int) -> Void {
         Ptr.DropRange(K, self.entries + self.keyOff(i), 0, 1);
     }
+    @inline
     fn dropValAt(self, i: Int) -> Void {
         Ptr.DropRange(V, self.entries + self.valOff(i), 0, 1);
-    }
-
-    // KindCode 1/2/3 (Int family/Float/Bool) are bitwise-copyable
-    // payloads; 4 (Str) and 0 (struct/array/map) own heap data. The
-    // product is zero exactly for 1, 2 and 3 — Doo has no || operator.
-    fn isCopyKind(self, code: Int) -> Bool {
-        return (code - 1) * (code - 2) * (code - 3) == 0;
     }
 
     // ====================================================================
@@ -154,18 +191,20 @@ impl Map<K, V> {
     // dominant cost in the Int-key benchmarks.)
     // NaN keys are rejected inside Float.hashInto (hashOf stays
     // generic — `key != key` would not compile for struct keys).
+    @inline
     fn hashOf(self, key: K) -> Int {
-        let combined = self.seed ^ Ptr.Rotl(self.seed2, 32);
-        return key.hashInto(combined);
+        return key.hashInto(self.seed, self.seed2);
     }
 
     // Key equality through the key's own eq (the Eq trait).
+    @inline
     fn keyEq(self, a: K, b: K) -> Bool {
         return a.eq(b);
     }
 
     // Low-bit mask indexing: cap is a power of two, so the mask is the
     // modulus — no division, non-negative for negative hashes too.
+    @inline
     fn bucketOf(self, h: Int) -> Int {
         return h & (self.cap - 1);
     }
@@ -174,28 +213,64 @@ impl Map<K, V> {
     // Table operations
     // ====================================================================
 
-    // Bucket slot values: -1 = empty, -2 = tombstone (a slot whose
-    // entry was swap-removed — probes pass through it, inserts may
-    // reuse it), >= 0 = the index of a live entry. The tombstone is a
-    // DISTINCT sentinel (never a valid entry index), so the
-    // slot-fixup scan in remove() can never confuse a stale slot with
-    // a live one.
+    // ====================================================================
+    // The probe word: hashbrown-style PACKED control data
+    //
+    // A bucket slot holds ONE i64 word:
+    //   -1                        EMPTY
+    //   -2                        TOMBSTONE (swap-removed)
+    //   (tag << 32) | entry_idx   LIVE — the top 31 hash bits beside
+    //                             the entry index (both non-negative,
+    //                             so a live word is never a sentinel).
+    //
+    // One load per probe step decides empty/tombstone/live AND, for a
+    // live word, compares the hash tag inline — the split layout
+    // (index word, then a DEPENDENT load of the entry's stored hash)
+    // paid two chained memory accesses per step. The entry buffer is
+    // touched only on a tag match, for keyEq. Entries are capped at
+    // 2^31-1 so the packed index cannot overflow the word.
+    // ====================================================================
+
+    @inline
+    fn tagOf(self, h: Int) -> Int {
+        // The hash's high bits (Doo has no shift operators — the
+        // division IS the logical shift for the non-negative words,
+        // and any deterministic function works as long as encode and
+        // decode agree). The bucket index uses the LOW bits, so tag
+        // and bucket are decorrelated exactly as in hashbrown's
+        // control bytes.
+        return (h / 4294967296) & 2147483647;
+    }
+
+    @inline
+    fn wordOf(self, h: Int, e: Int) -> Int {
+        return (self.tagOf(h) * 4294967296) + e;
+    }
+
+    @inline
+    fn wordEntry(self, w: Int) -> Int {
+        return w & 4294967295;
+    }
+
+    @inline
     fn findEntryWith(self, h: Int, key: K) -> Int {
         if self.len == 0 {
             return -1;
         };
+        let tag = self.tagOf(h);
         let mut b = self.bucketOf(h);
         for _ in 0..self.cap {
-            let e = Ptr.Read(Int, self.idx, b);
-            if e == -1 {
-                return -1;
-            };
-            if e != -2 {
-                if self.entryHash(e) == h {
-                    if self.keyEq(self.entryKey(e), key) {
+            let w = Ptr.Read(Int, self.idx, b);
+            if w >= 0 {
+                if (w / 4294967296) == tag {
+                    let e = self.wordEntry(w);
+                    if self.keyEq(self.entryKeyRaw(e), key) {
                         return e;
                     };
                 };
+            };
+            if w == -1 {
+                return -1;
             };
             b = b + 1;
             if b == self.cap {
@@ -205,6 +280,7 @@ impl Map<K, V> {
         return -1;
     }
 
+    @inline
     fn findEntry(self, key: K) -> Int {
         return self.findEntryWith(self.hashOf(key), key);
     }
@@ -212,14 +288,12 @@ impl Map<K, V> {
     // Bucket for a NEW key: the first empty or tombstone slot in the
     // probe chain. Filling a tombstone keeps the chain walkable (the
     // slot stays occupied), so it is both correct and self-cleaning.
+    @inline
     fn bucketForNew(self, h: Int) -> Int {
         let mut b = self.bucketOf(h);
         for _ in 0..self.cap {
-            let e = Ptr.Read(Int, self.idx, b);
-            if e == -1 {
-                return b;
-            };
-            if e == -2 {
+            // Any negative word (EMPTY or TOMBSTONE) is insertable.
+            if Ptr.Read(Int, self.idx, b) < 0 {
                 return b;
             };
             b = b + 1;
@@ -253,8 +327,9 @@ impl Map<K, V> {
         self.idx = newIdx;
         self.cap = newCap;
         for e in 0..self.len {
-            let b = self.bucketForNew(self.entryHash(e));
-            Ptr.Write(Int, self.idx, b, e);
+            let h = self.entryHash(e);
+            let b = self.bucketForNew(h);
+            Ptr.Write(Int, self.idx, b, self.wordOf(h, e));
         };
     }
 
@@ -279,6 +354,11 @@ impl Map<K, V> {
         } else {
             self.ecap * 2
         };
+        // The packed probe word carries a 31-bit entry index — the
+        // hard entry-count bound of this table architecture.
+        if newEcap > 2147483647 {
+            Panic("capacity overflow");
+        };
         if newEcap > 9223372036854775807 / self.stride() {
             Panic("capacity overflow");
         };
@@ -298,7 +378,7 @@ impl Map<K, V> {
         Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
         self.setEntryKey(e, key);
         let b = self.bucketForNew(h);
-        Ptr.Write(Int, self.idx, b, e);
+        Ptr.Write(Int, self.idx, b, self.wordOf(h, e));
         self.len = e + 1;
         return e;
     }
@@ -344,6 +424,13 @@ impl Map<K, V> {
             seed2: RandomWord(2),
         };
         if n > 0 {
+            // Two explicit bounds: the entry buffer (n * stride) and
+            // the bucket loop (cap * 7 < 16 * n must stay in i64 range
+            // — n <= 2^59 keeps every multiplication in the loop below
+            // the overflow line; no allocation of that size can exist).
+            if n > 1152921504606846975 / 16 {
+                Panic("capacity overflow");
+            };
             if n > 9223372036854775807 / stride {
                 Panic("capacity overflow");
             };
@@ -395,161 +482,323 @@ impl Map<K, V> {
     // ====================================================================
 
     // Insert or replace. Replacing drops the old value exactly once.
-    // The key is hashed ONCE per call, and the bucket scan runs ONCE:
-    // the walk that decides present/absent also remembers the first
-    // empty-or-tombstone slot, which is exactly where a new key
-    // belongs (the table is pre-sized first, so the located slot
-    // survives — no second walk, no growth in between).
+    //
+    // Probe-correctness with tombstones: a tombstone does NOT prove
+    // absence — the key may live FARTHER along the chain (it was
+    // inserted past this slot before the slot was vacated). The scan
+    // therefore REMEMBERS the first tombstone as a candidate insert
+    // slot, keeps probing, and stops only at an EMPTY bucket or a
+    // matching entry. A match updates in place; a miss inserts into
+    // the remembered tombstone (reusing it) or the empty bucket.
+    // Stopping at the first tombstone would duplicate keys that
+    // exist beyond it (regression: /tmp/tomb_repro2 pattern —
+    // re-setting survivors of a mass removal duplicated them).
+    @inline
     fn set(mut self, key: K, val: V) -> Void {
         let h = self.hashOf(key);
-        self.ensureBuckets();
-        self.ensureEntryBuf();
-        let mut b = self.bucketOf(h);
+        // ONE tombstone-correct scan finds an existing entry AND
+        // remembers the insert candidate (first tombstone, else the
+        // first empty slot). Growth happens ONLY on a miss, and the
+        // remembered slot stays valid unless the table rehashed —
+        // amortized one scan per operation (hits never grow; misses
+        // grow O(log n) times per n inserts and rescan only then).
         let mut found = -1;
-        let mut sawEmpty = false;
-        for _ in 0..self.cap {
-            let w = Ptr.Read(Int, self.idx, b);
-            if w == -1 {
-                sawEmpty = true;
-                break;
-            };
-            if w == -2 {
-                // A tombstone: a valid, chain-preserving insertion
-                // slot (lookups pass through it either way).
-                sawEmpty = true;
-                break;
-            };
-            if self.entryHash(w) == h {
-                if self.keyEq(self.entryKey(w), key) {
-                    found = w;
-                    break;
+        let mut tomb = -1;
+        let mut slot = -1;
+        if self.len > 0 {
+            let tag = self.tagOf(h);
+            let mut b = self.bucketOf(h);
+            for _ in 0..self.cap {
+                let w = Ptr.Read(Int, self.idx, b);
+                if w < 0 {
+                    // NEGATIVE: empty (nothing lies beyond an empty
+                    // slot in a probe chain) or tombstone — remember
+                    // the FIRST tombstone as the insert candidate; the
+                    // key may still exist farther on.
+                    if w == -1 {
+                        slot = b;
+                        break;
+                    };
+                    if tomb < 0 {
+                        tomb = b;
+                    };
+                } else {
+                    if (w / 4294967296) == tag {
+                        let e = self.wordEntry(w);
+                        if self.keyEq(self.entryKeyRaw(e), key) {
+                            found = e;
+                            break;
+                        };
+                    };
                 };
-            };
-            b = b + 1;
-            if b == self.cap {
-                b = 0;
+                b = b + 1;
+                if b == self.cap {
+                    b = 0;
+                };
             };
         };
         if found >= 0 {
+            // Replace: the OLD stored value drops exactly once; the
+            // incoming value stores an owned clone. No growth work.
             self.dropValAt(found);
             self.setEntryVal(found, val);
             return;
         };
-        if sawEmpty {
-            let e = self.len;
-            Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
-            self.setEntryKey(e, key);
-            Ptr.Write(Int, self.idx, b, e);
-            self.len = e + 1;
-            self.setEntryVal(e, val);
-            return;
+        let oldCap = self.cap;
+        self.ensureBuckets();
+        self.ensureEntryBuf();
+        let mut at = -1;
+        if self.cap == oldCap {
+            // No rehash: the scan's candidate slot is still valid.
+            if tomb >= 0 {
+                at = tomb;
+            } else {
+                at = slot;
+            };
+        } else {
+            // The table rehashed — re-probe for an insertable slot
+            // (the only path that pays a second scan, and only on the
+            // O(log n) growth boundaries).
+            at = self.bucketForNew(h);
         };
-        Panic("map invariant violated: no empty bucket under the load factor");
+        if at < 0 {
+            // The scan never ran (an empty table needs no probe) or
+            // exhausted without a candidate — take a direct probe.
+            at = self.bucketForNew(h);
+        };
+        if at < 0 {
+            Panic("map invariant violated: no empty bucket under the load factor");
+        };
+        let e = self.len;
+        if e >= 2147483647 {
+            Panic("capacity overflow");
+        };
+        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
+        self.setEntryKey(e, key);
+        Ptr.Write(Int, self.idx, at, self.wordOf(h, e));
+        self.len = e + 1;
+        self.setEntryVal(e, val);
     }
 
+    @inline
     fn has(self, key: K) -> Bool {
         return self.findEntry(key) >= 0;
     }
 
-    // Ownership: get returns an OWNED snapshot — primitives copy,
-    // Str/struct/collection values clone (Ptr.CloneValue). A returned
-    // value cannot outlive the map or dangle after mutation, removal
-    // or destruction; nothing is silently shallow-aliased.
-    // Some(0) is distinct from None: the Option is a tagged pair.
+    // Insert only when absent — the SINGLE-PROBE insert (Rust's
+    // HashMap::entry().or_insert / the core of HashSet::insert).
+    // Returns true when the insertion happened; on duplicate the
+    // incoming key's ownership is disposed exactly once (the stored
+    // key stays) and the stored value is untouched.
+    @inline
+    fn insertIfAbsent(mut self, key: K, val: V) -> Bool {
+        let h = self.hashOf(key);
+        // ONE scan (the HashSet::insert core): a duplicate is one
+        // probe, zero allocation, zero growth; a fresh insert grows
+        // only when needed and rescans only across a rehash.
+        let mut tomb = -1;
+        let mut slot = -1;
+        if self.len > 0 {
+            let tag = self.tagOf(h);
+            let mut b = self.bucketOf(h);
+            for _ in 0..self.cap {
+                let w = Ptr.Read(Int, self.idx, b);
+                if w < 0 {
+                    if w == -1 {
+                        slot = b;
+                        break;
+                    };
+                    if tomb < 0 {
+                        tomb = b;
+                    };
+                } else {
+                    if (w / 4294967296) == tag {
+                        let e = self.wordEntry(w);
+                        if self.keyEq(self.entryKeyRaw(e), key) {
+                            // Present: the incoming key loses — the
+                            // CALLER releases it exactly once (a hoisted
+                            // `$own` temp at statement end, or the
+                            // binding's own last-use drop). Params
+                            // borrow caller slots under Doo's ABI:
+                            // disposing here too would double-drop. The
+                            // stored key keeps its slot.
+                            return false;
+                        };
+                    };
+                };
+                b = b + 1;
+                if b == self.cap {
+                    b = 0;
+                };
+            };
+        };
+        let oldCap = self.cap;
+        self.ensureBuckets();
+        self.ensureEntryBuf();
+        let mut at = -1;
+        if self.cap == oldCap {
+            if tomb >= 0 {
+                at = tomb;
+            } else {
+                at = slot;
+            };
+        } else {
+            at = self.bucketForNew(h);
+        };
+        if at < 0 {
+            // The scan never ran (an empty table needs no probe) or
+            // exhausted without a candidate — take a direct probe.
+            at = self.bucketForNew(h);
+        };
+        if at < 0 {
+            Panic("map invariant violated: no empty bucket under the load factor");
+        };
+        let e = self.len;
+        if e >= 2147483647 {
+            Panic("capacity overflow");
+        };
+        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
+        self.setEntryKey(e, key);
+        Ptr.Write(Int, self.idx, at, self.wordOf(h, e));
+        self.len = e + 1;
+        self.setEntryVal(e, val);
+        return true;
+    }
+
+    @inline
     fn get(self, key: K) -> V? {
         let e = self.findEntry(key);
         if e < 0 {
             return None;
         };
-        return Some(Ptr.CloneValue(V, self.entryVal(e)));
+        return Some(self.entryVal(e));
     }
 
     // Panicking index — the m[key] path (Rust's Index on HashMap).
     // Also an owned snapshot.
+    @inline
     fn at(self, key: K) -> V {
         let e = self.findEntry(key);
         if e < 0 {
             Panic("map: key not found");
         };
-        return Ptr.CloneValue(V, self.entryVal(e));
+        return self.entryVal(e);
     }
 
     // The entry() API's essential use: return the existing value or
     // insert `def` under `key` and return it (Rust's
     // entry(key).or_insert(def) — the counter pattern). The returned
-    // value is an owned snapshot. Single hash, single scan (set()).
+    // value is an owned snapshot. Single hash, single scan, with the
+    // same tombstone-correct probing as set(): the first tombstone is
+    // remembered as the insert candidate, probing continues to an
+    // empty bucket or a match.
+    @inline
     fn getOrSet(mut self, key: K, def: V) -> V {
         let h = self.hashOf(key);
-        self.ensureBuckets();
-        self.ensureEntryBuf();
-        let mut b = self.bucketOf(h);
+        // ONE scan: the counter pattern hits existing keys far more
+        // often than it inserts — the hit path never grows, never
+        // rescans; the miss path grows when needed and rescans only
+        // across a rehash.
         let mut found = -1;
-        let mut sawEmpty = false;
-        for _ in 0..self.cap {
-            let w = Ptr.Read(Int, self.idx, b);
-            if w == -1 {
-                sawEmpty = true;
-                break;
-            };
-            if w == -2 {
-                sawEmpty = true;
-                break;
-            };
-            if self.entryHash(w) == h {
-                if self.keyEq(self.entryKey(w), key) {
-                    found = w;
-                    break;
+        let mut tomb = -1;
+        let mut slot = -1;
+        if self.len > 0 {
+            let tag = self.tagOf(h);
+            let mut b = self.bucketOf(h);
+            for _ in 0..self.cap {
+                let w = Ptr.Read(Int, self.idx, b);
+                if w < 0 {
+                    if w == -1 {
+                        slot = b;
+                        break;
+                    };
+                    if tomb < 0 {
+                        tomb = b;
+                    };
+                } else {
+                    if (w / 4294967296) == tag {
+                        let e = self.wordEntry(w);
+                        if self.keyEq(self.entryKeyRaw(e), key) {
+                            found = e;
+                            break;
+                        };
+                    };
                 };
-            };
-            b = b + 1;
-            if b == self.cap {
-                b = 0;
+                b = b + 1;
+                if b == self.cap {
+                    b = 0;
+                };
             };
         };
         if found >= 0 {
-            return Ptr.CloneValue(V, self.entryVal(found));
+            // The entry exists: the eagerly-passed default is incoming
+            // ownership that this call discards — the CALLER releases
+            // it exactly once (hoisted `$own` temp at statement end, or
+            // the binding's own last-use drop). Params borrow caller
+            // slots under Doo's ABI: disposing here too would
+            // double-drop (Rust's entry().or_insert(v) drops the unused
+            // default the same way — once, at the caller).
+            return self.entryVal(found);
         };
-        if !sawEmpty {
+        let oldCap = self.cap;
+        self.ensureBuckets();
+        self.ensureEntryBuf();
+        let mut at = -1;
+        if self.cap == oldCap {
+            if tomb >= 0 {
+                at = tomb;
+            } else {
+                at = slot;
+            };
+        } else {
+            at = self.bucketForNew(h);
+        };
+        if at < 0 {
+            // The scan never ran (an empty table needs no probe) or
+            // exhausted without a candidate — take a direct probe.
+            at = self.bucketForNew(h);
+        };
+        if at < 0 {
             Panic("map invariant violated: no empty bucket under the load factor");
         };
         let e = self.len;
+        if e >= 2147483647 {
+            Panic("capacity overflow");
+        };
         Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
         self.setEntryKey(e, key);
-        Ptr.Write(Int, self.idx, b, e);
+        Ptr.Write(Int, self.idx, at, self.wordOf(h, e));
         self.len = e + 1;
         self.setEntryVal(e, def);
-        return Ptr.CloneValue(V, self.entryVal(e));
+        return self.entryVal(e);
     }
 
-    // O(1) swap-remove (hashbrown's HashMap::remove semantics): the
-    // last entry relocates into the hole and the bucket that
-    // referenced it is fixed in place — no rehash, no probe-chain
-    // repair. The removed entry's own bucket slot becomes a -2
-    // TOMBSTONE: probes pass through it (the chain stays contiguous),
-    // lookups for the removed key hash-miss against the new occupant
-    // and terminate at the next empty slot, and inserts may reuse the
-    // slot. A distinct sentinel — never a live index — so the fixup
-    // scans below can never confuse a stale slot with a live one.
-    // Returns the removed value as an OWNED copy, or None.
-    // Insertion order is preserved for maps without removals —
-    // removal may relocate the last entry (Rust's HashMap is
-    // unordered; this is a strict superset of its guarantee).
+    @inline
     fn remove(mut self, key: K) -> V? {
         let h = self.hashOf(key);
         let e = self.findEntryWith(h, key);
         if e < 0 {
             return None;
         };
-        let val = Ptr.CloneValue(V, self.entryVal(e));
+        // TAKE the value out: the slot's ownership moves to the
+        // caller (Rust's HashMap::remove(k) -> Option<V> transfers
+        // the value; no clone, no leak — the entry slot is logically
+        // dead after this, overwritten by the swap below or left
+        // beyond len).
+        let val = Ptr.Take(V, self.entries + self.valOff(e), 0);
         self.dropKeyAt(e);
         let last = self.len - 1;
         // 1. Tombstone the removed entry's bucket slot (its probe
-        //    chain keeps working for everything behind it).
+        //    chain keeps working for everything behind it). The slot
+        //    holds the PACKED word — decode its entry index.
         let mut b = self.bucketOf(h);
         for _ in 0..self.cap {
-            if Ptr.Read(Int, self.idx, b) == e {
-                Ptr.Write(Int, self.idx, b, -2);
-                break;
+            let w = Ptr.Read(Int, self.idx, b);
+            if w >= 0 {
+                if self.wordEntry(w) == e {
+                    Ptr.Write(Int, self.idx, b, -2);
+                    break;
+                };
             };
             b = b + 1;
             if b == self.cap {
@@ -563,13 +812,17 @@ impl Map<K, V> {
             let src = self.entries + last * bytes;
             let dst = self.entries + e * bytes;
             Ptr.MoveBytes(src, dst, bytes);
-            // The moved entry's hash now sits at index e.
+            // The moved entry's hash now sits at index e — rewrite its
+            // packed word with the relocated index.
             let hm = self.entryHash(e);
             let mut b2 = self.bucketOf(hm);
             for _ in 0..self.cap {
-                if Ptr.Read(Int, self.idx, b2) == last {
-                    Ptr.Write(Int, self.idx, b2, e);
-                    break;
+                let w2 = Ptr.Read(Int, self.idx, b2);
+                if w2 >= 0 {
+                    if self.wordEntry(w2) == last {
+                        Ptr.Write(Int, self.idx, b2, self.wordOf(hm, e));
+                        break;
+                    };
                 };
                 b2 = b2 + 1;
                 if b2 == self.cap {
@@ -579,6 +832,60 @@ impl Map<K, V> {
         };
         self.len = last;
         return Some(val);
+    }
+
+    // Remove and return the KEY (Rust's HashMap::remove_entry ->
+    // Option<(K, V)> minus the unit value): the mirror of remove(),
+    // which transfers the value — this transfers the key. The
+    // entry's value is disposed exactly once here; the key's
+    // ownership moves to the caller.
+    @inline
+    fn removeEntry(mut self, key: K) -> K? {
+        let h = self.hashOf(key);
+        let e = self.findEntryWith(h, key);
+        if e < 0 {
+            return None;
+        };
+        let k = Ptr.Take(K, self.entries + self.keyOff(e), 0);
+        self.dropValAt(e);
+        let last = self.len - 1;
+        let mut b = self.bucketOf(h);
+        for _ in 0..self.cap {
+            let w = Ptr.Read(Int, self.idx, b);
+            if w >= 0 {
+                if self.wordEntry(w) == e {
+                    Ptr.Write(Int, self.idx, b, -2);
+                    break;
+                };
+            };
+            b = b + 1;
+            if b == self.cap {
+                b = 0;
+            };
+        };
+        if e != last {
+            let bytes = self.stride();
+            let src = self.entries + last * bytes;
+            let dst = self.entries + e * bytes;
+            Ptr.MoveBytes(src, dst, bytes);
+            let hm = self.entryHash(e);
+            let mut b2 = self.bucketOf(hm);
+            for _ in 0..self.cap {
+                let w2 = Ptr.Read(Int, self.idx, b2);
+                if w2 >= 0 {
+                    if self.wordEntry(w2) == last {
+                        Ptr.Write(Int, self.idx, b2, self.wordOf(hm, e));
+                        break;
+                    };
+                };
+                b2 = b2 + 1;
+                if b2 == self.cap {
+                    b2 = 0;
+                };
+            };
+        };
+        self.len = last;
+        return Some(k);
     }
 
     // Drop every key and value; buffers are kept for reuse. Safe on a
@@ -674,11 +981,15 @@ impl Map<K, V> {
     // (O(1) per element: no keys() snapshot, no hashing, no clone).
     // Borrowed bitwise views, exactly like array element reads; the
     // loop holds the map for their lifetime.
+    // Owned snapshot (the get()/at() contract): a RAW read would (v2)
+    // hand out the entry's own pointer for Str/owned keys — the
+    // caller's drop would free the map's data out from under it.
     fn keyAt(self, i: Int) -> K {
-        return Ptr.Read(K, self.entries + self.keyOff(i), 0);
+        return Ptr.CloneValue(K, Ptr.Read(K, self.entries + self.keyOff(i), 0));
     }
+    // Owned snapshot, same contract as keyAt.
     fn valueAt(self, i: Int) -> V {
-        return Ptr.Read(V, self.entries + self.valOff(i), 0);
+        return Ptr.CloneValue(V, Ptr.Read(V, self.entries + self.valOff(i), 0));
     }
 
     // Keys in entry order — the result owns deep clones of the keys
@@ -725,8 +1036,13 @@ impl Map<K, V> {
     // buffer, so f receives owned clones (Ptr.CloneValue), and drop()
     // sees len = 0 and no buffers.
     fn drainInto(mut self, f: (K, V) -> Void) -> Void {
+        // TAKE each key and value out of its entry — ownership
+        // transfers to f (no clones, no leaks), then the buffers are
+        // released without further drops.
         for e in 0..self.len {
-            f(Ptr.CloneValue(K, self.entryKey(e)), Ptr.CloneValue(V, self.entryVal(e)));
+            let k = Ptr.Take(K, self.entries + self.keyOff(e), 0);
+            let v = Ptr.Take(V, self.entries + self.valOff(e), 0);
+            f(k, v);
         };
         self.len = 0;
         if self.entries != 0 {
@@ -769,8 +1085,8 @@ impl Map<K, V> {
                 Panic("allocation failed");
             };
             result.ecap = ecap;
-            let kcopy = self.isCopyKind(Ptr.KindCode(K));
-            let vcopy = self.isCopyKind(Ptr.KindCode(V));
+            let kcopy = Ptr.IsCopy(K);
+            let vcopy = Ptr.IsCopy(V);
             let ksz = self.pad8(self.ksz());
             if kcopy {
                 if vcopy {
@@ -848,16 +1164,16 @@ impl Map<K, V> {
             if e > 0 {
                 result = result + ", ";
             };
-            if Ptr.KindCode(K) == 4 {
-                result = result + "\"" + self.entryKey(e) + "\"";
+            if Ptr.IsStr(K) {
+                result = result + "\"" + self.entryKeyRaw(e) + "\"";
             } else {
-                result = result + self.entryKey(e);
+                result = result + self.entryKeyRaw(e);
             };
             result = result + ": ";
-            if Ptr.KindCode(V) == 4 {
-                result = result + "\"" + self.entryVal(e) + "\"";
+            if Ptr.IsStr(V) {
+                result = result + "\"" + self.entryValRaw(e) + "\"";
             } else {
-                result = result + self.entryVal(e);
+                result = result + self.entryValRaw(e);
             };
         };
         result = result + "}";

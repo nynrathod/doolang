@@ -31,7 +31,7 @@
 //   ALL ITER DONE
 
 fn main() -> Int {
-    let m = {"a": 1, "b": 2, "c": 3};
+    let mut m = {"a": 1, "b": 2, "c": 3};
 
     // Full pair iteration, in insertion order.
     print("key,value:");
@@ -93,7 +93,7 @@ fn main() -> Int {
     print("values array: ", vs.len(), " ", vs[0], " ", vs[1], " ", vs[2]);
 
     // retain keeps the entries the closure accepts.
-    let r = {"a": 1, "b": 2, "c": 3};
+    let mut r = {"a": 1, "b": 2, "c": 3};
     r.retain((k: Str, v: Int) -> Bool => v == 2);
     print("retain:");
     for key, value in r {

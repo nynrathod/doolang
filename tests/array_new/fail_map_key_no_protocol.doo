@@ -9,7 +9,7 @@ struct Point {
 }
 
 fn main() -> Int {
-    let m: Map<Point, Int> = Map.new();
+    let mut m: {Point, Int} = {};
     m.set(Point { x: 1, y: 2 }, 9);
     return 0;
 }

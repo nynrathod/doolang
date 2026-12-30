@@ -21,10 +21,14 @@
 //   CopyBytes   memcpy of raw bytes; caller checks overlap.
 //   MoveBytes   memmove of raw bytes — the overlapping-safe copy
 //               (used for in-place element shifts).
-//   KindCode    a compile-time constant classifying the witness type:
-//               1 = integer family, 2 = float, 3 = bool, 4 = string,
-//               0 = other. Lets std libraries dispatch per-type
-//               behavior (hashing, formatting) generically.
+//   IsCopy      a compile-time constant capability query: is the
+//               witness type safe to bitwise-copy (integer family,
+//               float, bool — values whose WORD is the value)? The
+//               single source of truth for Copy; libraries never
+//               switch on numeric type IDs.
+//   IsStr       capability query for Formatting: does the witness
+//               type have string semantics (quoted in collection
+//               formatting)?
 //   Rotl        64-bit rotate-left — hashing arithmetic.
 //   WrapAdd     64-bit wrapping addition — hashing arithmetic (Doo's
 //               `+` is checked/nsw; hashes must wrap, not trap).
@@ -72,7 +76,10 @@ fn CopyBytes(src: Int, dst: Int, byteCount: Int) -> Void
 fn MoveBytes(src: Int, dst: Int, byteCount: Int) -> Void
 
 @intrinsic
-fn KindCode<T>(ty: T) -> Int
+fn IsCopy<T>(ty: T) -> Bool
+
+@intrinsic
+fn IsStr<T>(ty: T) -> Bool
 
 // Rotate-left on the 64-bit word — hashing arithmetic.
 @intrinsic
@@ -89,6 +96,15 @@ fn WrapAdd(a: Int, b: Int) -> Int
 // primitives, fresh allocations for Str/struct/collection values).
 @intrinsic
 fn CloneValue<T>(ty: T, value: T) -> T
+
+// Dispose ONE value through its type's drop glue — Rust's
+// `drop(value)` equivalent, the primitive std uses when it receives
+// an owned value it ends up NOT storing (a discarded default).
+// Structs run their user drop method then release owned fields;
+// collections run their std drop spec; Str and primitives are no-ops
+// (the Doo string model: static or borrowed).
+@intrinsic
+fn DropValue<T>(ty: T, value: T) -> Void
 
 @intrinsic
 fn DropRange<T>(ty: T, addr: Int, start: Int, end: Int) -> Void
