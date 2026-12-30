@@ -6,6 +6,49 @@ use doo_core::constants::ffi_names;
 use doo_core::types::{builtin, TypeId, TypeKind, TypeRegistry};
 use doo_frontend::ast::{self, ElseBranch, ExprKind, IncDecOp, PatternKind, Stmt, StmtKind};
 
+impl Lower {
+    /// Print one value. Non-Str values convert through a runtime cast
+    /// whose result is a fresh heap buffer (doo_int_to_str & friends):
+    /// bind it to an `$own` temporary so DropInserter's hoist-temp
+    /// release frees it at the end of the print statement — Rust's
+    /// temporary lifetime. Str values print directly (no binding, no
+    /// allocation).
+    pub(crate) fn push_print_call(
+        &mut self,
+        calls: &mut Vec<HirStmt>,
+        arg: HirExpr,
+        span: doo_core::Span,
+    ) {
+        let print_arg = if arg.type_id == Some(builtin::STR) {
+            arg
+        } else {
+            let casted = HirExpr::with_type(
+                HirExprKind::Cast {
+                    value: Box::new(arg),
+                    to_type: builtin::STR,
+                },
+                builtin::STR,
+                span,
+            );
+            self.hoist_counter += 1;
+            let name = format!("$own{}", self.hoist_counter);
+            calls.push(HirStmt::new(
+                HirStmtKind::Let {
+                    name: name.clone(),
+                    type_id: Some(builtin::STR),
+                    value: casted,
+                    mutable: true,
+                    ownership: crate::types::Ownership::Owned,
+                },
+                span,
+            ));
+            HirExpr::with_type(HirExprKind::Local { name }, builtin::STR, span)
+        };
+        calls.push(runtime_call(ffi_names::DOO_PRINT_STR, vec![print_arg], span));
+    }
+}
+
+
 fn runtime_call(name: &str, args: Vec<HirExpr>, span: doo_core::Span) -> HirStmt {
     HirStmt::new(
         HirStmtKind::Expr(HirExpr::new(
@@ -325,6 +368,36 @@ impl Lower {
     }
 
     pub(crate) fn lower_stmt_typed(&mut self, stmt: &Stmt, registry: &mut TypeRegistry) -> HirStmt {
+        // Owned expression-temporary call arguments are hoisted into
+        // fresh bindings FIRST (the general caller-side ownership
+        // fix): the hoisted lets lower through the normal path, so
+        // the existing drop machinery owns the temporaries. Heap-Str
+        // temporaries additionally get an explicit Mem.Free right
+        // after the statement (statement-end temp lifetime — Rust's
+        // rule).
+        let stmts_in = self.hoist_owned_temps(stmt, registry);
+        if stmts_in.len() > 1 {
+            // The hoisted lets lower through the normal path; the
+            // DropInserter releases them (last use / scope exit /
+            // early return), with heap-Str temps freed through its
+            // provenance-aware Mem.Free. No duplicate release here.
+            let mut lowered_stmts: Vec<HirStmt> = Vec::new();
+            for s in &stmts_in[..stmts_in.len() - 1] {
+                lowered_stmts.push(self.lower_stmt_typed(s, registry));
+            }
+            lowered_stmts.push(self.lower_stmt_typed(&stmts_in[stmts_in.len() - 1], registry));
+            return HirStmt::new(
+                HirStmtKind::Expr(HirExpr::new(
+                    HirExprKind::Block {
+                        stmts: lowered_stmts,
+                        expr: None,
+                    },
+                    doo_core::Span::dummy(),
+                )),
+                doo_core::Span::dummy(),
+            );
+        }
+        let stmt = &stmts_in[0];
         let kind = match &stmt.kind {
             StmtKind::Let {
                 mutable,
@@ -363,11 +436,34 @@ impl Lower {
                         mutable: *mutable,
                     }
                 } else {
+                    // `{}` / `#{}` without context cannot infer the
+                    // element types — an actionable error beats a
+                    // silently untyped Map<Any, Any> / Set<Any>.
+                    if type_ann.is_none() {
+                        match &value.kind {
+                            ExprKind::MapLit(entries) if entries.is_empty() => {
+                                self.emit_error(
+                                    "empty `{}` needs the key and value types — write `let name: {Key, Value} = {}`",
+                                    stmt.span,
+                                );
+                            }
+                            ExprKind::SetLit(elements) if elements.is_empty() => {
+                                self.emit_error(
+                                    "empty `#{}` needs the element type — write `let name: #{T} = #{}`",
+                                    stmt.span,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     // Hygienic binding: a rebinding of an already-bound
                     // name gets a unique HIR name (MIR locals are
                     // function-wide by name).
                     let ast_name = self.pattern_to_name(pattern);
                     let name = self.define_binding(&ast_name);
+                    // Binding mutability drives the mutating-method
+                    // rule (audit §10).
+                    self.binding_muts.insert(name.clone(), *mutable);
                     let value_hir = self.lower_expr_typed(value, registry);
                     let annotated_type_id = type_ann
                         .as_ref()
@@ -400,6 +496,21 @@ impl Lower {
             }
 
             StmtKind::Assign { target, value } => {
+                // A for-in loop borrows its iterable read-only — a
+                // whole-value reassignment inside the body is a
+                // mutation of the borrowed value.
+                if let PatternKind::Ident(name) = &target.kind {
+                    let hir_name = self.resolve_name(name);
+                    if self.iterated_bindings.contains(&hir_name) {
+                        self.emit_error(
+                            format!(
+                                "cannot assign to `{}` while iterating it — the loop borrows it read-only",
+                                name
+                            ),
+                            stmt.span,
+                        );
+                    }
+                }
                 let target_expr = self.pattern_to_expr(target);
                 HirStmtKind::Assign {
                     target: target_expr,
@@ -465,14 +576,92 @@ impl Lower {
                 }
             }
 
-            StmtKind::Expr(expr) => HirStmtKind::Expr(self.lower_expr_typed(expr, registry)),
+            StmtKind::Expr(expr) => {
+                let lowered = self.lower_expr_typed(expr, registry);
+                // A DISCARDED call result that owns heap must bind and
+                // release: `m.remove(i);` returns Optional<Str> whose
+                // payload was TAKEN out of the entry — an unbound
+                // temp's drop never runs and the payload leaks. Bind
+                // it to a `$own` temp inside a hoist block so the
+                // DropInserter releases it at the statement's end.
+                let owned_kind = lowered.type_id.is_some_and(|t| {
+                    matches!(
+                        registry.get(t).map(|i| i.kind.clone()),
+                        Some(TypeKind::Optional { .. })
+                            | Some(TypeKind::Struct { .. })
+                            | Some(TypeKind::Array { .. })
+                            | Some(TypeKind::Map { .. })
+                            | Some(TypeKind::Set { .. })
+                    )
+                }) || (lowered.type_id == Some(builtin::STR)
+                    && self.str_expr_is_heap(expr));
+                if matches!(
+                    &lowered.kind,
+                    HirExprKind::Call { .. } | HirExprKind::MethodCall { .. }
+                ) && owned_kind
+                {
+                    self.hoist_counter += 1;
+                    let name = format!("$own{}", self.hoist_counter);
+                    HirStmtKind::Expr(HirExpr::new(
+                        HirExprKind::Block {
+                            stmts: vec![HirStmt::new(
+                                HirStmtKind::Let {
+                                    name,
+                                    type_id: lowered.type_id,
+                                    value: lowered,
+                                    mutable: true,
+                                    ownership: crate::types::Ownership::Owned,
+                                },
+                                stmt.span,
+                            )],
+                            expr: None,
+                        },
+                        stmt.span,
+                    ))
+                } else {
+                    HirStmtKind::Expr(lowered)
+                }
+            }
 
-            StmtKind::Return(values) => HirStmtKind::Return(
-                values
-                    .iter()
-                    .map(|e| self.lower_expr_typed(e, registry))
-                    .collect(),
-            ),
+            StmtKind::Return(values) => {
+                // The owned-return contract for Str-returning
+                // functions: callers assume every returned string is
+                // heap-owned. A static/unknown-provenance return is
+                // heap-ified by concat with "" (a fresh clone); heap
+                // returns (concat results, owned-returning calls,
+                // heap bindings) pass through untouched.
+                let values: Vec<ast::Expr> = if self.current_fn_returns_str {
+                    values
+                        .iter()
+                        .map(|e| {
+                            if self.str_expr_is_heap(e) {
+                                e.clone()
+                            } else {
+                                let span = e.span;
+                                ast::Expr::new(
+                                    ast::ExprKind::Binary {
+                                        left: Box::new(e.clone()),
+                                        op: ast::BinaryOp::Add,
+                                        right: Box::new(ast::Expr::new(
+                                            ast::ExprKind::StrLit(String::new()),
+                                            span,
+                                        )),
+                                    },
+                                    span,
+                                )
+                            }
+                        })
+                        .collect()
+                } else {
+                    values.clone()
+                };
+                HirStmtKind::Return(
+                    values
+                        .iter()
+                        .map(|e| self.lower_expr_typed(e, registry))
+                        .collect(),
+                )
+            }
 
             StmtKind::Break => HirStmtKind::Break,
             StmtKind::Continue => HirStmtKind::Continue,
@@ -513,7 +702,25 @@ impl Lower {
                 pattern,
                 iterable,
                 body,
-            } => self.lower_for_loop_typed(pattern, iterable.as_ref(), body, stmt.span, registry),
+            } => {
+                // The loop borrows the iterable read-only for the
+                // body's duration: a Var iterable joins the
+                // iterated-bindings set so the mutation rule fires
+                // on mutating calls/assignments inside (audit §10).
+                let iterated_var = match &iterable.as_ref().map(|e| &e.kind) {
+                    Some(ExprKind::Ident(name)) => Some(self.resolve_name(name)),
+                    _ => None,
+                };
+                if let Some(n) = &iterated_var {
+                    self.iterated_bindings.push(n.clone());
+                }
+                let result =
+                    self.lower_for_loop_typed(pattern, iterable.as_ref(), body, stmt.span, registry);
+                if iterated_var.is_some() {
+                    self.iterated_bindings.pop();
+                }
+                result
+            }
 
             StmtKind::Block(stmts) => {
                 // The block is its own scope: bindings inside shadow and
@@ -572,43 +779,11 @@ impl Lower {
                                     self.lower_expr_typed(expr, registry)
                                 }
                             };
-                            let print_arg = if arg.type_id == Some(builtin::STR) {
-                                arg
-                            } else {
-                                HirExpr::with_type(
-                                    HirExprKind::Cast {
-                                        value: Box::new(arg),
-                                        to_type: builtin::STR,
-                                    },
-                                    builtin::STR,
-                                    stmt.span,
-                                )
-                            };
-                            calls.push(runtime_call(
-                                ffi_names::DOO_PRINT_STR,
-                                vec![print_arg],
-                                stmt.span,
-                            ));
+                            self.push_print_call(&mut calls, arg, stmt.span);
                         }
                     } else {
                         let lowered = self.lower_expr_typed(e, registry);
-                        let print_arg = if lowered.type_id == Some(builtin::STR) {
-                            lowered
-                        } else {
-                            HirExpr::with_type(
-                                HirExprKind::Cast {
-                                    value: Box::new(lowered),
-                                    to_type: builtin::STR,
-                                },
-                                builtin::STR,
-                                stmt.span,
-                            )
-                        };
-                        calls.push(runtime_call(
-                            ffi_names::DOO_PRINT_STR,
-                            vec![print_arg],
-                            stmt.span,
-                        ));
+                        self.push_print_call(&mut calls, lowered, stmt.span);
                     }
                 }
                 calls.push(runtime_call(ffi_names::DOO_PRINTLN, vec![], stmt.span));

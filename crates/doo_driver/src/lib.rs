@@ -266,36 +266,19 @@ pub fn run_command_with_compiler(
 
     let mut used_cache = false;
 
-    // If nothing changed and a cached executable exists, skip compilation
-    // Also check if any FFI static libraries (.lib/.a) are newer than the cached exe
-    // — since FFI libs are statically linked, a rebuilt FFI lib requires re-linking.
-    let ffi_libs_stale = cached_exe_path.exists()
-        && cached_exe_path
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .map(|exe_mtime| {
-                // Check all .lib/.a files in the target directory
-                fs::read_dir(&target_dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .any(|entry| {
-                        let p = entry.path();
-                        let is_lib = p
-                            .extension()
-                            .map(|e| e == "lib" || e == "a")
-                            .unwrap_or(false);
-                        is_lib
-                            && p.metadata()
-                                .and_then(|m| m.modified())
-                                .map(|lib_mtime| lib_mtime > exe_mtime)
-                                .unwrap_or(false)
-                    })
-            })
-            .unwrap_or(false);
+    // If nothing changed and a cached executable exists, skip compilation.
+    // FFI static libraries are statically linked into every program;
+    // their identity (mtime-nanos + size) is recorded in the manifest,
+    // so a rebuilt FFI lib invalidates the cache deterministically
+    // (the old mtime scan missed same-second rebuilds).
+    record_ffi_libs(&mut cache, &doo_compiler_root);
+    // The std library sources are compiled INTO every program: their
+    // identity (mtime-nanos + size) must invalidate the cache too —
+    // a std edit otherwise kept serving the stale cached executable
+    // (observed: keyAt fix invisible until the manual rebuild).
+    record_std_sources(&mut cache, &stdlib_root(&run_root));
 
-    if !cache.has_changes() && !ffi_libs_stale && cached_exe_path.exists() && !doo_files.is_empty()
+    if !cache.has_changes() && cached_exe_path.exists() && !doo_files.is_empty()
     {
         let t = std::time::Instant::now();
         if let Ok(()) = fs::copy(&cached_exe_path, &exe_full_path).map(|_| ()) {
@@ -774,6 +757,40 @@ fn cleanup_temp(output_name: &str) {
 /// loader at compile time — a std that the loader finds but this
 /// walk misses can only happen with a relocated binary, and the
 /// compiler-hash check still catches binary/std mismatches.
+/// Record the identity (mtime nanos + size) of every FFI static
+/// library the build links, so a rebuilt lib invalidates cached
+/// executables deterministically.
+fn record_ffi_libs(cache: &mut incremental::CompilationCache, compiler_root: &Path) {
+    let release = compiler_root.join("release");
+    let Ok(entries) = fs::read_dir(&release) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let is_lib = p
+            .extension()
+            .map(|e| e == "a" || e == "lib")
+            .unwrap_or(false);
+        if is_lib {
+            cache.note_ffi_lib(&p);
+        }
+    }
+}
+
+/// Record the identity of every std-library source file (they are
+/// inlined into each compilation, not separately linked).
+fn record_std_sources(cache: &mut incremental::CompilationCache, std_root: &Path) {
+    let Ok(entries) = fs::read_dir(std_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().map(|e| e == "doo").unwrap_or(false) {
+            cache.note_ffi_lib(&p); // same identity scheme (nanos, size)
+        }
+    }
+}
+
 fn stdlib_root(project_root: &Path) -> PathBuf {
     if let Ok(p) = env::var("DOO_STDLIB_PATH") {
         let p = PathBuf::from(p);

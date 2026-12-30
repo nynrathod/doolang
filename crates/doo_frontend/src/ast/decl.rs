@@ -103,6 +103,10 @@ pub struct FunctionDecl {
     pub type_params: Vec<TypeParam>,
     /// Parameters: (name, type?)
     pub params: Vec<(String, Option<TypeExpr>)>,
+    /// Per-parameter mutability (`mut self`, `mut x: T`), parallel to
+    /// `params` (empty = all immutable). The mutability of `self`
+    /// decides whether a call may mutate the receiver binding.
+    pub param_muts: Vec<bool>,
     /// Return type.
     pub return_type: Option<TypeExpr>,
     /// Error type for Result-returning functions.
@@ -134,6 +138,7 @@ impl FunctionDecl {
             name,
             is_public,
             type_params: Vec::new(),
+            param_muts: Vec::new(),
             params: Vec::new(),
             return_type: None,
             error_type: None,

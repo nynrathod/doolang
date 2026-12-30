@@ -73,6 +73,30 @@ fn std_map_family_args(
     }
 }
 
+/// Element type of a std Set family member: the builtin `#{T}` kind,
+/// a specialization of the Set generic struct (Set__Int), or the
+/// unspecialized generic itself (None — any element). Non-members
+/// return Option::None at the outer level.
+fn std_set_family_element(tid: TypeId, registry: &TypeRegistry) -> Option<Option<TypeId>> {
+    let info = registry.get(tid)?;
+    match &info.kind {
+        TypeKind::Set { element } => Some(Some(*element)),
+        TypeKind::Struct { def } => {
+            if let Some((origin, args)) = registry.struct_type_args(tid) {
+                if origin == "Set" {
+                    return Some(args.first().copied());
+                }
+                return None;
+            }
+            if def.name.resolve() == "Set" {
+                return Some(None);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Check if two types are compatible.
 ///
 /// Same primitive → compatible. Same named type → compatible.
@@ -152,6 +176,25 @@ pub fn types_compatible(a: TypeId, b: TypeId, registry: &TypeRegistry) -> bool {
                     && (is_typeparam(va) || is_typeparam(vb) || types_compatible(va, vb, registry))
             }
             // The unspecialized generic side accepts any args.
+            _ => true,
+        };
+    }
+    // The std Set collection appears as the #{T} kind and as Set<T>
+    // specializations — one bridge, same as Array/Map.
+    if let (Some(elem_a), Some(elem_b)) = (
+        std_set_family_element(a, registry),
+        std_set_family_element(b, registry),
+    ) {
+        let is_typeparam = |t: Option<TypeId>| match t {
+            Some(tid) => matches!(
+                registry.get(tid).map(|i| &i.kind),
+                Some(TypeKind::TypeParam { .. })
+            ),
+            None => false,
+        };
+        return match (elem_a, elem_b) {
+            (ea, eb) if is_typeparam(ea) || is_typeparam(eb) => true,
+            (Some(ea), Some(eb)) => types_compatible(ea, eb, registry),
             _ => true,
         };
     }

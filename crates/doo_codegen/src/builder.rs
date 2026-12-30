@@ -908,6 +908,16 @@ impl<'ctx> CodegenBuilder<'ctx> {
             );
         } else {
             ctx.declare_function(&func_name, &param_types, return_type);
+            if func.is_inline {
+                // @inline — LLVM alwaysinline: every call site inlines
+                // this function (hashbrown's #[inline] equivalent).
+                if let Some(f) = ctx.module.get_function(&func_name) {
+                    let kind =
+                        inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
+                    let attr = ctx.context.create_enum_attribute(kind, 0);
+                    f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr);
+                }
+            }
         }
     }
 

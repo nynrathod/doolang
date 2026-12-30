@@ -485,6 +485,40 @@ impl<'a> Monomorphizer<'a> {
                     }
                 }
             }
+            // Set kind vs Set kind: unify elements.
+            (TypeKind::Set { element: a }, TypeKind::Set { element: b }) => {
+                self.unify_type_param(a, b, out);
+            }
+            // Set kind vs Set-struct specialization: `#{T}` and
+            // Set__Int are the same collection. The struct's recorded
+            // type arguments bind the element param.
+            (TypeKind::Set { element }, TypeKind::Struct { .. }) => {
+                if let Some((origin, args)) = self.registry.struct_type_args(actual) {
+                    if origin == "Set" && args.len() == 1 {
+                        self.unify_type_param(element, args[0], out);
+                    }
+                }
+            }
+            // Set methods declare their receiver as the raw generic
+            // Set struct (`self: Set`) — bind the generic's element
+            // param to the set kind's element.
+            (TypeKind::Struct { def: decl_def }, TypeKind::Set { element }) => {
+                if decl_def.name.resolve() == "Set" {
+                    if let Some(gs) = self.generic_structs.get("Set") {
+                        let actuals = [element];
+                        for (tp, &arg) in gs.type_params.iter().zip(actuals.iter()) {
+                            if arg != doo_core::types::builtin::ANY {
+                                out.entry(tp.clone()).or_insert(arg);
+                            }
+                        }
+                    }
+                }
+                if let Some((origin, args)) = self.registry.struct_type_args(decl) {
+                    if origin == "Set" && args.len() == 1 {
+                        self.unify_type_param(args[0], element, out);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1318,7 +1352,7 @@ impl<'a> Monomorphizer<'a> {
                 || self.concrete_function_names.contains(&eq_m);
             if !has_hash || !has_eq {
                 let msg = format!(
-                    "map key type '{}' does not satisfy the Eq+Hash requirements: add `impl {} {{ fn hashInto(self, seed: Int) -> Int {{ ... }} fn eq(self, other: {}) -> Bool {{ ... }} }}` (see std/Hash.doo for the primitive examples)",
+                    "map key type '{}' does not satisfy the Eq+Hash requirements: add `impl {} {{ fn hashInto(self, seed0: Int, seed1: Int) -> Int {{ ... }} fn eq(self, other: {}) -> Bool {{ ... }} }}` (see std/Hash.doo for the primitive examples)",
                     name, name, name
                 );
                 if !self.key_errors.iter().any(|e| e == &msg) {
@@ -1462,6 +1496,9 @@ impl<'a> Monomorphizer<'a> {
             // methods through the std Map struct origin — same rule as
             // `[T]` → Array.
             TypeKind::Map { .. } => Some(doo_core::constants::STD_MAP_TYPE.to_string()),
+            // `#{T}` values resolve their methods through the std Set
+            // struct origin — same rule as `{K: V}` → Map.
+            TypeKind::Set { .. } => Some("Set".to_string()),
             // Primitive types: std impl blocks (`impl Int { ... }`) give
             // them methods too (the key hashing protocol lives there).
             // resolve_struct_method only rewrites when the mangled
@@ -2001,18 +2038,19 @@ impl<'a> Monomorphizer<'a> {
     fn ensure_container_runtime_fns(&mut self, program: &HirProgram) {
         let mut elems: Vec<TypeId> = Vec::new();
         let mut pairs: Vec<(TypeId, TypeId)> = Vec::new();
+        let mut set_elems: Vec<TypeId> = Vec::new();
         for item in &program.items {
             if let HirItem::Function(f) = item {
                 for p in &f.params {
                     if let Some(t) = p.type_id {
-                        self.collect_runtime_types(t, &mut elems, &mut pairs);
+                        self.collect_runtime_types(t, &mut elems, &mut pairs, &mut set_elems);
                     }
                 }
                 if let Some(t) = f.return_type {
-                    self.collect_runtime_types(t, &mut elems, &mut pairs);
+                    self.collect_runtime_types(t, &mut elems, &mut pairs, &mut set_elems);
                 }
                 for s in &f.body {
-                    self.collect_runtime_stmt(s, &mut elems, &mut pairs);
+                    self.collect_runtime_stmt(s, &mut elems, &mut pairs, &mut set_elems);
                 }
             }
         }
@@ -2036,6 +2074,15 @@ impl<'a> Monomorphizer<'a> {
                 }
             }
         }
+        for e in set_elems {
+            for method in ["drop", "clone"] {
+                let name = doo_core::constants::mangle_method("Set", method);
+                if self.generic_functions.contains_key(&name) {
+                    let g = self.generic_functions.get(&name).unwrap().clone();
+                    self.get_or_create_specialization(&g, &[e]);
+                }
+            }
+        }
     }
 
     fn collect_runtime_types(
@@ -2043,9 +2090,10 @@ impl<'a> Monomorphizer<'a> {
         ty: TypeId,
         elems: &mut Vec<TypeId>,
         pairs: &mut Vec<(TypeId, TypeId)>,
+        set_elems: &mut Vec<TypeId>,
     ) {
         let mut visited = FxHashSet::default();
-        self.collect_runtime_types_visited(ty, elems, pairs, &mut visited);
+        self.collect_runtime_types_visited(ty, elems, pairs, set_elems, &mut visited);
     }
 
     fn collect_runtime_types_visited(
@@ -2053,6 +2101,7 @@ impl<'a> Monomorphizer<'a> {
         ty: TypeId,
         elems: &mut Vec<TypeId>,
         pairs: &mut Vec<(TypeId, TypeId)>,
+        set_elems: &mut Vec<TypeId>,
         visited: &mut FxHashSet<TypeId>,
     ) {
         if !visited.insert(ty) {
@@ -2064,20 +2113,30 @@ impl<'a> Monomorphizer<'a> {
                     if !elems.contains(element) {
                         elems.push(*element);
                     }
-                    self.collect_runtime_types_visited(*element, elems, pairs, visited);
+                    self.collect_runtime_types_visited(*element, elems, pairs, set_elems, visited);
                 }
                 TypeKind::Map { key, value } => {
                     let pair = (*key, *value);
                     if !pairs.contains(&pair) {
                         pairs.push(pair);
                     }
-                    self.collect_runtime_types_visited(*key, elems, pairs, visited);
-                    self.collect_runtime_types_visited(*value, elems, pairs, visited);
+                    self.collect_runtime_types_visited(*key, elems, pairs, set_elems, visited);
+                    self.collect_runtime_types_visited(*value, elems, pairs, set_elems, visited);
+                }
+                TypeKind::Set { element } => {
+                    // A set value is the std Set struct — its drop and
+                    // clone specializations must exist, and the inner
+                    // {T, Bool} map's specs come along through the Set
+                    // struct's field.
+                    if !set_elems.contains(element) {
+                        set_elems.push(*element);
+                    }
+                    self.collect_runtime_types_visited(*element, elems, pairs, set_elems, visited);
                 }
                 TypeKind::Optional { inner } => {
                     // get()/remove() return V? — the Option payload can
                     // itself be a container.
-                    self.collect_runtime_types_visited(*inner, elems, pairs, visited);
+                    self.collect_runtime_types_visited(*inner, elems, pairs, set_elems, visited);
                 }
                 TypeKind::Struct { def } => {
                     // Specializations of the std Array generic struct
@@ -2091,7 +2150,7 @@ impl<'a> Monomorphizer<'a> {
                                 if !elems.contains(arg) {
                                     elems.push(*arg);
                                 }
-                                self.collect_runtime_types_visited(*arg, elems, pairs, visited);
+                                self.collect_runtime_types_visited(*arg, elems, pairs, set_elems, visited);
                             }
                             return;
                         }
@@ -2103,8 +2162,8 @@ impl<'a> Monomorphizer<'a> {
                             if !pairs.contains(&pair) {
                                 pairs.push(pair);
                             }
-                            self.collect_runtime_types_visited(args[0], elems, pairs, visited);
-                            self.collect_runtime_types_visited(args[1], elems, pairs, visited);
+                            self.collect_runtime_types_visited(args[0], elems, pairs, set_elems, visited);
+                            self.collect_runtime_types_visited(args[1], elems, pairs, set_elems, visited);
                             return;
                         }
                     }
@@ -2112,7 +2171,7 @@ impl<'a> Monomorphizer<'a> {
                     // struct reaches them through the field drop
                     // recursion.
                     for f in &def.fields {
-                        self.collect_runtime_types_visited(f.type_id, elems, pairs, visited);
+                        self.collect_runtime_types_visited(f.type_id, elems, pairs, set_elems, visited);
                     }
                 }
                 _ => {}
@@ -2125,26 +2184,27 @@ impl<'a> Monomorphizer<'a> {
         stmt: &HirStmt,
         elems: &mut Vec<TypeId>,
         pairs: &mut Vec<(TypeId, TypeId)>,
+        set_elems: &mut Vec<TypeId>,
     ) {
         match &stmt.kind {
             HirStmtKind::Let { type_id, .. } => {
                 if let Some(t) = type_id {
-                    self.collect_runtime_types(*t, elems, pairs);
+                    self.collect_runtime_types(*t, elems, pairs, set_elems);
                 }
             }
             HirStmtKind::TupleLet { type_ids, .. } => {
                 for t in type_ids.iter().flatten() {
-                    self.collect_runtime_types(*t, elems, pairs);
+                    self.collect_runtime_types(*t, elems, pairs, set_elems);
                 }
             }
-            HirStmtKind::Expr(e) => self.collect_runtime_expr(e, elems, pairs),
+            HirStmtKind::Expr(e) => self.collect_runtime_expr(e, elems, pairs, set_elems),
             HirStmtKind::Assign { target, value } => {
-                self.collect_runtime_expr(target, elems, pairs);
-                self.collect_runtime_expr(value, elems, pairs);
+                self.collect_runtime_expr(target, elems, pairs, set_elems);
+                self.collect_runtime_expr(value, elems, pairs, set_elems);
             }
             HirStmtKind::Return(vs) => {
                 for v in vs {
-                    self.collect_runtime_expr(v, elems, pairs);
+                    self.collect_runtime_expr(v, elems, pairs, set_elems);
                 }
             }
             HirStmtKind::If {
@@ -2153,17 +2213,17 @@ impl<'a> Monomorphizer<'a> {
                 ..
             } => {
                 for s in then_block {
-                    self.collect_runtime_stmt(s, elems, pairs);
+                    self.collect_runtime_stmt(s, elems, pairs, set_elems);
                 }
                 if let Some(es) = else_block {
                     for s in es {
-                        self.collect_runtime_stmt(s, elems, pairs);
+                        self.collect_runtime_stmt(s, elems, pairs, set_elems);
                     }
                 }
             }
             HirStmtKind::While { body, .. } => {
                 for s in body {
-                    self.collect_runtime_stmt(s, elems, pairs);
+                    self.collect_runtime_stmt(s, elems, pairs, set_elems);
                 }
             }
             _ => {}
@@ -2175,38 +2235,39 @@ impl<'a> Monomorphizer<'a> {
         expr: &HirExpr,
         elems: &mut Vec<TypeId>,
         pairs: &mut Vec<(TypeId, TypeId)>,
+        set_elems: &mut Vec<TypeId>,
     ) {
         if let Some(t) = expr.type_id {
-            self.collect_runtime_types(t, elems, pairs);
+            self.collect_runtime_types(t, elems, pairs, set_elems);
         }
         match &expr.kind {
             HirExprKind::Block { stmts, expr: tail } => {
                 for s in stmts {
-                    self.collect_runtime_stmt(s, elems, pairs);
+                    self.collect_runtime_stmt(s, elems, pairs, set_elems);
                 }
                 if let Some(t) = tail {
-                    self.collect_runtime_expr(t, elems, pairs);
+                    self.collect_runtime_expr(t, elems, pairs, set_elems);
                 }
             }
             HirExprKind::Call { func, args } => {
-                self.collect_runtime_expr(func, elems, pairs);
+                self.collect_runtime_expr(func, elems, pairs, set_elems);
                 for a in args {
-                    self.collect_runtime_expr(a, elems, pairs);
+                    self.collect_runtime_expr(a, elems, pairs, set_elems);
                 }
             }
             HirExprKind::MethodCall { receiver, args, .. } => {
-                self.collect_runtime_expr(receiver, elems, pairs);
+                self.collect_runtime_expr(receiver, elems, pairs, set_elems);
                 for a in args {
-                    self.collect_runtime_expr(a, elems, pairs);
+                    self.collect_runtime_expr(a, elems, pairs, set_elems);
                 }
             }
             HirExprKind::Index { object, index } => {
-                self.collect_runtime_expr(object, elems, pairs);
-                self.collect_runtime_expr(index, elems, pairs);
+                self.collect_runtime_expr(object, elems, pairs, set_elems);
+                self.collect_runtime_expr(index, elems, pairs, set_elems);
             }
             HirExprKind::BinOp { lhs, rhs, .. } => {
-                self.collect_runtime_expr(lhs, elems, pairs);
-                self.collect_runtime_expr(rhs, elems, pairs);
+                self.collect_runtime_expr(lhs, elems, pairs, set_elems);
+                self.collect_runtime_expr(rhs, elems, pairs, set_elems);
             }
             _ => {}
         }

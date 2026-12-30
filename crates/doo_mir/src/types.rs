@@ -227,6 +227,11 @@ pub struct MirFunction {
     /// Escape analysis results (populated by optimization pass).
     /// Codegen uses this to decide heap vs stack allocation.
     pub escape_info: Option<crate::optimize::EscapeAnalysisResult>,
+    /// @inline on the source declaration: codegen marks the function
+    /// alwaysinline so every call site inlines it (the general
+    /// capability std table methods use to match hashbrown's
+    /// #[inline] probe loops).
+    pub is_inline: bool,
 }
 
 /// Parameter definition
@@ -282,6 +287,7 @@ impl MirFunction {
             is_async: false,
             captures: Vec::new(),
             escape_info: None,
+            is_inline: false,
         }
     }
 

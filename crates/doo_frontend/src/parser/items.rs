@@ -232,7 +232,7 @@ impl Parser {
 
         // Parameters
         self.expect(TokenKind::LParen)?;
-        let params = self.parse_param_list()?;
+        let (params, param_muts) = self.parse_param_list_with_muts()?;
         self.expect(TokenKind::RParen)?;
 
         // Return type and error type
@@ -358,6 +358,7 @@ impl Parser {
             is_public,
             type_params,
             params,
+            param_muts,
             return_type,
             error_type,
             body,
@@ -464,14 +465,25 @@ impl Parser {
     }
 
     fn parse_param_list(&mut self) -> ParseResult<Vec<(String, Option<TypeExpr>)>> {
+        let (params, _muts) = self.parse_param_list_with_muts()?;
+        Ok(params)
+    }
+
+    /// Parse a parameter list, also reporting each parameter's
+    /// declared mutability (`mut self` / `mut x: T`).
+    fn parse_param_list_with_muts(
+        &mut self,
+    ) -> ParseResult<(Vec<(String, Option<TypeExpr>)>, Vec<bool>)> {
         let mut params = Vec::new();
+        let mut muts: Vec<bool> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
 
         while !self.check(TokenKind::RParen) && !self.is_at_end() {
             let param_span = self.current_span();
 
             // Handle `mut` keyword for mutable parameters (e.g., `mut self`, `mut x: Int`)
-            if self.check(TokenKind::Mut) {
+            let is_mut = self.check(TokenKind::Mut);
+            if is_mut {
                 self.advance();
             }
 
@@ -495,13 +507,14 @@ impl Parser {
             };
 
             params.push((name, type_ann));
+            muts.push(is_mut);
 
             if !self.check(TokenKind::RParen) {
                 self.expect(TokenKind::Comma)?;
             }
         }
 
-        Ok(params)
+        Ok((params, muts))
     }
 
     pub(crate) fn parse_struct(&mut self) -> ParseResult<StructDecl> {
@@ -894,7 +907,7 @@ impl Parser {
 
         // Parameters
         self.expect(TokenKind::LParen)?;
-        let params = self.parse_param_list()?;
+        let (params, _param_muts) = self.parse_param_list_with_muts()?;
         self.expect(TokenKind::RParen)?;
 
         // Return type and error type (same as function parsing)

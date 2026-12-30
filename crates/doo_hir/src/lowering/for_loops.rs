@@ -77,9 +77,377 @@ impl Lower {
             return self.lower_map_for_loop(pattern, iter_expr, body, span);
         }
 
+        // Set iteration: `for x in set` visits each element, in
+        // entry order. Direct Set-method iteration — len()/elemAt()
+        // — the same shape as map iteration, no snapshot, no lookup.
+        if matches!(&iter_expr.kind, ExprKind::SetLit(_)) {
+            return self.lower_set_for_loop(pattern, iter_expr, body, span);
+        }
+
         // Array/collection iteration
         self.lower_array_for_loop(pattern, iter_expr, body, span)
     }
+
+    /// Set iteration (untyped pass): the loop borrows the set and
+    /// walks its entries via len()/elemAt().
+    pub(crate) fn lower_set_for_loop(
+        &mut self,
+        pattern: &Pattern,
+        set_expr: &Expr,
+        body: &[Stmt],
+        span: Span,
+    ) -> HirStmtKind {
+        let elem_var = self.define_binding(&self.pattern_to_name(pattern));
+        let uid = self.unique_suffix();
+        let internal_set = format!("__{}set{}", elem_var, uid);
+        let internal_idx = format!("__{}idx{}", elem_var, uid);
+
+        // Lower body statements in the loop's own scope: the
+        // pattern binding lives only inside the body.
+        self.push_scope();
+        let mut body_stmts: Vec<_> = body.iter().map(|s| self.lower_stmt(s)).collect();
+        self.pop_scope();
+        // let elem = __set.elemAt(__idx)
+        body_stmts.insert(
+            0,
+            HirStmt::new(
+                HirStmtKind::Let {
+                    name: elem_var.clone(),
+                    type_id: None,
+                    value: HirExpr::new(
+                        HirExprKind::MethodCall {
+                            receiver: Box::new(HirExpr::new(
+                                HirExprKind::Local {
+                                    name: internal_set.clone(),
+                                },
+                                span,
+                            )),
+                            method: "elemAt".to_string(),
+                            args: vec![HirExpr::new(
+                                HirExprKind::Local {
+                                    name: internal_idx.clone(),
+                                },
+                                span,
+                            )],
+                        },
+                        span,
+                    ),
+                    mutable: false,
+                    ownership: Ownership::Owned,
+                },
+                span,
+            ),
+        );
+
+        // __idx = __idx + 1
+        let increment_stmt = HirStmt::new(
+            HirStmtKind::Assign {
+                target: HirExpr::new(
+                    HirExprKind::Local {
+                        name: internal_idx.clone(),
+                    },
+                    span,
+                ),
+                value: HirExpr::new(
+                    HirExprKind::BinOp {
+                        op: HirBinOp::Add,
+                        lhs: Box::new(HirExpr::new(
+                            HirExprKind::Local {
+                                name: internal_idx.clone(),
+                            },
+                            span,
+                        )),
+                        rhs: Box::new(HirExpr::new(
+                            HirExprKind::Const(ConstValue::Int(1)),
+                            span,
+                        )),
+                    },
+                    span,
+                ),
+            },
+            span,
+        );
+
+        // while __idx < __set.len()
+        let condition = HirExpr::new(
+            HirExprKind::BinOp {
+                op: HirBinOp::Lt,
+                lhs: Box::new(HirExpr::new(
+                    HirExprKind::Local {
+                        name: internal_idx.clone(),
+                    },
+                    span,
+                )),
+                rhs: Box::new(HirExpr::new(
+                    HirExprKind::MethodCall {
+                        receiver: Box::new(HirExpr::new(
+                            HirExprKind::Local {
+                                name: internal_set.clone(),
+                            },
+                            span,
+                        )),
+                        method: "len".to_string(),
+                        args: vec![],
+                    },
+                    span,
+                )),
+            },
+            span,
+        );
+
+        // { let __set = &set; let __idx = 0; while ... }
+        let set_init = HirStmt::new(
+            HirStmtKind::Let {
+                name: internal_set.clone(),
+                type_id: None,
+                value: HirExpr::new(
+                    HirExprKind::Borrow {
+                        expr: Box::new(self.lower_expr(set_expr)),
+                        mutable: false,
+                    },
+                    span,
+                ),
+                mutable: false,
+                ownership: Ownership::Borrowed { mutable: false },
+            },
+            span,
+        );
+        let idx_init = HirStmt::new(
+            HirStmtKind::Let {
+                name: internal_idx,
+                type_id: None,
+                value: HirExpr::new(HirExprKind::Const(ConstValue::Int(0)), span),
+                mutable: true,
+                ownership: Ownership::Owned,
+            },
+            span,
+        );
+        let while_stmt = HirStmt::new(
+            HirStmtKind::While {
+                condition,
+                body: body_stmts,
+                increment: vec![increment_stmt],
+            },
+            span,
+        );
+        HirStmtKind::Expr(HirExpr::new(
+            HirExprKind::Block {
+                stmts: vec![set_init, idx_init, while_stmt],
+                expr: None,
+            },
+            span,
+        ))
+    }
+
+    /// Set iteration (typed pass): `for v in set` walks entries via
+    /// len()/elemAt() with full type propagation — the element
+    /// binding carries the set's element type, so the body specializes
+    /// for T (never Any).
+    pub(crate) fn lower_set_for_loop_typed(
+        &mut self,
+        pattern: &Pattern,
+        set_expr: &Expr,
+        body: &[Stmt],
+        span: Span,
+        registry: &mut TypeRegistry,
+    ) -> HirStmtKind {
+        // Hygienic element binding; the body references are
+        // substituted to the unique name after lowering.
+        let orig_elem_var = self.pattern_to_name(pattern);
+        let orig_elem_var = self.define_binding(&orig_elem_var);
+        let uid = self.unique_suffix();
+        let internal_set = format!("__{}set{}", orig_elem_var, uid);
+        let internal_idx = format!("__{}idx{}", orig_elem_var, uid);
+        let elem_var = format!("__e{}_{}", orig_elem_var, uid);
+
+        // Lower the set expression first to get its type.
+        let lowered_set_early = self.lower_expr_typed(set_expr, registry);
+        let set_type_early = lowered_set_early.type_id;
+
+        // Element type: from the set's TypeKind via elemAt inference.
+        let elem_type = set_type_early.and_then(|t| {
+            self.infer_method_call_type(t, "elemAt", &mut [], registry)
+        });
+
+        // Lower body, substituting the pattern name with the unique
+        // iteration variable.
+        let mut body_stmts: Vec<_> = body
+            .iter()
+            .map(|s| {
+                let mut lowered = self.lower_stmt_typed(s, registry);
+                self.substitute_local_in_stmt(&mut lowered, &orig_elem_var, &elem_var);
+                lowered
+            })
+            .collect();
+
+        // Prepend: let elem = __set.elemAt(__idx) — typed element.
+        let elem_at_call = HirExpr::new(
+            HirExprKind::MethodCall {
+                receiver: Box::new(match set_type_early {
+                    Some(t) => HirExpr::with_type(
+                        HirExprKind::Local {
+                            name: internal_set.clone(),
+                        },
+                        t,
+                        span,
+                    ),
+                    None => HirExpr::new(
+                        HirExprKind::Local {
+                            name: internal_set.clone(),
+                        },
+                        span,
+                    ),
+                }),
+                method: "elemAt".to_string(),
+                args: vec![HirExpr::with_type(
+                    HirExprKind::Local {
+                        name: internal_idx.clone(),
+                    },
+                    builtin::INT,
+                    span,
+                )],
+            },
+            span,
+        );
+        let elem_init_value = match elem_type {
+            Some(t) => HirExpr::with_type(elem_at_call.kind, t, span),
+            None => elem_at_call,
+        };
+        body_stmts.insert(
+            0,
+            HirStmt::new(
+                HirStmtKind::Let {
+                    name: elem_var.clone(),
+                    type_id: elem_type,
+                    value: elem_init_value,
+                    mutable: false,
+                    ownership: Ownership::Owned,
+                },
+                span,
+            ),
+        );
+
+        // Append: __idx = __idx + 1
+        let increment_stmt = HirStmt::new(
+            HirStmtKind::Assign {
+                target: HirExpr::with_type(
+                    HirExprKind::Local {
+                        name: internal_idx.clone(),
+                    },
+                    builtin::INT,
+                    span,
+                ),
+                value: HirExpr::with_type(
+                    HirExprKind::BinOp {
+                        op: HirBinOp::Add,
+                        lhs: Box::new(HirExpr::with_type(
+                            HirExprKind::Local {
+                                name: internal_idx.clone(),
+                            },
+                            builtin::INT,
+                            span,
+                        )),
+                        rhs: Box::new(HirExpr::with_type(
+                            HirExprKind::Const(ConstValue::Int(1)),
+                            builtin::INT,
+                            span,
+                        )),
+                    },
+                    builtin::INT,
+                    span,
+                ),
+            },
+            span,
+        );
+
+        // Condition: __idx < __set.len()
+        let condition = HirExpr::with_type(
+            HirExprKind::BinOp {
+                op: HirBinOp::Lt,
+                lhs: Box::new(HirExpr::with_type(
+                    HirExprKind::Local {
+                        name: internal_idx.clone(),
+                    },
+                    builtin::INT,
+                    span,
+                )),
+                rhs: Box::new(HirExpr::with_type(
+                    HirExprKind::MethodCall {
+                        receiver: Box::new(match set_type_early {
+                            Some(t) => HirExpr::with_type(
+                                HirExprKind::Local {
+                                    name: internal_set.clone(),
+                                },
+                                t,
+                                span,
+                            ),
+                            None => HirExpr::new(
+                                HirExprKind::Local {
+                                    name: internal_set.clone(),
+                                },
+                                span,
+                            ),
+                        }),
+                        method: "len".to_string(),
+                        args: vec![],
+                    },
+                    builtin::INT,
+                    span,
+                )),
+            },
+            builtin::BOOL,
+            span,
+        );
+
+        // Borrow the set: iteration reads only.
+        let set_init = HirStmt::new(
+            HirStmtKind::Let {
+                name: internal_set.clone(),
+                type_id: set_type_early,
+                value: HirExpr::with_type(
+                    HirExprKind::Borrow {
+                        expr: Box::new(lowered_set_early.clone()),
+                        mutable: false,
+                    },
+                    set_type_early.unwrap_or(builtin::ANY),
+                    span,
+                ),
+                mutable: false,
+                ownership: Ownership::Borrowed { mutable: false },
+            },
+            span,
+        );
+        let idx_init = HirStmt::new(
+            HirStmtKind::Let {
+                name: internal_idx,
+                type_id: Some(builtin::INT),
+                value: HirExpr::with_type(
+                    HirExprKind::Const(ConstValue::Int(0)),
+                    builtin::INT,
+                    span,
+                ),
+                mutable: true,
+                ownership: Ownership::Owned,
+            },
+            span,
+        );
+        let while_stmt = HirStmt::new(
+            HirStmtKind::While {
+                condition,
+                body: body_stmts,
+                increment: vec![increment_stmt],
+            },
+            span,
+        );
+        HirStmtKind::Expr(HirExpr::new(
+            HirExprKind::Block {
+                stmts: vec![set_init, idx_init, while_stmt],
+                expr: None,
+            },
+            span,
+        ))
+    }
+
     /// Lower range-based for-loop: `for i in start..end`
     pub(crate) fn lower_range_for_loop(
         &mut self,
@@ -678,20 +1046,27 @@ impl Lower {
             return self.lower_map_for_loop_typed(pattern, iter_expr, body, span, registry);
         }
 
+        // Check for set literal
+        if matches!(&iter_expr.kind, ExprKind::SetLit(_)) {
+            return self.lower_set_for_loop_typed(pattern, iter_expr, body, span, registry);
+        }
+
         // Then check if the iterable expression has a Map type
         // We need to lower it first to get its type
         let lowered = self.lower_expr_typed(iter_expr, registry);
-        let is_map = lowered.type_id.map_or(false, |tid| {
-            registry
-                .get(tid)
-                .map_or(false, |info| matches!(info.kind, TypeKind::Map { .. }))
-        });
+        let kind = lowered.type_id.and_then(|tid| registry.get(tid).map(|i| i.kind.clone()));
+        let is_map = matches!(kind, Some(TypeKind::Map { .. }));
+        let is_set = matches!(kind, Some(TypeKind::Set { .. }));
 
         if is_map {
             // Re-lower using map-specific lowering
             // Since we already lowered, we can use that result
             return self
                 .lower_map_for_loop_typed_with_lowered(pattern, lowered, body, span, registry);
+        }
+
+        if is_set {
+            return self.lower_set_for_loop_typed(pattern, iter_expr, body, span, registry);
         }
 
         // Array/collection iteration

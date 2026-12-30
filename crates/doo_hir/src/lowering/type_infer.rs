@@ -68,6 +68,12 @@ impl Lower {
                 "new" | "withCapacity" => Some(_registry.register_map(builtin::ANY, builtin::ANY)),
                 _ => None,
             },
+            // The std Set's static constructors — the element type
+            // comes from the annotation or the first add.
+            "Set" => match method {
+                "new" | "withCapacity" => Some(_registry.register_set(builtin::ANY)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -108,6 +114,32 @@ impl Lower {
             TypeKind::Map { key, value } => {
                 self.infer_map_method_type(*key, *value, method, args, registry)
             }
+            TypeKind::Set { element } => {
+                self.infer_set_method_type(*element, method, registry)
+            }
+            _ => None,
+        }
+    }
+
+    /// Return type of a std Set method on `#{T}` receivers. Mirrors
+    /// the map table: owned-snapshot APIs keep the same shapes.
+    pub(crate) fn infer_set_method_type(
+        &mut self,
+        element: TypeId,
+        method: &str,
+        registry: &mut TypeRegistry,
+    ) -> Option<TypeId> {
+        match method {
+            "len" | "capacity" => Some(builtin::INT),
+            "isEmpty" => Some(builtin::BOOL),
+            "contains" | "add" | "remove" => Some(builtin::BOOL),
+            // take(value): the removed element, owned (V?).
+            "take" => Some(registry.register_optional(element)),
+            // elemAt(i): direct entry access for iteration (like
+            // Map keyAt/valueAt).
+            "elemAt" => Some(element),
+            "clear" | "reserve" => Some(builtin::VOID),
+            "clone" => Some(registry.register_set(element)),
             _ => None,
         }
     }
@@ -161,6 +193,10 @@ impl Lower {
                 // valueAt(i) returns V (direct entry access)
                 Some(value_type)
             }
+            // removeEntry(key) returns K? (the key transfers out).
+            "removeEntry" => Some(registry.register_optional(key_type)),
+            // insertIfAbsent(key, val) -> Bool (inserted?)
+            "insertIfAbsent" => Some(builtin::BOOL),
             "set" | "clear" | "retain" | "reserve" | "drainInto" => {
                 // set(key, value)/clear()/retain(f)/reserve(n)/
                 // drainInto(f) return void

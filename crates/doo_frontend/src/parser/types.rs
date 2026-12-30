@@ -11,6 +11,18 @@ impl Parser {
     pub fn parse_type_expr(&mut self) -> ParseResult<TypeExpr> {
         let start = self.current_span();
 
+        // Set shorthand: #{T}
+        if self.check(TokenKind::Hash) {
+            self.advance();
+            self.expect(TokenKind::LBrace)?;
+            let elem = self.parse_type_expr()?;
+            self.expect(TokenKind::RBrace)?;
+            return Ok(TypeExpr::new(
+                TypeExprKind::Set(Box::new(elem)),
+                start,
+            ));
+        }
+
         // Array shorthand: [T]
         if self.check(TokenKind::LBracket) {
             self.advance();

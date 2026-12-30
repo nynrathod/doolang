@@ -356,8 +356,16 @@ pub(crate) fn emit_drop_fallback_value<'ctx>(
         return;
     };
     match &kind {
+        // A Str fallback that lost the `??` race is a lowering-ized
+        // heap clone (`"x" + ""` temps) — free it here or it leaks
+        // (one malloc per evaluation).
+        TypeKind::Str => {
+            let free_fn = get_or_declare_free(ctx);
+            let _ = ctx.builder.build_call(free_fn, &[ptr.into()], "drop_fb_str");
+        }
         TypeKind::Array { element } => drop_array(ctx, ptr, *element),
         TypeKind::Map { key, value } => drop_map(ctx, ptr, *key, *value),
+        TypeKind::Set { element } => drop_set(ctx, ptr, *element),
         TypeKind::Struct { def } => {
             // Specializations of std containers drop through their std
             // drop spec (same rule as emit_drop).
@@ -454,6 +462,20 @@ pub(crate) fn emit_deep_clone<'ctx>(
 /// The deep-clone dispatch with an explicit value and type kind — the
 /// shared engine for the Clone MIR instruction and the Ptr.CloneValue
 /// intrinsic (std get()/at() hand out owned snapshots through it).
+/// Materialize an inline aggregate VALUE into a fresh stack slot and
+/// return the slot pointer (the representation every consumer of a
+/// struct-like value works through).
+fn val_alloca<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    val: BasicValueEnum<'ctx>,
+) -> inkwell::values::PointerValue<'ctx> {
+    let slot = ctx
+        .alloca_in_entry_block(val.get_type(), "inline_val_slot")
+        .expect("alloca for inline value");
+    ctx.builder.build_store(slot, val).expect("store inline value");
+    slot
+}
+
 pub(crate) fn emit_deep_clone_val<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     dest: &str,
@@ -522,6 +544,31 @@ pub(crate) fn emit_deep_clone_val<'ctx>(
         Some(TypeKind::Map { key, value }) => {
             if val.is_pointer_value() {
                 clone_map(ctx, val.into_pointer_value(), *key, *value)
+                    .map(|p| p.into())
+                    .unwrap_or(val)
+            } else if val.is_struct_value() {
+                let slot = val_alloca(ctx, val);
+                clone_map(ctx, slot, *key, *value)
+                    .map(|p| p.into())
+                    .unwrap_or(val)
+            } else {
+                val
+            }
+        }
+
+        // Set: clone through the std Set spec (which clones the inner
+        // map — one algorithm, one place). An INLINE aggregate (the
+        // form stored in entry/array buffers) materializes into a
+        // slot first — returning it bitwise would alias the buffer's
+        // own set (the get()-snapshot defect).
+        Some(TypeKind::Set { element }) => {
+            if val.is_pointer_value() {
+                clone_set(ctx, val.into_pointer_value(), *element)
+                    .map(|p| p.into())
+                    .unwrap_or(val)
+            } else if val.is_struct_value() {
+                let slot = val_alloca(ctx, val);
+                clone_set(ctx, slot, *element)
                     .map(|p| p.into())
                     .unwrap_or(val)
             } else {
@@ -916,6 +963,70 @@ pub(crate) fn clone_array<'ctx>(
 /// Clone a Map value: the std specialization
 /// `_method_Map_clone__<K>_<V>` implements the deep copy (hash table
 /// rebuild + per-entry value clone). The compiler only dispatches.
+/// Drop a Set value through the std Set drop specialization
+/// (Set.doo owns the algorithm — this is dispatch only).
+fn drop_set<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    ptr: inkwell::values::PointerValue<'ctx>,
+    element: doo_core::types::TypeId,
+) {
+    let elem_name = ctx.type_registry.display_name(element);
+    let fn_name = doo_core::constants::mangle_specialization(
+        &doo_core::constants::mangle_method("Set", "drop"),
+        &[elem_name],
+    );
+    let f = ctx.module.get_function(&fn_name).unwrap_or_else(|| {
+        let fn_ty = ctx.context.void_type().fn_type(&[ctx.ptr_type().into()], false);
+        ctx.module.add_function(&fn_name, fn_ty, None)
+    });
+    let _ = ctx.builder.build_call(f, &[ptr.into()], "drop_std_set");
+}
+
+/// Clone a Set value through the std Set clone specialization.
+pub(crate) fn clone_set<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    slot: inkwell::values::PointerValue<'ctx>,
+    element: doo_core::types::TypeId,
+) -> Option<inkwell::values::PointerValue<'ctx>> {
+    let elem_name = ctx.type_registry.display_name(element);
+    let fn_name = doo_core::constants::mangle_specialization(
+        &doo_core::constants::mangle_method("Set", "clone"),
+        &[elem_name],
+    );
+    let f = ctx.module.get_function(&fn_name).unwrap_or_else(|| {
+        let ptr_ty = ctx.ptr_type();
+        let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
+        ctx.module.add_function(&fn_name, fn_ty, None)
+    });
+    let cloned = ctx
+        .builder
+        .build_call(f, &[slot.into()], "clone_std_set")
+        .ok()?
+        .try_as_basic_value()
+        .basic()?;
+    let ptr = if cloned.is_pointer_value() {
+        cloned.into_pointer_value()
+    } else if cloned.is_struct_value() {
+        // A { ptr } boxed return: the set box pointer is field 0.
+        let field = ctx
+            .builder
+            .build_extract_value(cloned.into_struct_value(), 0, "set_clone_box")
+            .ok()?;
+        if field.is_pointer_value() {
+            field.into_pointer_value()
+        } else {
+            ctx.builder
+                .build_int_to_ptr(field.into_int_value(), ctx.ptr_type(), "set_clone_i2p")
+                .ok()?
+        }
+    } else {
+        ctx.builder
+            .build_int_to_ptr(cloned.into_int_value(), ctx.ptr_type(), "set_clone_i2p")
+            .ok()?
+    };
+    Some(ptr)
+}
+
 pub(crate) fn clone_map<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     slot: inkwell::values::PointerValue<'ctx>,
@@ -1126,6 +1237,27 @@ pub fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, name: &str) {
                 let fn_name = doo_core::constants::mangle_specialization(
                     &doo_core::constants::mangle_method(doo_core::constants::STD_MAP_TYPE, "drop"),
                     &[key_name, value_name],
+                );
+                if call_drop_fn(ctx, name, &fn_name) {
+                    return;
+                }
+            }
+            // Set values (the #{T} kind, or Set__T struct
+            // specializations) drop through the std Set spec — the
+            // same rule as Map.
+            let set_element = match &kind {
+                TypeKind::Set { element } => Some(*element),
+                TypeKind::Struct { .. } => match ctx.type_registry.struct_type_args(ty) {
+                    Some((origin, args)) if origin == "Set" => args.first().copied(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(element) = set_element {
+                let elem_name = ctx.type_registry.display_name(element);
+                let fn_name = doo_core::constants::mangle_specialization(
+                    &doo_core::constants::mangle_method("Set", "drop"),
+                    &[elem_name],
                 );
                 if call_drop_fn(ctx, name, &fn_name) {
                     return;
@@ -1367,7 +1499,10 @@ fn drop_struct<'ctx>(
                     // or borrowed. We don't have dynamic string allocation yet.
                     match field_kind {
                         Some(TypeKind::Str) => {
-                            // No cleanup for strings - they point to static memory
+                            // Struct-held strings are OWNED: every
+                            // construction path (literal, field set,
+                            // clone) stores a fresh clone. Free it.
+                            free_ptr(ctx, field_ptr_val);
                         }
                         Some(TypeKind::Struct { def }) => {
                             // Specializations of the std Array generic
@@ -1798,7 +1933,18 @@ fn drop_optional<'ctx>(
                 return;
             };
             let inner_ptr = inner.into_pointer_value();
-            emit_drop_at(ctx, inner_ptr, inner_type);
+            if matches!(
+                ctx.get_type_kind(inner_type),
+                Some(doo_core::types::TypeKind::Str)
+            ) {
+                // A Str payload's pointer value IS the owned string —
+                // free it directly. (emit_drop_at expects an address
+                // OF a slot; feeding it the char* dereferenced the
+                // string's own bytes and freed garbage.)
+                free_ptr(ctx, inner_ptr);
+            } else {
+                emit_drop_at(ctx, inner_ptr, inner_type);
+            }
             // Struct/collection payloads were boxed when the Option
             // was built (an escaping stack slot would dangle) — the
             // pair is the owner; release the box after the drop glue.
@@ -1826,6 +1972,22 @@ fn drop_optional<'ctx>(
     ctx.builder.build_unconditional_branch(skip_block).ok();
 
     ctx.builder.position_at_end(skip_block);
+}
+
+/// Free a heap pointer (null-tolerant): the one deallocation path.
+pub(crate) fn free_ptr<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    ptr: inkwell::values::PointerValue<'ctx>,
+) {
+    let free_fn = ctx
+        .module
+        .get_function(doo_core::constants::ffi_names::FREE)
+        .unwrap_or_else(|| {
+            let fn_ty = ctx.context.void_type().fn_type(&[ctx.ptr_type().into()], false);
+            ctx.module
+                .add_function(doo_core::constants::ffi_names::FREE, fn_ty, None)
+        });
+    let _ = ctx.builder.build_call(free_fn, &[ptr.into()], "free_str");
 }
 
 pub(crate) fn emit_drop_range_glue<'ctx>(
@@ -1947,8 +2109,15 @@ pub(crate) fn emit_drop_at<'ctx>(
         | TypeKind::Never => {}
 
         TypeKind::Str => {
-            // Strings point to static or borrowed memory — no cleanup,
-            // consistent with local Str drops.
+            // BUFFER-stored strings are OWNED: Ptr.Write deep-clones
+            // on store (map keys/values, array elements), so this
+            // slot's bytes are a private heap copy. Free it. (Local
+            // BINDINGS keep the provenance rule — see emit_drop.)
+            let s = match ctx.builder.build_load(ctx.ptr_type(), ptr, "drop_str") {
+                Ok(v) => v.into_pointer_value(),
+                Err(_) => return,
+            };
+            free_ptr(ctx, s);
         }
 
         TypeKind::Array { element } => {

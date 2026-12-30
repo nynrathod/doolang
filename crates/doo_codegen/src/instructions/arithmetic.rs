@@ -51,7 +51,10 @@ impl<'ctx> InstructionHandler<'ctx> for ArithmeticHandler {
                 let result = if *op == BinaryOp::NullCoalesce {
                     // NullCoalesce needs the operand's static type to
                     // recognize a tagged Option pair behind a pointer.
-                    emit_null_coalesce(ctx, lhs, lhs_val, rhs_val, rhs)
+                    // The result temp carries the UNWRAPPED payload
+                    // type (set inside) so later field access, drops
+                    // and clones on the temp resolve correctly.
+                    emit_null_coalesce(ctx, dest, lhs, lhs_val, rhs_val, rhs)
                 } else {
                     emit_binop(ctx, *op, lhs_val, rhs_val, Some(lhs), Some(rhs))
                 };
@@ -140,7 +143,13 @@ fn emit_binop<'ctx>(
         && !rhs.is_pointer_value()
     {
         let rhs_str = value_to_string_typed(ctx, rhs, rhs_op)?;
-        return emit_string_concat(ctx, lhs, rhs_str);
+        let result = emit_string_concat(ctx, lhs, rhs_str);
+        // The conversion buffer is TRANSIENT: the concat copied its
+        // bytes — free it exactly once (it leaked historically).
+        if rhs_str.is_pointer_value() {
+            free_heap_pointer(ctx, rhs_str.into_pointer_value());
+        }
+        return result;
     }
 
     // Case 3: Non-String + String (interpolation type conversion)
@@ -149,7 +158,12 @@ fn emit_binop<'ctx>(
         && rhs.is_pointer_value()
     {
         let lhs_str = value_to_string_typed(ctx, lhs, lhs_op)?;
-        return emit_string_concat(ctx, lhs_str, rhs);
+        let result = emit_string_concat(ctx, lhs_str, rhs);
+        // Same transient conversion buffer.
+        if lhs_str.is_pointer_value() {
+            free_heap_pointer(ctx, lhs_str.into_pointer_value());
+        }
+        return result;
     }
 
     // Handle pointer comparison with nil (null check)
@@ -385,6 +399,7 @@ fn emit_binop<'ctx>(
 /// pointers, Const(Nil)), the null-check behavior below stands.
 fn emit_null_coalesce<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
+    dest: &doo_mir::sym::Sym,
     lhs_op: &MirOperand,
     lhs: BasicValueEnum<'ctx>,
     rhs: BasicValueEnum<'ctx>,
@@ -413,6 +428,12 @@ fn emit_null_coalesce<'ctx>(
     });
     let payload_ty: Option<inkwell::types::BasicTypeEnum<'ctx>> =
         inner_tid.map(|t| ctx.get_llvm_type(t));
+    // The result temp IS the unwrapped payload — register its type so
+    // FieldGet/FieldSet, drops and clones on this temp resolve (the
+    // same contract call results get in calls/mod.rs).
+    if let Some(t) = inner_tid {
+        ctx.set_variable_type(&resolve(*dest), t);
+    }
 
     // The pair {tag, payload}, in whichever form it arrived.
     let pair = if lhs.is_struct_value() {
@@ -491,8 +512,18 @@ fn emit_null_coalesce<'ctx>(
                         .ok()?,
                 );
             }
+            // The source pair's SLOT (when the lhs is a pointer to a
+            // named binding's storage). The Some-branch MOVES the
+            // payload out — the slot must read back as None so the
+            // source binding's own drop never re-drops the moved
+            // payload (the `let v = r ?? d` double free).
+            let src_slot = if lhs.is_pointer_value() {
+                Some(lhs.into_pointer_value())
+            } else {
+                None
+            };
             return emit_null_coalesce_owned(
-                ctx, is_some, payload, rhs, rhs_op, inner_tid,
+                ctx, is_some, payload, rhs, rhs_op, inner_tid, src_slot,
             );
         }
         // Payload and fallback differ in form (e.g. an aggregate
@@ -541,6 +572,7 @@ fn emit_null_coalesce<'ctx>(
 ///     fallback (it lost the race and nothing else will drop it).
 ///   * None: the fallback IS the result; its ownership continues
 ///     through the phi.
+#[allow(clippy::too_many_arguments)]
 fn emit_null_coalesce_owned<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     is_some: inkwell::values::IntValue<'ctx>,
@@ -548,6 +580,7 @@ fn emit_null_coalesce_owned<'ctx>(
     rhs: BasicValueEnum<'ctx>,
     rhs_op: &MirOperand,
     inner_tid: Option<doo_core::types::TypeId>,
+    src_slot: Option<inkwell::values::PointerValue<'ctx>>,
 ) -> Option<BasicValueEnum<'ctx>> {
     use doo_core::types::TypeKind;
 
@@ -602,13 +635,22 @@ fn emit_null_coalesce_owned<'ctx>(
                     .add_function(doo_core::constants::ffi_names::FREE, fn_ty, None)
             });
         let _ = ctx.builder.build_call(free_fn, &[box_ptr.into()], "coalesce_free_box");
-        drop_owned_operand(ctx, rhs_op, rhs);
+        drop_owned_operand_typed(ctx, rhs_op, rhs, Some(inner_tid));
         slot.into()
     } else {
         // Str payload: the char* itself, no box around it.
-        drop_owned_operand(ctx, rhs_op, rhs);
+        drop_owned_operand_typed(ctx, rhs_op, rhs, inner_tid);
         payload
     };
+    // The payload MOVED out of the source pair: mark the source slot
+    // None/zero so the source binding's later drop is a no-op —
+    // without this, `let v = r ?? d` freed the payload twice (the
+    // coalesce result's own drop and r's flat drop).
+    if let Some(slot) = src_slot {
+        let _ = ctx
+            .builder
+            .build_store(slot, ctx.context.i64_type().const_zero());
+    }
     ctx.builder.build_unconditional_branch(merge_bb).ok()?;
 
     // None: the fallback is the result — ownership flows through the
@@ -634,13 +676,30 @@ fn drop_owned_operand<'ctx>(
     op: &MirOperand,
     fallback_val: BasicValueEnum<'ctx>,
 ) {
+    drop_owned_operand_typed(ctx, op, fallback_val, None)
+}
+
+/// Drop the losing `??` fallback. `forced` supplies the payload type
+/// when the fallback operand is an untyped TEMP (a lowering-heapified
+/// `"x" + ""` concat) — codegen never registered a variable type for
+/// it, and the leak shows up one malloc per iteration.
+fn drop_owned_operand_typed<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    op: &MirOperand,
+    fallback_val: BasicValueEnum<'ctx>,
+    forced: Option<doo_core::types::TypeId>,
+) {
     use doo_core::types::TypeKind;
+    // Only TEMPS dispose here: a named local's own binding drop (the
+    // flat machinery or the body-scope pass) is its exactly-once
+    // release — freeing it here too would double-free. Temps have no
+    // other cleanup, so this is their only drop.
     let name = match op {
-        MirOperand::Local(n) | MirOperand::Temp(n) => resolve(*n),
+        MirOperand::Temp(n) => resolve(*n),
         _ => return,
     };
-    let owned = ctx
-        .get_variable_type(&name)
+    let ty = ctx.get_variable_type(&name).or(forced);
+    let owned = ty
         .and_then(|t| ctx.get_type_kind(t))
         .is_some_and(|k| {
             matches!(
@@ -653,7 +712,7 @@ fn drop_owned_operand<'ctx>(
             )
         });
     if owned {
-        if let Some(tid) = ctx.get_variable_type(&name) {
+        if let Some(tid) = ty {
             super::memory::emit_drop_fallback_value(ctx, fallback_val, tid);
         }
     }
@@ -786,6 +845,21 @@ fn emit_float_binop<'ctx>(
 /// Calls strlen, malloc, memcpy to build a new concatenated string.
 /// SAFETY: Both operands are null-coerced to empty strings before use,
 /// preventing undefined behavior when LLVM infers nonnull on strlen args.
+/// Free a heap pointer (null-tolerant).
+fn free_heap_pointer<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    ptr: inkwell::values::PointerValue<'ctx>,
+) {
+    let free_fn = ctx
+        .module
+        .get_function(ffi_names::FREE)
+        .unwrap_or_else(|| {
+            let fn_ty = ctx.context.void_type().fn_type(&[ctx.ptr_type().into()], false);
+            ctx.module.add_function(ffi_names::FREE, fn_ty, None)
+        });
+    let _ = ctx.builder.build_call(free_fn, &[ptr.into()], "free_conv");
+}
+
 fn emit_string_concat<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     lhs: BasicValueEnum<'ctx>,

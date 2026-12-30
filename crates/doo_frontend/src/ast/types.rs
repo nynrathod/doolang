@@ -26,6 +26,8 @@ pub enum TypeExprKind {
     Array(Box<TypeExpr>),
     /// Map type: `{Str: Int}`
     Map(Box<TypeExpr>, Box<TypeExpr>),
+    /// Set type: `#{Int}`
+    Set(Box<TypeExpr>),
     /// Tuple type: `(Int, Str, Bool)`
     Tuple(Vec<TypeExpr>),
     /// Optional type: `Int?`

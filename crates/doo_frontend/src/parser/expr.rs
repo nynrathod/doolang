@@ -198,6 +198,25 @@ impl Parser {
 
                 Ok(Expr::new(ExprKind::Ident(name), span))
             }
+            // Set literal: #{e1, e2, ...} — the `#` distinguishes it
+            // from the Map literal `{k: v}` and from a block.
+            TokenKind::Hash => {
+                self.advance();
+                self.expect(TokenKind::LBrace)?;
+                let mut elements = Vec::new();
+                while !self.check(TokenKind::RBrace) && !self.is_at_end() {
+                    elements.push(self.parse_expression()?);
+                    if !self.check(TokenKind::RBrace) {
+                        self.expect(TokenKind::Comma)?;
+                    };
+                }
+                let end_span = self.prev_span();
+                self.expect(TokenKind::RBrace)?;
+                Ok(Expr::new(
+                    ExprKind::SetLit(elements),
+                    span.merge(end_span),
+                ))
+            }
             TokenKind::LParen => {
                 if self.lookahead_closure() {
                     self.parse_closure(span)

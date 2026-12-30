@@ -168,10 +168,13 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     let source = fs::read_to_string(&input_path)
         .map_err(|e| format!("Failed to read {}: {}", input_path.display(), e))?;
 
-    let source = format!(
-        "import std::Core\nimport std::Array\nimport std::Ptr\nimport std::Mem\nimport std::Map\nimport std::Hash\n{}",
-        source
-    );
+    // The implicit prelude imports. Registered as their own virtual
+    // source-map file so user-file diagnostics report USER line
+    // numbers (spans past the prelude resolve against the original
+    // source, not the preprocessed text).
+    const PRELUDE: &str =
+        "import std::Core\nimport std::Array\nimport std::Ptr\nimport std::Mem\nimport std::Map\nimport std::Hash\nimport std::Set\n";
+    let source = format!("{}{}", PRELUDE, source);
 
     timings.push(("Read source", t.elapsed()));
 
@@ -197,8 +200,14 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     let mut session = doo_session::CompileSession::new(session_opts, &project_root)
         .map_err(|e| format!("Failed to create compilation session: {}", e))?;
 
-    // Add the main source file to the session's source map
-    let main_file_id = session.add_source_file(&input_path, main_filename, &source);
+    // Add the implicit prelude as its own virtual file (base 0), then
+    // the main file with the USER source only — spans the parser
+    // assigns past the prelude length resolve to real user lines.
+    let prelude_file_id =
+        session.add_source_file(&input_path, "<prelude>", PRELUDE);
+    let _ = prelude_file_id;
+    let user_source = &source[PRELUDE.len()..];
+    let main_file_id = session.add_source_file(&input_path, main_filename, user_source);
 
     // === Parse doo.toml (if it exists) ===
     let manifest_path = project_root.join("doo.toml");
@@ -343,6 +352,9 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     // start past the main file's. This makes every span in the merged
     // program identify its file unambiguously.
     loader.set_span_base(source.len() as u32);
+    // File ids: 0 = the implicit prelude, 1 = the user's main file
+    // (both registered above); imported modules continue from 2.
+    loader.set_next_file_id(2);
     let import_resolution = resolve_imports(&program, &mut loader, &project_root)?;
 
     // Collect import errors (previously silently dropped)
@@ -432,6 +444,47 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     let t = Instant::now();
     let mut lowerer = Lower::new();
     let mut hir = lowerer.lower_program_typed(&program, &mut session.type_registry);
+    // Lowering errors (type-level diagnostics raised during lowering)
+    // must fail the build — they were historically dropped here.
+    // Rendered through the standard DiagnosticEmitter so they get the
+    // same source-context format as every other compile error.
+    if lowerer.has_errors() {
+        let errors: Vec<_> = lowerer
+            .errors()
+            .iter()
+            .map(|e| {
+                // Attribute to the file the span resolves to (the
+                // summary line groups by file_id).
+                let fid = session
+                    .source_map
+                    .borrow()
+                    .resolve_global_span(e.span)
+                    .map(|(fid, _)| fid)
+                    .unwrap_or(doo_core::FileId::DUMMY);
+                // The mutation rule reads as an immutability
+                // violation; the rest are type-level diagnostics.
+                let code = if e.message.starts_with("cannot call mutating method")
+                    || e.message.starts_with("cannot mutate")
+                    || e.message.starts_with("cannot assign to")
+                {
+                    doo_core::errors::codes::ErrorCode::AssignToImmutable
+                } else {
+                    doo_core::errors::codes::ErrorCode::TypeMismatch
+                };
+                doo_core::errors::codes::CompilerError::new(code, e.message.clone(), e.span)
+                .with_file_id(fid)
+            })
+            .collect();
+        let mut emitter = doo_diagnostics::DiagnosticEmitter::new(false);
+        let _ = emitter.emit_all(
+            &errors,
+            &session.source_map.borrow(),
+        );
+        return Err(format!(
+            "{} error(s) during expression lowering",
+            errors.len()
+        ));
+    }
 
     // Phase 4.5: Monomorphization
     // Transforms generic function/struct templates into concrete specializations.

@@ -53,6 +53,12 @@ pub struct CacheManifest {
     pub file_hashes: HashMap<String, u64>,
     /// Compiler version hash (invalidate on compiler changes).
     pub compiler_hash: u64,
+    /// FFI static libraries (path → mtime_nanos + size). The libs are
+    /// statically linked into every built program; mtime comparison
+    /// alone missed same-second rebuilds (observed: a freshly rebuilt
+    /// libdoo_ffi_core.a lost the race against the cached exe's mtime
+    /// and stale FFI code kept running).
+    pub ffi_libs: HashMap<String, (u128, u64)>,
 }
 
 impl Default for CacheManifest {
@@ -61,6 +67,7 @@ impl Default for CacheManifest {
             version: 1,
             file_hashes: HashMap::new(),
             compiler_hash: 0,
+            ffi_libs: HashMap::new(),
         }
     }
 }
@@ -170,6 +177,27 @@ impl CompilationCache {
     /// Check if any files have changed since the last build.
     pub fn has_changes(&self) -> bool {
         self.has_changes
+    }
+
+    /// Record an FFI static library (path, mtime nanos, size) and
+    /// report whether it changed versus the previous manifest.
+    pub fn note_ffi_lib(&mut self, path: &Path) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let Ok(mtime) = meta.modified() else {
+            return;
+        };
+        let nanos = mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let size = meta.len();
+        let key = path.to_string_lossy().to_string();
+        if self.previous.ffi_libs.get(&key) != Some(&(nanos, size)) {
+            self.has_changes = true;
+        }
+        self.current.ffi_libs.insert(key, (nanos, size));
     }
 
     /// Get the list of files that need rebuilding.

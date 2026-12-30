@@ -57,6 +57,8 @@ pub enum ExprKind {
     ArrayLit(Vec<Expr>),
     /// Map literal: `{a: 1, b: 2}`
     MapLit(Vec<(Expr, Expr)>),
+    /// Set literal: `#{1, 2, 3}`
+    SetLit(Vec<Expr>),
     /// Object/struct literal: `{name: "foo", age: 30}`
     ObjectLit(Vec<(String, Expr)>),
     /// Tuple literal: `(1, "a", true)`

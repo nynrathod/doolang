@@ -41,9 +41,50 @@ pub(crate) fn box_struct_field_value<'ctx>(
     let Some(struct_ty) = ctx.get_or_build_struct_type(&name) else {
         return val;
     };
+    // An owned struct (Str/owned fields, nested collections) must be
+    // DEEP-CLONED before boxing — a bitwise box would alias the
+    // source's heap data and both drops would free it.
+    let needs_clone = ctx
+        .get_struct_field_types(&name)
+        .map(|fs| {
+            fs.iter().any(|t| {
+                ctx.get_type_kind(*t)
+                    .map(|k| {
+                        matches!(
+                            k,
+                            TypeKind::Str
+                                | TypeKind::Array { .. }
+                                | TypeKind::Map { .. }
+                                | TypeKind::Set { .. }
+                                | TypeKind::Optional { .. }
+                        )
+                    })
+                    .unwrap_or(false)
+                    || matches!(
+                        ctx.get_type_kind(*t),
+                        Some(TypeKind::Struct { .. })
+                    )
+            })
+        })
+        .unwrap_or(false);
+    let boxed_source: inkwell::values::PointerValue<'ctx> = if needs_clone {
+        let fp: Vec<_> = ctx
+            .get_struct_field_types(&name)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (format!("f{}", i), *t))
+            .collect();
+        match super::memory::clone_struct(ctx, val.into_pointer_value(), &name, &fp) {
+            Some(clone_slot) => clone_slot,
+            None => return val,
+        }
+    } else {
+        val.into_pointer_value()
+    };
     let Ok(agg) = ctx
         .builder
-        .build_load(struct_ty, val.into_pointer_value(), "field_load")
+        .build_load(struct_ty, boxed_source, "field_load")
     else {
         return val;
     };
@@ -431,8 +472,23 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                         // field's lifetime is the struct's (it can
                         // outlive the frame the value came from), and
                         // the owning drop path frees the box. Scalar
-                        // fields store inline as before.
-                        let stored = box_struct_field_value(ctx, val, field_ty_id);
+                        // fields store inline as before. Str fields
+                        // store an OWNED CLONE — every string held by
+                        // a struct is heap-owned and freed by the
+                        // struct's drop (uniform field ownership).
+                        let stored = match field_ty_id
+                            .and_then(|t| ctx.get_type_kind(t))
+                        {
+                            Some(TypeKind::Str) if val.is_pointer_value() => {
+                                super::memory::clone_string(
+                                    ctx,
+                                    val.into_pointer_value(),
+                                )
+                                .map(|p| p.into())
+                                .unwrap_or(val)
+                            }
+                            _ => box_struct_field_value(ctx, val, field_ty_id),
+                        };
                         if let Ok(s) =
                             ctx.builder
                                 .build_insert_value(struct_val, stored, physical_i, "sf")
@@ -847,7 +903,49 @@ impl<'ctx> InstructionHandler<'ctx> for CompositeHandler {
                                     "fieldset_ptr",
                                 )
                             } {
-                                ctx.builder.build_store(field_ptr, val).ok();
+                                // Owned fields store OWNED values: a Str
+                                // field stores a fresh clone (the struct
+                                // frees it in its drop); a struct field
+                                // stores a boxed deep clone. POD fields
+                                // store bitwise as before.
+                                let field_tid = ctx
+                                    .get_struct_field_types(&struct_name)
+                                    .and_then(|fs| {
+                                        fs.get(field_index as usize).copied()
+                                    });
+                                let stored = match field_tid
+                                    .and_then(|t| ctx.get_type_kind(t))
+                                {
+                                    Some(TypeKind::Str) if val.is_pointer_value() => {
+                                        super::memory::clone_string(
+                                            ctx,
+                                            val.into_pointer_value(),
+                                        )
+                                        .map(|p| p.into())
+                                        .unwrap_or(val)
+                                    }
+                                    Some(TypeKind::Struct { def })
+                                        if val.is_pointer_value() =>
+                                    {
+                                        let fp: Vec<_> = def
+                                            .fields
+                                            .iter()
+                                            .map(|f| {
+                                                (f.name.resolve().to_string(), f.type_id)
+                                            })
+                                            .collect();
+                                        super::memory::clone_struct(
+                                            ctx,
+                                            val.into_pointer_value(),
+                                            &struct_name,
+                                            &fp,
+                                        )
+                                        .map(|p| p.into())
+                                        .unwrap_or(val)
+                                    }
+                                    _ => val,
+                                };
+                                ctx.builder.build_store(field_ptr, stored).ok();
                             }
                         }
                     }

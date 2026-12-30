@@ -52,6 +52,28 @@ pub struct Lower {
     /// Compile-time constants declared at module level (name -> AST expression).
     /// When an identifier resolves to a known const, its expression is inlined at the use site.
     pub(crate) known_consts: FxHashMap<String, ast::Expr>,
+    /// Method self-mutability: (TypeName, method) → does it declare
+    /// `mut self`? The mutation rule (audit §10): a mutating method
+    /// call on an immutable binding is a compile error.
+    pub(crate) method_self_mut: FxHashMap<(String, String), bool>,
+    /// Binding mutability by HIR name (params + lets): `let mut`
+    /// and `mut` params true; plain `let`/params false.
+    pub(crate) binding_muts: FxHashMap<String, bool>,
+    /// Bindings currently iterated by a for-in loop (innermost
+    /// last). The loop borrows the iterable read-only — mutating
+    /// methods and assignments through the binding inside the body
+    /// are rejected (audit §10, Rust's `iter()` borrow rule).
+    pub(crate) iterated_bindings: Vec<String>,
+    /// Str-binding provenance: true = the initializer produced an
+    /// OWNED heap string (concat/interp, an owned-returning call).
+    /// Such bindings are freed exactly once (the DropInserter's
+    /// provenance-aware path); static literal bindings never free.
+    pub(crate) str_binding_heap: FxHashMap<String, bool>,
+    /// Hoist counter for owned expression temporaries.
+    pub(crate) hoist_counter: u64,
+    /// The enclosing function's return type is Str (the owned-return
+    /// contract applies to its returns).
+    pub(crate) current_fn_returns_str: bool,
     /// Type variable table for Hindley-Milner style type inference (Phase 18/19).
     pub(crate) type_var_table: constraints::TypeVarTable,
     /// Every binding name already used in the function being lowered
@@ -64,6 +86,7 @@ pub struct Lower {
     /// Counter for synthetic map-literal temporaries (`__map1`, ...).
     pub(crate) map_literal_counter: u64,
     pub(crate) object_literal_counter: u64,
+    pub(crate) set_literal_counter: u64,
 
     pub(crate) array_literal_counter: usize,
 }
@@ -97,12 +120,365 @@ impl Lower {
             known_functions: FxHashSet::default(),
             known_qualified_methods: FxHashMap::default(),
             known_consts: FxHashMap::default(),
+            method_self_mut: FxHashMap::default(),
+            binding_muts: FxHashMap::default(),
+            iterated_bindings: Vec::new(),
+            str_binding_heap: FxHashMap::default(),
+            hoist_counter: 0,
+            current_fn_returns_str: false,
             type_var_table: constraints::TypeVarTable::new(),
             array_literal_counter: 0,
             bound_names: FxHashSet::default(),
             map_literal_counter: 0,
             object_literal_counter: 0,
+            set_literal_counter: 0,
         }
+    }
+
+    /// Str provenance of an AST expression: does it materialize an
+    /// OWNED heap string? Literals are static (rodata, never freed);
+    /// concat/interpolation and calls (the owned-return contract)
+    /// produce heap strings; identifiers resolve through the binding
+    /// map; everything else is UNKNOWN (mixed if-exprs, ?? — handled
+    /// conservatively: never freed, see the ownership report).
+    pub(crate) fn str_expr_is_heap(&self, expr: &ast::Expr) -> bool {
+        match &expr.kind {
+            ast::ExprKind::StrLit(_) => false,
+            ast::ExprKind::Binary { left, op, right } => {
+                let _ = (left, right);
+                if matches!(op, ast::BinaryOp::NullCoalesce) {
+                    // The lowering heap-ifies the fallback of every
+                    // Str-typed coalesce, so the result is always an
+                    // owned heap value.
+                    return self.expr_type_is_strish(expr);
+                };
+                // Str + Str (or Str + primitive interpolation) is the
+                // concat/interpolation path — a fresh heap string.
+                matches!(op, ast::BinaryOp::Add)
+                    && self.expr_type_is_strish(expr)
+            }
+            ast::ExprKind::Call { .. } | ast::ExprKind::MethodCall { .. } => {
+                self.expr_type_is_strish(expr)
+            }
+            ast::ExprKind::Ident(name) => self
+                .str_binding_heap
+                .get(&self.resolve_name(name))
+                .copied()
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Best-effort static check that an expression is Str-typed: a
+    /// literal, a Str binding (through var_types), a concat of
+    /// Str-typed operands, or a call annotated Str. Used ONLY to
+    /// decide provenance (heap vs static) — never for correctness of
+    /// anything else.
+    fn expr_type_is_strish(&self, expr: &ast::Expr) -> bool {
+        match &expr.kind {
+            ast::ExprKind::StrLit(_) => true,
+            ast::ExprKind::Ident(name) => {
+                match self.var_types.get(&self.resolve_name(name)) {
+                    Some(_) => {
+                        // var_types stores TypeId; compare via the
+                        // registry in the caller when available — here
+                        // approximate: bindings of Str provenance only
+                        // exist for Str values.
+                        self.str_binding_heap
+                            .contains_key(&self.resolve_name(name))
+                    }
+                    None => false,
+                }
+            }
+            ast::ExprKind::Binary { left, right, .. } => {
+                self.expr_type_is_strish(left) || self.expr_type_is_strish(right)
+            }
+            _ => false,
+        }
+    }
+
+    /// Does this AST expression materialize an OWNED value that needs
+    /// caller-side ownership when passed as a call argument?
+    /// Structs/collections/Optionals always (their drop glue runs);
+    /// Str only with heap provenance (it needs an explicit free —
+    /// binding-level Str drops stay no-op for statics).
+    pub(crate) fn arg_needs_hoisting(&self, expr: &ast::Expr, registry: &mut TypeRegistry) -> bool {
+        match &expr.kind {
+            ast::ExprKind::Ident(_) => false, // bindings own themselves
+            ast::ExprKind::IntLit(_)
+            | ast::ExprKind::FloatLit(_)
+            | ast::ExprKind::BoolLit(_)
+            | ast::ExprKind::Nil
+            | ast::ExprKind::StrLit(_) => false, // PODs / static rodata
+            _ => {
+                if self.str_expr_is_heap(expr) {
+                    return true;
+                }
+                // Any other expression: decide by the type we can
+                // lower-peek — approximate via a typed probe of the
+                // expression's syntactic form.
+                matches!(
+                    expr.kind,
+                    ast::ExprKind::ArrayLit(_)
+                        | ast::ExprKind::MapLit(_)
+                        | ast::ExprKind::SetLit(_)
+                        | ast::ExprKind::StructLit { .. }
+                        | ast::ExprKind::Call { .. }
+                        | ast::ExprKind::MethodCall { .. }
+                        | ast::ExprKind::Binary { .. }
+                ) && self.expr_owning_kind(expr, registry)
+            }
+        }
+    }
+
+    /// Struct/collection/Str-typed expression probe. Ints/floats/
+    /// bools never hoist (no drop, zero cost).
+    fn expr_owning_kind(&self, expr: &ast::Expr, registry: &mut TypeRegistry) -> bool {
+        use doo_core::types::TypeKind;
+        // The expression's own shape tells the type for literals;
+        // identifiers resolve through var_types.
+        match &expr.kind {
+            ast::ExprKind::ArrayLit(_) | ast::ExprKind::MapLit(_) | ast::ExprKind::SetLit(_) => {
+                true
+            }
+            ast::ExprKind::StructLit { .. } => true,
+            ast::ExprKind::Binary { op, .. } => {
+                // Concat and coalesce both materialize owned
+                // temporaries (a Str-typed coalesce's fallback is
+                // heap-ified at lowering; the payload is an owned
+                // snapshot by the call contract).
+                (matches!(op, ast::BinaryOp::Add | ast::BinaryOp::NullCoalesce))
+                    && self.expr_type_is_strish(expr)
+            }
+            _ => {
+                // Calls/method calls/field reads: try the typed
+                // lowering's recorded types via a light peek —
+                // only Str-typed results matter here (struct returns
+                // travel as pointers whose drop the callee never
+                // runs — hoisting gives them one owner).
+                let ty = self.peek_expr_type(expr, registry);
+                ty.map(|t| {
+                    matches!(
+                        registry.get(t).map(|i| i.kind.clone()),
+                        Some(TypeKind::Str)
+                            | Some(TypeKind::Struct { .. })
+                            | Some(TypeKind::Array { .. })
+                            | Some(TypeKind::Map { .. })
+                            | Some(TypeKind::Set { .. })
+                            | Some(TypeKind::Optional { .. })
+                    )
+                })
+                .unwrap_or(false)
+            }
+        }
+    }
+
+    /// A type peek WITHOUT lowering: identifiers through var_types;
+    /// calls/methods are NOT resolved here (they return None — the
+    /// hoist decision then falls back to the syntactic shape only).
+    fn peek_expr_type(&self, expr: &ast::Expr, _registry: &mut TypeRegistry) -> Option<TypeId> {
+        match &expr.kind {
+            ast::ExprKind::Ident(name) => {
+                self.var_types.get(&self.resolve_name(name)).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// Hoist owned expression-temporary call arguments into fresh
+    /// bindings so the existing drop machinery owns them (the general
+    /// caller-side fix for the temp-leak defect). Returns the hoist
+    /// lets and a modified copy of the statement.
+    pub(crate) fn hoist_owned_temps(
+        &mut self,
+        stmt: &ast::Stmt,
+        registry: &mut TypeRegistry,
+    ) -> Vec<ast::Stmt> {
+        // For v1: hoist top-level call statements and call-valued
+        // expressions (Expr/Let/Assign/Return/Print) — the temp-arg
+        // shapes named by the audit.
+        let mut hoists: Vec<ast::Stmt> = Vec::new();
+        let mut stmt = stmt.clone();
+        self.hoist_in_stmt(&mut stmt, &mut hoists, registry);
+        if hoists.is_empty() {
+            return vec![stmt];
+        }
+        let mut out = hoists;
+        out.push(stmt);
+        out
+    }
+
+    fn hoist_in_stmt(
+        &mut self,
+        stmt: &mut ast::Stmt,
+        hoists: &mut Vec<ast::Stmt>,
+        registry: &mut TypeRegistry,
+    ) {
+        match &mut stmt.kind {
+            ast::StmtKind::Expr(e) => self.hoist_in_expr(e, hoists, registry),
+            ast::StmtKind::Let { value, .. } => self.hoist_in_expr(value, hoists, registry),
+            ast::StmtKind::Assign { value, .. } => self.hoist_in_expr(value, hoists, registry),
+            // `if cond(args) { ... }`: the condition evaluates once;
+            // its owned temporaries release at the end of the whole if
+            // statement (Rust-2021 temporary lifetime). Without this,
+            // `if s.remove(Node { id: 2 })` leaked the incoming node.
+            ast::StmtKind::If { condition, .. } => {
+                self.hoist_in_expr(condition, hoists, registry);
+            }
+            // `for x in build() { ... }`: the iterable evaluates once,
+            // before the loop — hoisting to the statement start is the
+            // correct placement.
+            ast::StmtKind::For { iterable, .. } => {
+                if let Some(it) = iterable.as_mut() {
+                    self.hoist_in_expr(it, hoists, registry);
+                }
+            }
+            ast::StmtKind::Return(values) => {
+                for v in values.iter_mut() {
+                    self.hoist_in_expr(v, hoists, registry);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hoist_in_expr(&mut self, expr: &mut ast::Expr, hoists: &mut Vec<ast::Stmt>, registry: &mut TypeRegistry) {
+        match &mut expr.kind {
+            ast::ExprKind::Call { func, args } => {
+                self.hoist_in_expr(func, hoists, registry);
+                for a in args.iter_mut() {
+                    self.hoist_one_arg(a, hoists, registry);
+                }
+            }
+            ast::ExprKind::MethodCall { object, args, .. } => {
+                // The receiver materializes an owned value too
+                // (`expr.method()`): hoist it so its snapshot drops at
+                // the statement's end — the unbound
+                // `(m.get(i) ?? "x").len()` leak. LITERAL receivers are
+                // exempt: a builder chain's method may RETURN the
+                // receiver (`[1, 2].concat(x)` returns self) — a hoisted
+                // temp would alias the result, and both drops would
+                // free the same buffer. Unhoisted, the returned self is
+                // the result binding's own value.
+                if !matches!(
+                    object.kind,
+                    ast::ExprKind::ArrayLit(_)
+                        | ast::ExprKind::SetLit(_)
+                        | ast::ExprKind::MapLit(_)
+                        | ast::ExprKind::StructLit { .. }
+                ) {
+                    self.hoist_one_arg(object, hoists, registry);
+                };
+                for a in args.iter_mut() {
+                    self.hoist_one_arg(a, hoists, registry);
+                }
+            }
+            ast::ExprKind::Binary { left, right, .. } => {
+                self.hoist_in_expr(left, hoists, registry);
+                self.hoist_in_expr(right, hoists, registry);
+            }
+            ast::ExprKind::Field { object, .. } => {
+                self.hoist_in_expr(object, hoists, registry);
+            }
+            ast::ExprKind::Index { object, index } => {
+                self.hoist_in_expr(object, hoists, registry);
+                self.hoist_in_expr(index, hoists, registry);
+            }
+            // Wrapper expressions: recurse so `!s.remove(temp)`,
+            // `cond ? f(a) : b`, `(x as T).method(temp)` and friends
+            // still hoist their owned temporaries.
+            ast::ExprKind::Unary { expr, .. } => {
+                self.hoist_in_expr(expr, hoists, registry);
+            }
+            ast::ExprKind::Cast { expr, .. } => {
+                self.hoist_in_expr(expr, hoists, registry);
+            }
+            ast::ExprKind::Ternary {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.hoist_in_expr(condition, hoists, registry);
+                self.hoist_in_expr(then_expr, hoists, registry);
+                self.hoist_in_expr(else_expr, hoists, registry);
+            }
+            ast::ExprKind::IfExpr {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.hoist_in_expr(condition, hoists, registry);
+                self.hoist_in_expr(then_branch, hoists, registry);
+                if let Some(e) = else_branch.as_mut() {
+                    self.hoist_in_expr(e, hoists, registry);
+                }
+            }
+            ast::ExprKind::Range { start, end, .. } => {
+                self.hoist_in_expr(start, hoists, registry);
+                self.hoist_in_expr(end, hoists, registry);
+            }
+            ast::ExprKind::UnwrapOrPanic { expr, message } => {
+                self.hoist_in_expr(expr, hoists, registry);
+                self.hoist_in_expr(message, hoists, registry);
+            }
+            ast::ExprKind::Try(e) | ast::ExprKind::Spread(e) | ast::ExprKind::Err(e) => {
+                self.hoist_in_expr(e, hoists, registry);
+            }
+            ast::ExprKind::Ok(vs) => {
+                for v in vs.iter_mut() {
+                    self.hoist_in_expr(v, hoists, registry);
+                }
+            }
+            ast::ExprKind::Match { values, .. } => {
+                for v in values.iter_mut() {
+                    self.hoist_in_expr(v, hoists, registry);
+                }
+            }
+            ast::ExprKind::TupleLit(elems) => {
+                for e in elems.iter_mut() {
+                    self.hoist_in_expr(e, hoists, registry);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Hoist ONE argument if it is an owning temporary.
+    fn hoist_one_arg(
+        &mut self,
+        arg: &mut ast::Expr,
+        hoists: &mut Vec<ast::Stmt>,
+        registry: &mut TypeRegistry,
+    ) {
+        self.hoist_in_expr(arg, hoists, registry);
+        if !self.arg_needs_hoisting(arg, registry) {
+            return;
+        }
+        self.hoist_counter += 1;
+        let name = format!("$own{}", self.hoist_counter);
+        let value = std::mem::replace(
+            arg,
+            ast::Expr::new(ast::ExprKind::IntLit(0), doo_core::Span::dummy()),
+        );
+        hoists.push(ast::Stmt::new(
+            ast::StmtKind::Let {
+                // Mutable: hoisted temps may receive `mut self` method
+                // calls (`[1, 2].concat(...)` — the receiver is a temp
+                // after receiver-hoisting).
+                mutable: true,
+                pattern: ast::Pattern::new(
+                    ast::PatternKind::Ident(name.clone()),
+                    value.span,
+                ),
+                type_ann: None,
+                value,
+            },
+            doo_core::Span::dummy(),
+        ));
+        *arg = ast::Expr::new(
+            ast::ExprKind::Ident(name),
+            doo_core::Span::dummy(),
+        );
     }
 
     /// Generate a unique suffix for internal variable names.
@@ -138,6 +514,23 @@ impl Lower {
     pub(crate) fn end_function_scope(&mut self) {
         self.scope_stack.clear();
         self.bound_names.clear();
+        self.binding_muts.clear();
+        self.iterated_bindings.clear();
+        self.str_binding_heap.clear();
+        self.current_fn_returns_str = false;
+    }
+
+    /// Register parameter mutability for the function being lowered
+    /// (`mut self`, `mut x`).
+    pub(crate) fn register_param_muts(
+        &mut self,
+        params: &[(String, Option<ast::TypeExpr>)],
+        param_muts: &[bool],
+    ) {
+        for (i, (name, _)) in params.iter().enumerate() {
+            let is_mut = param_muts.get(i).copied().unwrap_or(false);
+            self.binding_muts.insert(name.clone(), is_mut);
+        }
     }
 
     /// Register a binding hygienically and return its HIR name.
@@ -443,6 +836,12 @@ impl Lower {
                             .entry(assoc_type.clone())
                             .or_default()
                             .insert(f.name.clone());
+                        // `mut self` decides the mutation rule for
+                        // receiver bindings (audit §10).
+                        self.method_self_mut.insert(
+                            (assoc_type.clone(), f.name.clone()),
+                            f.param_muts.first().copied().unwrap_or(false),
+                        );
                     } else {
                         // Standalone function only
                         self.known_functions.insert(f.name.clone());
@@ -456,6 +855,10 @@ impl Lower {
                             .or_default()
                             .insert(method.name.clone());
                         self.known_functions.insert(method.name.clone());
+                        self.method_self_mut.insert(
+                            (impl_decl.struct_name.clone(), method.name.clone()),
+                            method.param_muts.first().copied().unwrap_or(false),
+                        );
                     }
                 }
                 _ => {}
@@ -638,7 +1041,7 @@ mod tests {
                 if let HirExprKind::Block { stmts, .. } = &expr.kind {
                     // First stmt: let __i_idx = 0
                     assert_eq!(stmts.len(), 2);
-                    if let HirStmtKind::Let { name, mutable, .. } = &stmts[0].kind {
+                    if let Hirast::StmtKind::Let { name, mutable, .. } = &stmts[0].kind {
                         assert!(name.contains("_idx"));
                         assert!(*mutable); // Index is mutable
                     } else {
@@ -687,17 +1090,17 @@ mod tests {
                     // Should have: let __arr = arr; let __len = __arr.len(); let __idx = 0; while __idx < __len { ... }
                     assert_eq!(stmts.len(), 4);
                     // First: let __arr = arr
-                    if let HirStmtKind::Let { name, mutable, .. } = &stmts[0].kind {
+                    if let Hirast::StmtKind::Let { name, mutable, .. } = &stmts[0].kind {
                         assert!(name.contains("_arr"));
                         assert!(!*mutable);
                     }
                     // Second: let __len = __arr.len()
-                    if let HirStmtKind::Let { name, mutable, .. } = &stmts[1].kind {
+                    if let Hirast::StmtKind::Let { name, mutable, .. } = &stmts[1].kind {
                         assert!(name.contains("_len"));
                         assert!(!*mutable);
                     }
                     // Third: let __idx = 0
-                    if let HirStmtKind::Let { name, mutable, .. } = &stmts[2].kind {
+                    if let Hirast::StmtKind::Let { name, mutable, .. } = &stmts[2].kind {
                         assert!(name.contains("_idx"));
                         assert!(*mutable);
                     }
@@ -735,14 +1138,14 @@ mod tests {
                         assert!(body.len() >= 3);
 
                         // First should be index assignment
-                        if let HirStmtKind::Let { name, .. } = &body[0].kind {
+                        if let Hirast::StmtKind::Let { name, .. } = &body[0].kind {
                             assert_eq!(name, "i");
                         } else {
                             panic!("Expected let statement for index");
                         }
 
                         // Second should be element extraction
-                        if let HirStmtKind::Let { name, value, .. } = &body[1].kind {
+                        if let Hirast::StmtKind::Let { name, value, .. } = &body[1].kind {
                             assert_eq!(name, "x");
                             assert!(matches!(value.kind, HirExprKind::Index { .. }));
                         } else {

@@ -108,6 +108,13 @@ impl ModuleLoader {
         self.project_root = Some(root);
     }
 
+    /// Set the starting file_id for imported modules. The main-file
+    /// registration may reserve ids (0 = implicit prelude, 1 = the
+    /// user's main file), so imports continue from there.
+    pub fn set_next_file_id(&mut self, next: u32) {
+        self.next_file_id = next;
+    }
+
     /// Set the starting global span base: the main file's length.
     /// Imported module spans then continue past the main file's span
     /// space (see `Lexer::new_with_span_offset`).

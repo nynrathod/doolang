@@ -173,6 +173,18 @@ impl<'ctx> InstructionHandler<'ctx> for PrintHandler {
                     ctx.builder
                         .build_call(print_fn, &[s.into()], &format!("print_{}", i))
                         .ok()?;
+                    // Non-Str values printed through a runtime conversion
+                    // (doo_int_to_str & friends) own a heap buffer — free
+                    // it right after printing. Str values point at caller
+                    // or rodata memory and are NOT freed here.
+                    if !matches!(
+                        ctx.get_type_kind(*ty),
+                        Some(doo_core::types::TypeKind::Str)
+                    ) {
+                        let free_fn =
+                            call_ffi::declare_ffi_function(ctx, ffi_names::DOO_STR_FREE, 1);
+                        let _ = ctx.builder.build_call(free_fn, &[s.into()], "print_free");
+                    }
                     if *separator && i + 1 < values.len() {
                         let space = ctx.const_string(" ");
                         let print_fn =

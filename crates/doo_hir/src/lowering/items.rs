@@ -181,6 +181,7 @@ impl Lower {
         // Clear variable types for new function scope
         self.var_types.clear();
         self.begin_function_scope(&f.params.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
+        self.register_param_muts(&f.params, &f.param_muts);
 
         // Register type parameters as placeholders in the registry
         for tp in &f.type_params {

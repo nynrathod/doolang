@@ -41,6 +41,17 @@ pub struct DropInserter<'a> {
     current_idx: usize,
     ownership_results: Option<&'a OwnershipResults>,
     registry: &'a TypeRegistry,
+    /// Str bindings whose initializer materialized an OWNED heap
+    /// string (concat/interpolation, a Str-returning call — the
+    /// owned-return contract). These free through an explicit
+    /// Mem.Free (binding-level Str drops stay no-op for static
+    /// literals, whose bytes are rodata).
+    heap_str_bindings: FxHashSet<String>,
+    /// Bindings declared inside nested statement bodies (loop bodies,
+    /// if arms) — released at their body's end (pass 5), never by
+    /// the flat top-level drop machinery (which would leak every
+    /// iteration but the last and drop a stale binding later).
+    body_locals: FxHashSet<String>,
 }
 
 impl<'a> DropInserter<'a> {
@@ -53,6 +64,8 @@ impl<'a> DropInserter<'a> {
             current_idx: 0,
             ownership_results: None,
             registry,
+            heap_str_bindings: FxHashSet::default(),
+            body_locals: FxHashSet::default(),
         }
     }
 
@@ -68,6 +81,8 @@ impl<'a> DropInserter<'a> {
             current_idx: 0,
             ownership_results: Some(ownership_results),
             registry,
+            heap_str_bindings: FxHashSet::default(),
+            body_locals: FxHashSet::default(),
         }
     }
 
@@ -88,7 +103,20 @@ impl<'a> DropInserter<'a> {
         self.needs_drop.clear();
         self.declaration_order.clear();
         self.current_idx = 0;
+        self.heap_str_bindings.clear();
+        self.body_locals.clear();
+        self.collect_heap_str_bindings(&func.body);
+        self.collect_body_locals(&mut func.body.clone());
 
+        // NOTE: parameters are deliberately NOT registered for drops.
+        // Doo's call ABI passes struct-likes as pointers to the
+        // CALLER's slot (a borrow): a param arriving from a caller
+        // variable must not be dropped here (the caller owns it),
+        // and drop-method `self` params would recurse. Owned
+        // expression arguments that a callee DISCARDS are a
+        // caller-side temp problem — handled where std discards
+        // values via Ptr.DropValue (the getOrSet default); a general
+        // taking-ownership param annotation is future language work.
         // Pass 1: Find all variables and their last uses
         self.find_last_uses(&func.body);
 
@@ -101,7 +129,11 @@ impl<'a> DropInserter<'a> {
         let never_used: Vec<String> = self
             .declaration_order
             .iter()
-            .filter(|name| self.needs_drop.contains(*name) && !self.last_use.contains_key(*name))
+            .filter(|name| {
+                self.needs_drop.contains(*name)
+                    && !self.last_use.contains_key(*name)
+                    && !self.body_locals.contains(*name)
+            })
             .cloned()
             .collect();
         let mut all_dropped = dropped_vars;
@@ -112,11 +144,224 @@ impl<'a> DropInserter<'a> {
 
         // Pass 3: Insert cleanup drops before early returns in nested blocks
         // This fixes Leak 3 (early return skipping drops scheduled later)
-        Self::insert_early_return_drops(&mut func.body, &all_dropped);
+        Self::insert_early_return_drops(&mut func.body, &all_dropped, &self.heap_str_bindings);
 
         // Pass 4: Scope-end drops for never-used locals (MMM Part IV:
         // reverse declaration order, like Rust's scope exit).
         self.insert_scope_end_drops(&mut func.body, &never_used);
+
+        // Pass 5: IN-BODY bindings drop at their body's end — every
+        // loop iteration and each if-arm execution (Rust's block
+        // scoping). Historically a body-local leaked all but the last
+        // iteration's value and dropped the stale binding at function
+        // exit — the loop-body drop defect. `$own*` temps are
+        // excluded (compiler-managed).
+        self.insert_body_scope_drops(&mut func.body);
+    }
+
+    /// Collect bindings declared inside nested statement bodies —
+    /// loop bodies and if arms, INCLUDING the desugared for-loops
+    /// (Expr(Block) wrapping a While). Compiler-managed hoist blocks
+    /// (containing `$own*` lets) are excluded: their temps release
+    /// explicitly and the wrapped statement's bindings belong to the
+    /// outer scope (MIR locals are function-flat).
+    fn collect_body_locals(&mut self, stmts: &[HirStmt]) {
+        for stmt in stmts {
+            match &stmt.kind {
+                HirStmtKind::While { body, .. } => {
+                    self.collect_from_body(body);
+                }
+                HirStmtKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.collect_from_body(then_block);
+                    if let Some(e) = else_block {
+                        self.collect_from_body(e);
+                    }
+                }
+                HirStmtKind::Expr(e) => self.collect_body_locals_expr(e),
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_body_locals_expr(&mut self, expr: &HirExpr) {
+        // Desugared for-loops: Expr(Block{let __i, while{...}}).
+        // Hoist wrappers contain __own lets and are skipped.
+        if let HirExprKind::Block { stmts, .. } = &expr.kind {
+            let is_hoist = stmts.iter().any(|s| {
+                matches!(&s.kind, HirStmtKind::Let { name, .. } if name.starts_with("$own"))
+            });
+            if is_hoist {
+                return;
+            }
+            for s in stmts {
+                match &s.kind {
+                    HirStmtKind::While { body, .. } => self.collect_from_body(body),
+                    HirStmtKind::If {
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        self.collect_from_body(then_block);
+                        if let Some(e) = else_block {
+                            self.collect_from_body(e);
+                        }
+                    }
+                    HirStmtKind::Expr(e2) => self.collect_body_locals_expr(e2),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn collect_from_body(&mut self, body: &[HirStmt]) {
+        for s in body {
+            if let HirStmtKind::Let { name, .. } = &s.kind {
+                if !name.starts_with("$own") {
+                    self.body_locals.insert(name.clone());
+                }
+            }
+        }
+        self.collect_body_locals(body);
+    }
+
+    /// Insert drops for bindings DECLARED inside nested statement
+    /// bodies at the END of that body — every loop iteration and each
+    /// if-arm execution releases its own values (Rust's block
+    /// scoping). Same shapes as collect_body_locals.
+    fn insert_body_scope_drops(&self, stmts: &mut [HirStmt]) {
+        for stmt in stmts.iter_mut() {
+            match &mut stmt.kind {
+                HirStmtKind::While { body, .. } => {
+                    self.drop_body_locals(body);
+                    self.insert_body_scope_drops(body);
+                }
+                HirStmtKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.drop_body_locals(then_block);
+                    self.insert_body_scope_drops(then_block);
+                    if let Some(e) = else_block {
+                        self.drop_body_locals(e);
+                        self.insert_body_scope_drops(e);
+                    }
+                }
+                HirStmtKind::Expr(e) => self.insert_body_scope_drops_expr(e),
+                // A block-valued `let` (`let x = { ...; v }`) can hold
+                // nested `$own` temporaries (print conversion buffers):
+                // they release at the inner block's end, before the
+                // binding itself ever drops.
+                HirStmtKind::Let { value, .. } => {
+                    if matches!(&value.kind, HirExprKind::Block { .. }) {
+                        let mut v = std::mem::replace(
+                            value,
+                            HirExpr::new(
+                                HirExprKind::Const(doo_hir::types::ConstValue::Nil),
+                                value.span,
+                            ),
+                        );
+                        self.insert_body_scope_drops_expr(&mut v);
+                        *value = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn insert_body_scope_drops_expr(&self, expr: &mut HirExpr) {
+        if let HirExprKind::Block { stmts, .. } = &mut expr.kind {
+            let is_hoist = stmts.iter().any(|s| {
+                matches!(&s.kind, HirStmtKind::Let { name, .. } if name.starts_with("$own"))
+            });
+            if is_hoist {
+                // A hoist wrapper: the `$own*` temporaries release at
+                // the block's end (the statement's end — Rust's
+                // temporary lifetime); the wrapped main statement's
+                // bindings belong to the outer scope (MIR locals are
+                // function-flat) and are NOT dropped here.
+                // Inner temporaries created by the wrapped statement
+                // (e.g. print conversion buffers) die first — release
+                // them before the hoisted argument temps.
+                for s in stmts.iter_mut() {
+                    if let HirStmtKind::Expr(e) = &mut s.kind {
+                        self.insert_body_scope_drops_expr(e);
+                    }
+                }
+                self.drop_hoist_temps(stmts);
+                return;
+            }
+            for s in stmts.iter_mut() {
+                match &mut s.kind {
+                    HirStmtKind::While { body, .. } => {
+                        self.drop_body_locals(body);
+                        self.insert_body_scope_drops(body);
+                    }
+                    HirStmtKind::If {
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        self.drop_body_locals(then_block);
+                        self.insert_body_scope_drops(then_block);
+                        if let Some(e) = else_block {
+                            self.drop_body_locals(e);
+                            self.insert_body_scope_drops(e);
+                        }
+                    }
+                    HirStmtKind::Expr(e2) => self.insert_body_scope_drops_expr(e2),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Release the `$own*` hoist temporaries at the end of their
+    /// hoist block (statement end — Rust's temporary lifetime),
+    /// newest first. The block runs to its end unless the main
+    /// statement returns early (the documented v1 gap).
+    fn drop_hoist_temps(&self, stmts: &mut Vec<HirStmt>) {
+        let mut temps: Vec<String> = Vec::new();
+        for s in stmts.iter() {
+            if let HirStmtKind::Let { name, .. } = &s.kind {
+                if name.starts_with("$own") {
+                    temps.push(name.clone());
+                }
+            }
+        }
+        if std::env::var("DOO_DEBUG_TEMPS").is_ok() && !temps.is_empty() {
+            eprintln!("[hoist-drop] releasing {} temps", temps.len());
+        }
+        for name in temps.iter().rev() {
+            let drop_stmt = self.drop_stmt_for(name);
+            stmts.push(drop_stmt);
+        }
+    }
+
+    /// Append drops for the `let` bindings declared directly in this
+    /// body (reverse declaration order, like scope exit), skipping
+    /// compiler-managed `$own*` temps.
+    fn drop_body_locals(&self, body: &mut Vec<HirStmt>) {
+        let mut to_drop: Vec<String> = Vec::new();
+        for s in body.iter() {
+            if let HirStmtKind::Let { name, .. } = &s.kind {
+                if name.starts_with("$own") {
+                    continue;
+                }
+                if self.needs_drop.contains(name) {
+                    to_drop.push(name.clone());
+                }
+            }
+        }
+        for name in to_drop.iter().rev() {
+            let drop_stmt = self.drop_stmt_for(name);
+            body.push(drop_stmt);
+        }
     }
 
     /// Append scope-end drops for locals that were never used. A
@@ -132,7 +377,7 @@ impl<'a> DropInserter<'a> {
             _ => stmts.len(),
         };
         for (off, name) in never_used.iter().rev().enumerate() {
-            let drop_stmt = HirStmt::new(HirStmtKind::Drop { name: name.clone() }, Span::dummy());
+            let drop_stmt = self.drop_stmt_for(name);
             stmts.insert(pos + off, drop_stmt);
         }
     }
@@ -166,7 +411,13 @@ impl<'a> DropInserter<'a> {
                 let ty_needs_drop = type_id
                     .map(|t| needs_drop(t, self.registry))
                     .unwrap_or(true);
-                if ty_needs_drop && !is_borrow {
+                // `$own*` hoist temps are compiler-managed: the
+                // lowerer releases them explicitly right after their
+                // single use (Mem.Free for heap strings, Ptr.DropValue
+                // for owning kinds) — the generic machinery would
+                // double-release.
+                let is_managed_temp = name.starts_with("$own");
+                if ty_needs_drop && !is_borrow && !is_managed_temp {
                     self.needs_drop.insert(name.clone());
                 }
                 self.declaration_order.push(name.clone());
@@ -796,6 +1047,12 @@ impl<'a> DropInserter<'a> {
             if !self.needs_drop.contains(name) {
                 continue;
             }
+            // Body-declared bindings release at their body's end
+            // (pass 5) — the flat top-level index would land the drop
+            // outside the loop (the loop-body drop defect).
+            if self.body_locals.contains(name) {
+                continue;
+            }
 
             // CRITICAL: Don't drop variables whose last use was a Move
             // When a variable is moved, ownership is transferred - no drop needed
@@ -818,11 +1075,156 @@ impl<'a> DropInserter<'a> {
         drops
     }
 
+    /// The statement that releases `name`: a normal Drop for every
+    /// type, EXCEPT heap-Str bindings — those free explicitly (their
+    /// generic Drop is a no-op by the static/borrowed string rule).
+    fn drop_stmt_for(&self, name: &str) -> HirStmt {
+        if self.heap_str_bindings.contains(name) {
+            return HirStmt::new(
+                HirStmtKind::Expr(HirExpr::new(
+                    HirExprKind::MethodCall {
+                        receiver: Box::new(HirExpr::new(
+                            HirExprKind::Local {
+                                name: "Mem".to_string(),
+                            },
+                            Span::dummy(),
+                        )),
+                        method: "Free".to_string(),
+                        args: vec![HirExpr::new(
+                            HirExprKind::Local {
+                                name: name.to_string(),
+                            },
+                            Span::dummy(),
+                        )],
+                    },
+                    Span::dummy(),
+                )),
+                Span::dummy(),
+            );
+        }
+        HirStmt::new(HirStmtKind::Drop { name: name.to_string() }, Span::dummy())
+    }
+
+    /// Collect bindings initialized with OWNED heap strings: concat/
+    /// interpolation results and Str-returning calls (the owned-return
+    /// contract). Literals stay static; identifiers propagate their
+    /// source's provenance (moves transfer ownership).
+    fn collect_heap_str_bindings(&mut self, stmts: &[HirStmt]) {
+        for stmt in stmts {
+            if let HirStmtKind::Let { name, value, type_id, .. } = &stmt.kind {
+                let ty_str = type_id
+                    .or(value.type_id)
+                    .and_then(|t| self.registry.get(t))
+                    .map(|i| matches!(i.kind, TypeKind::Str));
+                if ty_str == Some(true) {
+                    if self.hir_str_expr_is_heap(value, &mut FxHashSet::default()) {
+                        self.heap_str_bindings.insert(name.clone());
+                    }
+                }
+                // Nested statements (the hoist blocks, if/while bodies)
+                // hold more lets.
+                self.collect_heap_str_bindings_in_expr(value);
+            }
+            // If / While / Block bodies recurse.
+            match &stmt.kind {
+                HirStmtKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.collect_heap_str_bindings(then_block);
+                    if let Some(e) = else_block {
+                        self.collect_heap_str_bindings(e);
+                    }
+                }
+                HirStmtKind::While { body, .. } => self.collect_heap_str_bindings(body),
+                HirStmtKind::Expr(e) => self.collect_heap_str_bindings_in_expr(e),
+                _ => {}
+            }
+        }
+    }
+
+    /// Recurse into expression blocks (`HirExprKind::Block`) for
+    /// nested let statements (the hoist wrapper produces these).
+    fn collect_heap_str_bindings_in_expr(&mut self, expr: &HirExpr) {
+        if let HirExprKind::Block { stmts, .. } = &expr.kind {
+            self.collect_heap_str_bindings(stmts);
+        }
+    }
+
+    /// HIR-level Str provenance: does this expression materialize an
+    /// owned heap string?
+    fn hir_str_expr_is_heap(&self, expr: &HirExpr, visited: &mut FxHashSet<String>) -> bool {
+        match &expr.kind {
+            HirExprKind::Const(doo_hir::types::ConstValue::Str(_)) => false,
+            HirExprKind::BinOp { op, .. }
+                if matches!(op, doo_hir::types::HirBinOp::Add) =>
+            {
+                true
+            }
+            // `a ?? b`: the result is either the payload or the
+            // fallback. Both are heap-ified at lowering when Str-typed
+            // (Some(static) payloads and static fallbacks get a + ""
+            // owned clone), so the coalesce result is uniformly heap
+            // exactly when the fallback is.
+            HirExprKind::BinOp {
+                op,
+                rhs,
+                ..
+            } if matches!(op, doo_hir::types::HirBinOp::NullCoalesce) => {
+                self.hir_str_expr_is_heap(rhs, visited)
+            }
+            HirExprKind::Call { .. } | HirExprKind::MethodCall { .. } => true,
+            // A cast TO Str from a word-like primitive runs a runtime
+            // conversion (doo_int_to_str & friends) whose result is a
+            // fresh heap buffer. A same-type Str cast is a no-op, and
+            // pointer-represented sources (structs, collections,
+            // optionals) format as a rodata type-name constant — both
+            // stay static.
+            HirExprKind::Cast { value, to_type } => {
+                let str_ty = doo_core::types::builtin::STR;
+                if *to_type != str_ty {
+                    return false;
+                }
+                match value.type_id.and_then(|t| self.registry.get(t)) {
+                    Some(info) => matches!(
+                        info.kind,
+                        TypeKind::Int
+                            | TypeKind::Int8
+                            | TypeKind::Int16
+                            | TypeKind::Int32
+                            | TypeKind::Int64
+                            | TypeKind::UInt8
+                            | TypeKind::UInt16
+                            | TypeKind::UInt32
+                            | TypeKind::UInt64
+                            | TypeKind::UInt
+                            | TypeKind::Float32
+                            | TypeKind::Float64
+                            | TypeKind::Bool
+                            | TypeKind::Char
+                    ),
+                    None => false,
+                }
+            }
+            HirExprKind::Local { name } => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                // Identifier: the binding's own provenance, resolved
+                // from the collected set (declarations precede uses in
+                // a function body for this purpose).
+                self.heap_str_bindings.contains(name)
+            }
+            _ => false,
+        }
+    }
+
     /// Apply drop insertions to statement list.
     fn apply_drops(&self, stmts: &mut Vec<HirStmt>, drops: Vec<(usize, String)>) {
         for (idx, name) in drops {
             if idx <= stmts.len() {
-                let drop_stmt = HirStmt::new(HirStmtKind::Drop { name }, Span::dummy());
+                let drop_stmt = self.drop_stmt_for(&name);
                 stmts.insert(idx, drop_stmt);
             }
         }
@@ -842,7 +1244,11 @@ impl<'a> DropInserter<'a> {
     /// This pass scans the entire statement tree and inserts drops for all
     /// `dropped_vars` before each Return statement, skipping variables that
     /// appear in the return expression or have already been dropped on this path.
-    fn insert_early_return_drops(stmts: &mut Vec<HirStmt>, dropped_vars: &FxHashSet<String>) {
+    fn insert_early_return_drops(
+        stmts: &mut Vec<HirStmt>,
+        dropped_vars: &FxHashSet<String>,
+        heap_str: &FxHashSet<String>,
+    ) {
         // Collect which variables have already been dropped at the top level
         // (from the Pass 2 `apply_drops`). We only need to insert extra drops
         // for returns that appear INSIDE nested blocks (if/while), because
@@ -874,9 +1280,9 @@ impl<'a> DropInserter<'a> {
                         ..
                     } = &mut stmts[i].kind
                     {
-                        Self::insert_drops_before_returns_recursive(then_block, &still_alive);
+                        Self::insert_drops_before_returns_recursive(then_block, &still_alive, heap_str);
                         if let Some(else_stmts) = else_block {
-                            Self::insert_drops_before_returns_recursive(else_stmts, &still_alive);
+                            Self::insert_drops_before_returns_recursive(else_stmts, &still_alive, heap_str);
                         }
                     }
                     i += 1;
@@ -888,7 +1294,7 @@ impl<'a> DropInserter<'a> {
                         .collect();
 
                     if let HirStmtKind::While { body, .. } = &mut stmts[i].kind {
-                        Self::insert_drops_before_returns_recursive(body, &still_alive);
+                        Self::insert_drops_before_returns_recursive(body, &still_alive, heap_str);
                     }
                     i += 1;
                 }
@@ -903,6 +1309,7 @@ impl<'a> DropInserter<'a> {
     fn insert_drops_before_returns_recursive(
         stmts: &mut Vec<HirStmt>,
         live_vars: &FxHashSet<String>,
+        heap_str: &FxHashSet<String>,
     ) {
         let mut i = 0;
         while i < stmts.len() {
@@ -918,10 +1325,34 @@ impl<'a> DropInserter<'a> {
                     let mut drop_count = 0;
                     for name in live_vars {
                         if !returned_names.contains(name) {
-                            let drop_stmt = HirStmt::new(
-                                HirStmtKind::Drop { name: name.clone() },
-                                Span::dummy(),
-                            );
+                            let drop_stmt = if heap_str.contains(name) {
+                                HirStmt::new(
+                                    HirStmtKind::Expr(HirExpr::new(
+                                        HirExprKind::MethodCall {
+                                            receiver: Box::new(HirExpr::new(
+                                                HirExprKind::Local {
+                                                    name: "Mem".to_string(),
+                                                },
+                                                Span::dummy(),
+                                            )),
+                                            method: "Free".to_string(),
+                                            args: vec![HirExpr::new(
+                                                HirExprKind::Local {
+                                                    name: name.clone(),
+                                                },
+                                                Span::dummy(),
+                                            )],
+                                        },
+                                        Span::dummy(),
+                                    )),
+                                    Span::dummy(),
+                                )
+                            } else {
+                                HirStmt::new(
+                                    HirStmtKind::Drop { name: name.clone() },
+                                    Span::dummy(),
+                                )
+                            };
                             stmts.insert(i + drop_count, drop_stmt);
                             drop_count += 1;
                         }
@@ -940,16 +1371,16 @@ impl<'a> DropInserter<'a> {
                         ..
                     } = &mut stmts[i].kind
                     {
-                        Self::insert_drops_before_returns_recursive(then_block, live_vars);
+                        Self::insert_drops_before_returns_recursive(then_block, live_vars, heap_str);
                         if let Some(else_stmts) = else_block {
-                            Self::insert_drops_before_returns_recursive(else_stmts, live_vars);
+                            Self::insert_drops_before_returns_recursive(else_stmts, live_vars, heap_str);
                         }
                     }
                     i += 1;
                 }
                 HirStmtKind::While { .. } => {
                     if let HirStmtKind::While { body, .. } = &mut stmts[i].kind {
-                        Self::insert_drops_before_returns_recursive(body, live_vars);
+                        Self::insert_drops_before_returns_recursive(body, live_vars, heap_str);
                     }
                     i += 1;
                 }
@@ -1079,6 +1510,8 @@ impl<'a> ThirDropInserter<'a> {
         self.needs_drop_set.clear();
         self.current_idx = 0;
 
+        // (Parameters are not drop-registered: the call ABI borrows
+        // caller slots; see the note in the HIR inserter.)
         // Pass 1: Find last uses and declaration order
         for stmt in &func.body {
             self.scan_stmt(stmt);

@@ -666,6 +666,13 @@ impl<'a> MirBuilder<'a> {
         };
         func.error_type = hir.error_type;
         func.is_async = hir.is_async;
+        // @inline — a general capability: force inlining at every
+        // call site (std's table methods use it so probe loops inline
+        // into callers, matching hashbrown's #[inline] core).
+        func.is_inline = hir
+            .decorators
+            .iter()
+            .any(|d| d.name == "inline");
 
         // Set FFI linkage info if this is an FFI function
         if let Some(ffi_info) = self

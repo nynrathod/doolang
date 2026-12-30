@@ -856,6 +856,13 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
                     }
                     _ => false,
                 };
+                // The payload-wrapping constructors consume their arg.
+                let consuming_call = match &func.kind {
+                    ThirExprKind::Var(fname) => {
+                        matches!(fname.as_str(), "__Some" | "__Ok" | "__Err")
+                    }
+                    _ => false,
+                };
                 for (i, a) in args.iter().enumerate() {
                     if i == 0 && receiver_is_arg {
                         if let ThirExprKind::Var(name) = &a.kind {
@@ -865,7 +872,7 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
                             }
                         }
                     }
-                    self.analyze_expr(a, false);
+                    self.analyze_arg(a, consuming_call);
                 }
             }
             ThirExprKind::MethodCall { receiver, args, .. } => {
@@ -878,7 +885,7 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
                     self.analyze_expr(receiver, false);
                 }
                 for a in args {
-                    self.analyze_expr(a, false);
+                    self.analyze_arg(a, false);
                 }
             }
             ThirExprKind::FieldAccess { object, .. } => {
@@ -995,6 +1002,32 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
     /// caller keeps ownership so its drop glue runs), with the same
     /// Copy and use-after-move checks `decide_use` applies — a moved
     /// receiver is still an error.
+    /// A by-value CALL ARGUMENT. Doo's call ABI borrows: params travel
+    /// as pointers to CALLER slots, ordinary callees never drop them,
+    /// and clone-on-store handles any ownership a collection keeps.
+    /// An arg at its last use must therefore stay a BORROW — the
+    /// liveness fallback (last use moves) suppressed the caller's drop
+    /// and the value leaked (the `a.union(b)` set-arg defect).
+    ///
+    /// EXCEPTION — the payload-wrapping constructors (`Some`/`Ok`/
+    /// `Err`): they MOVE their argument into the returned value; a
+    /// borrow decision would also drop the payload at the binding's
+    /// last use — a double free (`let val = Ptr.Take(...);
+    /// return Some(val)` inside remove()).
+    fn analyze_arg(&mut self, arg: &ThirExpr, consuming: bool) {
+        if consuming {
+            self.analyze_expr(arg, true);
+            return;
+        }
+        if let ThirExprKind::Var(name) = &arg.kind {
+            if !self.non_movable.contains(name) {
+                self.results.record(name, arg.span, OwnershipDecision::Borrow);
+                return;
+            }
+        }
+        self.analyze_expr(arg, false);
+    }
+
     fn receiver_use(&mut self, name: &str, use_span: Span) {
         // Copy receivers: bitwise copy, source stays valid.
         let ty = self.results.var_type(name);

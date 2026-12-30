@@ -272,6 +272,10 @@ impl Lower {
                 let value = self.resolve_type_expr(v, registry);
                 registry.register_map(key, value)
             }
+            doo_frontend::ast::TypeExprKind::Set(inner) => {
+                let elem = self.resolve_type_expr(inner, registry);
+                registry.register_set(elem)
+            }
             doo_frontend::ast::TypeExprKind::Tuple(parts) => {
                 let elements = parts
                     .iter()

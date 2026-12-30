@@ -10,7 +10,7 @@ use doo_core::{
     infer::{infer_binop_result_type, infer_unaryop_result_type, BinOpKind},
     types::{builtin, TypeId, TypeKind, TypeRegistry},
 };
-use doo_frontend::ast::{Expr, ExprKind};
+use doo_frontend::ast::{BinaryOp, Expr, ExprKind};
 
 impl Lower {
     pub(crate) fn lower_expr(&mut self, expr: &Expr) -> HirExpr {
@@ -79,6 +79,74 @@ impl Lower {
                     .map(|(k, v)| (self.lower_expr(k), self.lower_expr(v)))
                     .collect(),
             ),
+
+            // Set literal (untyped pass): the same std construction
+            // desugar as the typed pass, without type annotations.
+            ExprKind::SetLit(elements) => {
+                let span = expr.span;
+                let mut seq: u32 = 0;
+                let synth = |seq: &mut u32| {
+                    let start = span.start.saturating_add(*seq);
+                    *seq += 1;
+                    doo_core::Span {
+                        start,
+                        end: start.saturating_add(1),
+                    }
+                };
+                self.set_literal_counter += 1;
+                let set_name = format!("__set{}", self.set_literal_counter);
+                let new_span = synth(&mut seq);
+                let new_call = HirExpr::new(
+                    HirExprKind::MethodCall {
+                        receiver: Box::new(HirExpr::new(
+                            HirExprKind::Local {
+                                name: "Set".to_string(),
+                            },
+                            new_span,
+                        )),
+                        method: "new".to_string(),
+                        args: Vec::new(),
+                    },
+                    new_span,
+                );
+                let let_span = synth(&mut seq);
+                let mut stmts = vec![HirStmt::new(
+                    HirStmtKind::Let {
+                        name: set_name.clone(),
+                        type_id: None,
+                        value: new_call,
+                        mutable: true,
+                        ownership: crate::Ownership::Owned,
+                    },
+                    let_span,
+                )];
+                for el in elements {
+                    let add_span = synth(&mut seq);
+                    let lowered = self.lower_expr(el);
+                    stmts.push(HirStmt::new(
+                        HirStmtKind::Expr(HirExpr::new(
+                            HirExprKind::MethodCall {
+                                receiver: Box::new(HirExpr::new(
+                                    HirExprKind::Local {
+                                        name: set_name.clone(),
+                                    },
+                                    add_span,
+                                )),
+                                method: "add".to_string(),
+                                args: vec![lowered],
+                            },
+                            add_span,
+                        )),
+                        add_span,
+                    ));
+                }
+                let tail_span = synth(&mut seq);
+                let tail = HirExpr::new(HirExprKind::Local { name: set_name }, tail_span);
+                HirExprKind::Block {
+                    stmts,
+                    expr: Some(Box::new(tail)),
+                }
+            }
 
             ExprKind::TupleLit(elements) => {
                 HirExprKind::Tuple(elements.iter().map(|e| self.lower_expr(e)).collect())
@@ -338,11 +406,87 @@ impl Lower {
                 kind
             }
 
-            ExprKind::Binary { left, op, right } => HirExprKind::BinOp {
-                op: self.lower_binop(*op),
-                lhs: Box::new(self.lower_expr_typed(left, registry)),
-                rhs: Box::new(self.lower_expr_typed(right, registry)),
-            },
+            ExprKind::Binary { left, op, right } => {
+                // `??` requires an Optional/Result on the left; a
+                // plain value is a type error (and would otherwise
+                // fall into codegen's tagged-pair reader on garbage).
+                if matches!(op, BinaryOp::NullCoalesce) {
+                    let lhs_hir = self.lower_expr_typed(left, registry);
+                    if let Some(lt) = lhs_hir.type_id {
+                        if let Some(info) = registry.get(lt) {
+                            let optional = matches!(
+                                info.kind,
+                                TypeKind::Optional { .. } | TypeKind::Result { .. }
+                            );
+                            let unresolved = matches!(
+                                info.kind,
+                                TypeKind::Any | TypeKind::TypeParam { .. }
+                            );
+                            if !optional && !unresolved {
+                                self.emit_error(
+                                    format!(
+                                        "`??` needs an Optional or Result on the left, found `{}`",
+                                        registry.display_name(lt)
+                                    ),
+                                    expr.span,
+                                );
+                                return HirExpr::new(
+                                    HirExprKind::Const(ConstValue::Nil),
+                                    expr.span,
+                                );
+                            }
+                        }
+                    }
+                    let mut rhs_hir = self.lower_expr_typed(right, registry);
+                    // Uniform fallback provenance: the ?? result is
+                    // either the payload or this fallback. Heap-ify a
+                    // static Str fallback so the result is UNIFORMLY
+                    // heap — freed exactly once wherever it is bound
+                    // (a static fallback result would never be freed,
+                    // a mixed result cannot be classified at all).
+                    if rhs_hir.type_id == Some(builtin::STR)
+                        && !self.str_expr_is_heap(right)
+                    {
+                        rhs_hir = HirExpr::with_type(
+                            HirExprKind::BinOp {
+                                op: HirBinOp::Add,
+                                lhs: Box::new(rhs_hir),
+                                rhs: Box::new(HirExpr::with_type(
+                                    HirExprKind::Const(ConstValue::Str(String::new())),
+                                    builtin::STR,
+                                    expr.span,
+                                )),
+                            },
+                            builtin::STR,
+                            expr.span,
+                        );
+                    };
+                    // Type the node as the UNWRAPPED payload so the
+                    // ownership analysis (Str provenance) and codegen
+                    // see through the optional.
+                    let payload_ty = lhs_hir
+                        .type_id
+                        .map(|t| unwrap_optional_type(registry, t))
+                        .or(rhs_hir.type_id);
+                    let mut out = HirExpr::new(
+                        HirExprKind::BinOp {
+                            op: self.lower_binop(*op),
+                            lhs: Box::new(lhs_hir),
+                            rhs: Box::new(rhs_hir),
+                        },
+                        expr.span,
+                    );
+                    if let Some(t) = payload_ty {
+                        out.type_id = Some(t);
+                    };
+                    return out;
+                }
+                HirExprKind::BinOp {
+                    op: self.lower_binop(*op),
+                    lhs: Box::new(self.lower_expr_typed(left, registry)),
+                    rhs: Box::new(self.lower_expr_typed(right, registry)),
+                }
+            }
 
             ExprKind::Unary { op, expr: inner } => HirExprKind::UnaryOp {
                 op: self.lower_unaryop(*op),
@@ -356,6 +500,31 @@ impl Lower {
                 // the payload is never the nil test (Some(0) is Some).
                 if let ExprKind::Ident(fname) = &func.kind {
                     if fname == "Some" && args.len() == 1 {
+                        let mut payload = self.lower_expr_typed(&args[0], registry);
+                        // Uniform payload provenance: a static Str
+                        // literal payload would surface from a winning
+                        // `??` as an unowned rodata pointer whose
+                        // binding-level drop frees rodata. Heap-ify
+                        // static payloads (concat with "" — one owned
+                        // clone) so EVERY Optional<Str> payload is
+                        // heap, and the ?? result is uniformly freed.
+                        if payload.type_id == Some(builtin::STR)
+                            && !self.str_expr_is_heap(&args[0])
+                        {
+                            payload = HirExpr::with_type(
+                                HirExprKind::BinOp {
+                                    op: HirBinOp::Add,
+                                    lhs: Box::new(payload),
+                                    rhs: Box::new(HirExpr::with_type(
+                                        HirExprKind::Const(ConstValue::Str(String::new())),
+                                        builtin::STR,
+                                        expr.span,
+                                    )),
+                                },
+                                builtin::STR,
+                                expr.span,
+                            );
+                        };
                         return HirExpr::new(
                             HirExprKind::Call {
                                 func: Box::new(HirExpr::new(
@@ -364,7 +533,7 @@ impl Lower {
                                     },
                                     expr.span,
                                 )),
-                                args: vec![self.lower_expr_typed(&args[0], registry)],
+                                args: vec![payload],
                             },
                             expr.span,
                         );
@@ -383,14 +552,102 @@ impl Lower {
                 object,
                 method,
                 args,
-            } => HirExprKind::MethodCall {
-                receiver: Box::new(self.lower_expr_typed(object, registry)),
-                method: method.clone(),
-                args: args
-                    .iter()
-                    .map(|a| self.lower_expr_typed(a, registry))
-                    .collect(),
-            },
+            } => {
+                // The mutation rule (audit §10, general for all
+                // types): calling a `mut self` method through an
+                // immutable binding would write through the borrow
+                // pointer into the caller's value — reject it.
+                if let ExprKind::Ident(recv_name) = &object.kind {
+                    let hir_name = self.resolve_name(recv_name);
+                    let binding_mut =
+                        self.binding_muts.get(&hir_name).copied().unwrap_or(false);
+                    // A for-in loop borrows its iterable read-only —
+                    // the body may not mutate through the binding.
+                    let iterated = self.iterated_bindings.contains(&hir_name);
+                    if iterated {
+                        if let Some(&tid) = self.var_types.get(&hir_name) {
+                            if let Some(info) = registry.get(tid) {
+                                let ty_name = match &info.kind {
+                                    TypeKind::Struct { def } => {
+                                        Some(def.name.resolve().to_string())
+                                    }
+                                    TypeKind::TypeRef { name } => {
+                                        Some(name.resolve().to_string())
+                                    }
+                                    TypeKind::Map { .. } => Some("Map".to_string()),
+                                    TypeKind::Set { .. } => Some("Set".to_string()),
+                                    TypeKind::Array { .. } => {
+                                        Some("Array".to_string())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(ty_name) = ty_name {
+                                    let method_mut = self
+                                        .method_self_mut
+                                        .get(&(ty_name.clone(), method.clone()))
+                                        .copied()
+                                        .unwrap_or(false);
+                                    if method_mut {
+                                        self.emit_error(
+                                            format!(
+                                                "cannot mutate `{}` via `{}.{}` while iterating it — the loop borrows it read-only",
+                                                recv_name, ty_name, method
+                                            ),
+                                            expr.span,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !binding_mut {
+                        // Which type is the receiver? Its method
+                        // decides mutability.
+                        if let Some(&tid) = self.var_types.get(&hir_name) {
+                            if let Some(info) = registry.get(tid) {
+                                let ty_name = match &info.kind {
+                                    TypeKind::Struct { def } => {
+                                        Some(def.name.resolve().to_string())
+                                    }
+                                    TypeKind::TypeRef { name } => {
+                                        Some(name.resolve().to_string())
+                                    }
+                                    TypeKind::Map { .. } => Some("Map".to_string()),
+                                    TypeKind::Set { .. } => Some("Set".to_string()),
+                                    TypeKind::Array { .. } => {
+                                        Some("Array".to_string())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(ty_name) = ty_name {
+                                    let method_mut = self
+                                        .method_self_mut
+                                        .get(&(ty_name.clone(), method.clone()))
+                                        .copied()
+                                        .unwrap_or(false);
+                                    if method_mut {
+                                        self.emit_error(
+                                            format!(
+                                                "cannot call mutating method `{}.{}` on the immutable binding `{}` — declare it with `let mut`",
+                                                ty_name, method, recv_name
+                                            ),
+                                            expr.span,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HirExprKind::MethodCall {
+                    receiver: Box::new(self.lower_expr_typed(object, registry)),
+                    method: method.clone(),
+                    args: args
+                        .iter()
+                        .map(|a| self.lower_expr_typed(a, registry))
+                        .collect(),
+                }
+            }
 
             ExprKind::Field { object, field } => HirExprKind::Field {
                 object: Box::new(self.lower_expr_typed(object, registry)),
@@ -627,6 +884,92 @@ impl Lower {
                     span,
                 );
                 out.type_id = Some(map_type);
+                return out;
+            }
+
+            // Set literal (typed pass): the Rust `vec![]` →
+            // Vec::new + push lowering, applied to sets:
+            //   { let __setN = Set.new(); __setN.add(e1); ...;
+            //     __setN }
+            // Element type inferred as the elements' common type (the
+            // same rule as array literals). The compiler implements
+            // NONE of the set — Set.doo delegates to the Map table.
+            ExprKind::SetLit(elements) => {
+                let lowered: Vec<HirExpr> = elements
+                    .iter()
+                    .map(|e| self.lower_expr_typed(e, registry))
+                    .collect();
+                let elem_type = self.common_array_elem_type(&lowered, registry);
+                let set_type = registry.register_set(elem_type);
+                self.set_literal_counter += 1;
+                let set_name = format!("__set{}", self.set_literal_counter);
+                let span = expr.span;
+                // Synthetic nodes need monotonically increasing spans
+                // (liveness orders uses by span — identical spans would
+                // make every use a last-use move).
+                let mut seq: u32 = 0;
+                let synth = |seq: &mut u32| {
+                    let start = span.start.saturating_add(*seq);
+                    *seq += 1;
+                    doo_core::Span {
+                        start,
+                        end: start.saturating_add(1),
+                    }
+                };
+                let new_span = synth(&mut seq);
+                let new_call = HirExpr::new(
+                    HirExprKind::MethodCall {
+                        receiver: Box::new(HirExpr::new(
+                            HirExprKind::Local {
+                                name: "Set".to_string(),
+                            },
+                            new_span,
+                        )),
+                        method: "new".to_string(),
+                        args: Vec::new(),
+                    },
+                    new_span,
+                );
+                let let_span = synth(&mut seq);
+                let mut stmts = vec![HirStmt::new(
+                    HirStmtKind::Let {
+                        name: set_name.clone(),
+                        type_id: Some(set_type),
+                        value: new_call,
+                        mutable: true,
+                        ownership: crate::Ownership::Owned,
+                    },
+                    let_span,
+                )];
+                for el in lowered {
+                    let add_span = synth(&mut seq);
+                    stmts.push(HirStmt::new(
+                        HirStmtKind::Expr(HirExpr::new(
+                            HirExprKind::MethodCall {
+                                receiver: Box::new(HirExpr::new(
+                                    HirExprKind::Local {
+                                        name: set_name.clone(),
+                                    },
+                                    add_span,
+                                )),
+                                method: "add".to_string(),
+                                args: vec![el],
+                            },
+                            add_span,
+                        )),
+                        add_span,
+                    ));
+                }
+                let tail_span = synth(&mut seq);
+                let tail = HirExpr::new(HirExprKind::Local { name: set_name }, tail_span);
+                let mut out = HirExpr::new(
+                    HirExprKind::Block {
+                        stmts,
+                        expr: Some(Box::new(tail)),
+                    },
+                    span,
+                );
+                out.type_id = Some(set_type);
                 return out;
             }
 
