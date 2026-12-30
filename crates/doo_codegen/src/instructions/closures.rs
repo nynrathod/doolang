@@ -258,7 +258,22 @@ impl<'ctx> InstructionHandler<'ctx> for ClosureHandler {
                         for &p in &sig.params {
                             param_types.push(ctx.get_llvm_type(p).into());
                         }
-                        let ret = ctx.get_llvm_type(sig.return_type);
+                        // Struct returns travel as the AGGREGATE memory
+                        // representation — exactly the convention the
+                        // closure's own definition declares
+                        // (declare_function: is_struct_type_id →
+                        // get_llvm_memory_type). The call site MUST
+                        // mirror it: a `ptr` return against an
+                        // aggregate-returning callee is an ABI mismatch
+                        // (a closure returning an owned struct crashed
+                        // at the call). The returned aggregate is then
+                        // materialized into a slot — the value ABI every
+                        // struct consumer works through.
+                        let ret = if ctx.is_struct_type_id(sig.return_type) {
+                            ctx.get_llvm_memory_type(sig.return_type)
+                        } else {
+                            ctx.get_llvm_type(sig.return_type)
+                        };
                         let fn_type = ret.fn_type(&param_types, false);
 
                         let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> =
@@ -314,6 +329,18 @@ impl<'ctx> InstructionHandler<'ctx> for ClosureHandler {
                     .build_indirect_call(fn_type, fn_ptr_typed, &call_args, "closure_call")
                     .ok()?;
                 let result = call_site.try_as_basic_value().basic()?;
+
+                // An aggregate return (struct-valued closure) is
+                // materialized into a stack slot so it travels as a
+                // slot pointer like every other struct value.
+                let result = if result.is_struct_value() {
+                    let struct_ty = result.into_struct_value().get_type();
+                    let slot = ctx.alloca_in_entry_block(struct_ty, "closure_ret_slot")?;
+                    ctx.builder.build_store(slot, result).ok()?;
+                    slot.into()
+                } else {
+                    result
+                };
 
                 if let Some(dest_name) = dest {
                     ctx.set_temp(&resolve(*dest_name), result);

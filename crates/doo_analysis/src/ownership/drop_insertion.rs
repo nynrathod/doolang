@@ -36,6 +36,14 @@ pub struct DropInserter<'a> {
     last_use: FxHashMap<String, usize>,
     last_use_span: FxHashMap<String, Span>,
     needs_drop: FxHashSet<String>,
+    /// `view ?? fallback`: (fallback binding, view binding). The
+    /// fallback is consumed by the coalesce; it releases at the
+    /// view's last use, not its own.
+    extended_fallbacks: Vec<(String, String)>,
+    /// Borrowed views: view binding -> the bindings whose storage it
+    /// reads. A use of a view is a use of every source, so the owner
+    /// outlives the view (its last-use drop moves past the view's).
+    view_sources: FxHashMap<String, Vec<String>>,
     /// Declaration order of `let` bindings — for reverse-order drops.
     declaration_order: Vec<String>,
     current_idx: usize,
@@ -65,6 +73,8 @@ impl<'a> DropInserter<'a> {
             last_use: FxHashMap::default(),
             last_use_span: FxHashMap::default(),
             needs_drop: FxHashSet::default(),
+            extended_fallbacks: Vec::new(),
+            view_sources: FxHashMap::default(),
             declaration_order: Vec::new(),
             current_idx: 0,
             ownership_results: None,
@@ -83,6 +93,8 @@ impl<'a> DropInserter<'a> {
             last_use: FxHashMap::default(),
             last_use_span: FxHashMap::default(),
             needs_drop: FxHashSet::default(),
+            extended_fallbacks: Vec::new(),
+            view_sources: FxHashMap::default(),
             declaration_order: Vec::new(),
             current_idx: 0,
             ownership_results: Some(ownership_results),
@@ -109,6 +121,8 @@ impl<'a> DropInserter<'a> {
         self.last_use.clear();
         self.last_use_span.clear();
         self.needs_drop.clear();
+        self.extended_fallbacks.clear();
+        self.view_sources.clear();
         self.declaration_order.clear();
         self.current_idx = 0;
         self.heap_str_bindings.clear();
@@ -158,6 +172,41 @@ impl<'a> DropInserter<'a> {
         // reverse declaration order, like Rust's scope exit).
         self.insert_scope_end_drops(&mut func.body, &never_used);
 
+        if std::env::var("DOO_DEBUG_TEMPS").is_ok() {
+            fn show(stmts: &[HirStmt], depth: usize, out: &mut String) {
+                for s in stmts {
+                    let d = "  ".repeat(depth);
+                    match &s.kind {
+                        HirStmtKind::Let { name, ownership, value, .. } => {
+                            let k: u64 = match &value.kind {
+                                HirExprKind::BinOp { .. } => 1,
+                                HirExprKind::Call { .. } => 2,
+                                HirExprKind::MethodCall { method, .. } => { out.push_str(&format!("{}let {} {:?} <- call {}\n", d, name, ownership, method)); continue; }
+                                HirExprKind::Struct { .. } => 3,
+                                HirExprKind::Local { name: n } => { out.push_str(&format!("{}let {} {:?} <- local {}\n", d, name, ownership, n)); continue; }
+                                _ => 0,
+                            };
+                            out.push_str(&format!("{}let {} {:?} <- kind {}\n", d, name, ownership, k));
+                        }
+                        HirStmtKind::Drop { name } => out.push_str(&format!("{}DROP {}\n", d, name)),
+                        HirStmtKind::Expr(e) => {
+                            let mut extra = String::new();
+                            if let HirExprKind::Block { stmts, .. } = &e.kind {
+                                show(stmts, depth + 1, &mut extra);
+                            }
+                            let k: u64 = match &e.kind { HirExprKind::Block{..} => 1, HirExprKind::MethodCall{..} => 2, HirExprKind::Call{..} => 3, _ => 0 };
+                            out.push_str(&format!("{}expr {}\n{}", d, k, extra));
+                        }
+                        HirStmtKind::If { .. } => out.push_str(&format!("{}if\n", d)),
+                        other => out.push_str(&format!("{}stmt\n", d)),
+                    }
+                }
+            }
+            let mut out = String::new();
+            out.push_str(&format!("views={:?} last_use={:?}\n", self.view_sources, self.last_use));
+            show(&func.body, 0, &mut out);
+            eprintln!("[hir-drops] {}\n{}", func.name, out);
+        }
         // Pass 5: IN-BODY bindings drop at their body's end — every
         // loop iteration and each if-arm execution (Rust's block
         // scoping). Historically a body-local leaked all but the last
@@ -338,7 +387,15 @@ impl<'a> DropInserter<'a> {
         for s in stmts.iter() {
             if let HirStmtKind::Let { name, .. } = &s.kind {
                 if name.starts_with("$own") {
-                    temps.push(name.clone());
+                    // A fallback that backs a view binding releases at
+                    // that binding's last use (compute_drops), not here.
+                    let extended = self
+                        .extended_fallbacks
+                        .iter()
+                        .any(|(fb, view)| fb == name && self.extended_drop_pos(fb, view).is_some());
+                    if !extended {
+                        temps.push(name.clone());
+                    }
                 }
             }
         }
@@ -346,6 +403,9 @@ impl<'a> DropInserter<'a> {
             eprintln!("[hoist-drop] releasing {} temps", temps.len());
         }
         for name in temps.iter().rev() {
+            if std::env::var("DOO_DEBUG_TEMPS").is_ok() {
+                eprintln!("[hoist-drop] drop {}", name);
+            }
             let drop_stmt = self.drop_stmt_for(name);
             stmts.push(drop_stmt);
         }
@@ -429,6 +489,23 @@ impl<'a> DropInserter<'a> {
                     self.needs_drop.insert(name.clone());
                 }
                 self.declaration_order.push(name.clone());
+                if is_borrow {
+                    let mut srcs = Self::view_sources_of(value, &self.view_sources);
+                    if let Some(mut more) = Self::coalesce_fallback_source(value) {
+                        srcs.append(&mut more);
+                    }
+                    if !srcs.is_empty() {
+                        self.view_sources.insert(name.clone(), srcs);
+                    }
+                    if let HirExprKind::BinOp { op, rhs, .. } = &value.kind {
+                        if matches!(op, doo_hir::types::HirBinOp::NullCoalesce) {
+                            if let HirExprKind::Local { name: fb } = &rhs.kind {
+                                self.extended_fallbacks
+                                    .push((fb.clone(), name.clone()));
+                            }
+                        }
+                    }
+                }
                 self.scan_expr_for_uses(value);
             }
             HirStmtKind::TupleLet {
@@ -509,6 +586,16 @@ impl<'a> DropInserter<'a> {
                 // Record this as a use, along with its span for ownership decision lookup
                 self.last_use.insert(name.clone(), self.current_idx);
                 self.last_use_span.insert(name.clone(), expr.span);
+                // A view reads its sources' storage: the owner's own
+                // last use moves to the view's (it must outlive the view).
+                if let Some(srcs) = self.view_sources.get(name).cloned() {
+                    for src in srcs {
+                        self.scan_expr_for_uses(&HirExpr::new(
+                            HirExprKind::Local { name: src },
+                            expr.span,
+                        ));
+                    }
+                }
             }
             HirExprKind::BinOp { lhs, rhs, .. } => {
                 self.scan_expr_for_uses(lhs);
@@ -1061,6 +1148,14 @@ impl<'a> DropInserter<'a> {
             if self.body_locals.contains(name) {
                 continue;
             }
+            // A fallback consumed by `??` releases with its view below.
+            if self
+                .extended_fallbacks
+                .iter()
+                .any(|(fb, view)| fb == name && self.extended_drop_pos(fb, view).is_some())
+            {
+                continue;
+            }
 
             // CRITICAL: Don't drop variables whose last use was a Move
             // When a variable is moved, ownership is transferred - no drop needed
@@ -1080,9 +1175,118 @@ impl<'a> DropInserter<'a> {
             drops.push((last_idx + 1, name.clone()));
         }
 
+        // Consumed `??` fallbacks of view bindings release at the
+        // view's last use (Rust's temporary lifetime extension).
+        for (fb, view) in &self.extended_fallbacks {
+            if std::env::var("DOO_DEBUG_TEMPS").is_ok() {
+                eprintln!("[ext] fb={} view={} pos={:?}", fb, view, self.extended_drop_pos(fb, view));
+            }
+            if let Some(pos) = self.extended_drop_pos(fb, view) {
+                drops.push((pos + 1, fb.clone()));
+            }
+        }
+
         // Sort by position (descending) for safe insertion
         drops.sort_by(|a, b| b.0.cmp(&a.0));
         drops
+    }
+
+    /// The bindings whose storage a borrowed binding's initializer
+    /// reads: a `@borrow` method's receiver, an index-get's receiver,
+    /// an explicit borrow, a coalesce's left side, or another view.
+    fn view_sources_of(
+        value: &HirExpr,
+        known: &FxHashMap<String, Vec<String>>,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |n: &str, out: &mut Vec<String>| {
+            if !out.iter().any(|x| x == n) {
+                out.push(n.to_string());
+            }
+        };
+        match &value.kind {
+            HirExprKind::MethodCall { receiver, .. } => {
+                if let HirExprKind::Local { name } = &receiver.kind {
+                    push(name, &mut out);
+                }
+            }
+            // After monomorphization a method call is a plain call to
+            // `_method_<Type>_<name>_<..>` with the receiver as the
+            // first argument; the index-get lang items have the same
+            // shape. A borrowed binding's initializer views its receiver.
+            HirExprKind::Call { func, args } => {
+                let callee = match &func.kind {
+                    HirExprKind::Local { name } | HirExprKind::Global { name } => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                };
+                let is_receiver_call = callee.is_some_and(|n| {
+                    n.starts_with("_method_") || n == "IndexGet" || n == "MapIndexGet"
+                });
+                if is_receiver_call {
+                    if let Some(HirExprKind::Local { name }) = args.first().map(|a| &a.kind) {
+                        push(name, &mut out);
+                    }
+                }
+            }
+            HirExprKind::Index { object, .. } => {
+                if let HirExprKind::Local { name } = &object.kind {
+                    push(name, &mut out);
+                }
+            }
+            HirExprKind::Borrow { expr, .. } => {
+                if let HirExprKind::Local { name } = &expr.kind {
+                    push(name, &mut out);
+                    if let Some(srcs) = known.get(name) {
+                        for s in srcs {
+                            push(s, &mut out);
+                        }
+                    }
+                }
+            }
+            HirExprKind::Local { name } => {
+                if let Some(srcs) = known.get(name) {
+                    for s in srcs {
+                        push(s, &mut out);
+                    }
+                }
+            }
+            HirExprKind::BinOp { op, lhs, .. }
+                if matches!(op, doo_hir::types::HirBinOp::NullCoalesce) =>
+            {
+                for s in Self::view_sources_of(lhs, known) {
+                    push(&s, &mut out);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The fallback binding of a `view ?? fb` initializer.
+    fn coalesce_fallback_source(value: &HirExpr) -> Option<Vec<String>> {
+        if let HirExprKind::BinOp { op, rhs, .. } = &value.kind {
+            if matches!(op, doo_hir::types::HirBinOp::NullCoalesce) {
+                if let HirExprKind::Local { name } = &rhs.kind {
+                    return Some(vec![name.clone()]);
+                }
+            }
+        }
+        None
+    }
+
+    /// Where a consumed coalesce fallback releases: after the last
+    /// use of the view it backs (and after its own last use). `None`
+    /// when the view is never used — the fallback then keeps its
+    /// ordinary drop (own last use / hoist-block end).
+    fn extended_drop_pos(&self, fb: &str, view: &str) -> Option<usize> {
+        let view_last = *self.last_use.get(view)?;
+        if self.body_locals.contains(fb) {
+            return None;
+        }
+        let own = self.last_use.get(fb).copied().unwrap_or(0);
+        Some(view_last.max(own))
     }
 
     /// The statement that releases `name`: a normal Drop for every

@@ -135,6 +135,15 @@ impl<'ctx> InstructionHandler<'ctx> for MemoryHandler {
                 // heap-allocated struct. This is the direct handler —
                 // no intermediate layers.
                 if dest_str.contains('.') {
+                    if dest_str.matches('.').count() >= 2 {
+                        // A nested leaf (`other.m.len`): set_local walks
+                        // the intermediate boxes and stores in place.
+                        // Splitting at the first dot alone resolved the
+                        // rest as "no such field" and fell back to index
+                        // 0 — overwriting a different field.
+                        ctx.set_local(dest_str, val);
+                        return Some(val);
+                    }
                     if let Some((obj_name, field_name)) = dest_str.split_once('.') {
                         let obj_name = obj_name.to_string();
                         let field_name = field_name.to_string();
@@ -1386,6 +1395,71 @@ pub(crate) fn emit_drop_legacy<'ctx>(ctx: &mut CodegenContext<'ctx>, var_name: &
 pub fn emit_drop<'ctx>(ctx: &mut CodegenContext<'ctx>, name: &str) {
     if let Some(ty) = ctx.get_variable_type(name) {
         if let Some(kind) = ctx.get_type_kind(ty) {
+            // A closure value is a heap object `{ fn_ptr, env_ptr }`
+            // (ClosureCreate). Its owner releases the environment block
+            // (the captured values inside are shallow copies — the
+            // outer bindings keep their own ownership) and the object.
+            // Without this every closure literal leaked 16 bytes per
+            // evaluation (one per map/filter/retain call).
+            if matches!(kind, TypeKind::Function { .. }) {
+                if let Some(val) = ctx.get_value(name) {
+                    let ptr = if val.is_pointer_value() {
+                        Some(val.into_pointer_value())
+                    } else if val.is_int_value() {
+                        ctx.builder
+                            .build_int_to_ptr(val.into_int_value(), ctx.ptr_type(), "closure_i2p")
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if let (Some(ptr), Some(current_fn)) = (ptr, ctx.current_function()) {
+                        let Some(is_null) = ctx.builder.build_is_null(ptr, "closure_null").ok() else {
+                            return;
+                        };
+                        let env_bb = ctx.context.append_basic_block(current_fn, "closure_drop_env");
+                        let merge_bb = ctx.context.append_basic_block(current_fn, "closure_drop_merge");
+                        if ctx
+                            .builder
+                            .build_conditional_branch(is_null, merge_bb, env_bb)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        ctx.builder.position_at_end(env_bb);
+                        let i64_ty = ctx.context.i64_type();
+                        if let Some(env_field) = ctx
+                            .builder
+                            .build_struct_gep(
+                                ctx.context.struct_type(&[i64_ty.into(), i64_ty.into()], false),
+                                ptr,
+                                1,
+                                "closure_env_field",
+                            )
+                            .ok()
+                        {
+                            if let Some(env) =
+                                ctx.builder.build_load(i64_ty, env_field, "closure_env").ok()
+                            {
+                                if let Some(env_ptr) = ctx
+                                    .builder
+                                    .build_int_to_ptr(
+                                        env.into_int_value(),
+                                        ctx.ptr_type(),
+                                        "closure_env_ptr",
+                                    )
+                                    .ok()
+                                {
+                                    drop_pointer(ctx, env_ptr);
+                                }
+                            }
+                        }
+                        let _ = ctx.builder.build_unconditional_branch(merge_bb);
+                        ctx.builder.position_at_end(merge_bb);
+                        drop_pointer(ctx, ptr);
+                    }
+                }
+                return;
+            }
             // Both representations of each std collection — the
             // builtin [T] / {K: V} kinds and specializations of the
             // Array<T> / Map<K, V> generic structs (method-return
@@ -1689,6 +1763,23 @@ fn release_struct_field_boxes<'ctx>(
                     }
                 }
                 drop_pointer(ctx, box_ptr);
+            }
+            continue;
+        }
+        // A struct-valued field's box holds a WHOLE nested value: run
+        // its own drop glue (user drop, then its fields' boxes and
+        // strings) and release the box. A bare drop_pointer here freed
+        // only the box and leaked everything the nested struct owned
+        // (the `??` fallback loser's nested Str tag).
+        if let Some(TypeKind::Struct { def }) = &field_kind {
+            let nested_name = def.name.resolve().to_string();
+            let nested_fields: Vec<(String, doo_core::types::TypeId)> = def
+                .fields
+                .iter()
+                .map(|f| (f.name.resolve().to_string(), f.type_id))
+                .collect();
+            if let Some(p) = as_ptr(ctx, field_val) {
+                drop_struct_box(ctx, p, Some(*field_type_id), &nested_name, &nested_fields);
             }
             continue;
         }

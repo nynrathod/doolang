@@ -485,12 +485,43 @@ impl Lower {
                             .insert(name.clone(), stringify_arg_type);
                     }
 
+                    // Compiler-inferred borrowing: a `let` whose value is
+                    // a borrowed view of a collection (`a[i]`, `m[k]`,
+                    // `a.first() ?? d`, a loop element) does NOT own its
+                    // value when the element type owns heap storage. The
+                    // binding becomes a read-only view: it is never
+                    // dropped, and the borrow checker (borrow_check.rs)
+                    // proves the viewed storage is not mutated or moved
+                    // while the view lives. Copy element types copy
+                    // bitwise and borrow nothing.
+                    let mut ownership = Ownership::Owned;
+                    if let Some(srcs) = self.borrow_sources_of(&value_hir, registry) {
+                        let owns_heap = inferred_type_id
+                            .map(|t| !crate::lowering::is_copy_type(t, registry))
+                            .unwrap_or(true);
+                        if owns_heap {
+                            // A hoisted `$own` temp is compiler-made;
+                            // if it holds a view the hoister's own
+                            // rule (or the borrow checker's `??` rule)
+                            // reports it — not this diagnostic.
+                            if *mutable && !name.starts_with("$own") {
+                                self.emit_error(
+                                    format!("cannot make a borrowed view mutable: `let mut {name}` would bind a view of a collection's storage as mutable; bind an explicit `.clone()` for an owned, mutable copy"),
+                                    stmt.span,
+                                );
+                            } else {
+                                self.borrowed_bindings.insert(name.clone(), srcs);
+                                ownership = Ownership::Borrowed { mutable: false };
+                            }
+                        }
+                    }
+
                     HirStmtKind::Let {
                         name,
                         type_id: inferred_type_id,
                         value: value_hir,
                         mutable: *mutable,
-                        ownership: Ownership::Owned,
+                        ownership,
                     }
                 }
             }

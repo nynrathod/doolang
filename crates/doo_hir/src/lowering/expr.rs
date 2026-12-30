@@ -444,7 +444,12 @@ impl Lower {
                     // heap — freed exactly once wherever it is bound
                     // (a static fallback result would never be freed,
                     // a mixed result cannot be classified at all).
+                    // A hoisted `$own_ext` fallback was heap-ified by
+                    // the hoister (`"x" + ""`); wrapping it again would
+                    // turn the binding into a fresh unowned temporary.
+                    let is_hoisted_fallback = matches!(&right.kind, ExprKind::Ident(n) if n.starts_with("$own_ext"));
                     if rhs_hir.type_id == Some(builtin::STR)
+                        && !is_hoisted_fallback
                         && !self.str_expr_is_heap(right)
                     {
                         rhs_hir = HirExpr::with_type(
@@ -481,10 +486,38 @@ impl Lower {
                     };
                     return out;
                 }
+                let lhs_hir = self.lower_expr_typed(left, registry);
+                let rhs_hir = self.lower_expr_typed(right, registry);
+                // `opt == plain` is a type error (Rust: mismatched
+                // types). It otherwise compared the Optional's pair
+                // pointer with the value — silently always false.
+                if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                    if let (Some(lt), Some(rt)) = (lhs_hir.type_id, rhs_hir.type_id) {
+                        let is_opt = |t: TypeId| {
+                            matches!(
+                                registry.get(t).map(|i| &i.kind),
+                                Some(TypeKind::Optional { .. }) | Some(TypeKind::Result { .. })
+                            )
+                        };
+                        let is_any = |t: TypeId| {
+                            matches!(registry.get(t).map(|i| &i.kind), Some(TypeKind::Any))
+                        };
+                        if is_opt(lt) != is_opt(rt) && !is_any(lt) && !is_any(rt) {
+                            self.emit_error(
+                                format!(
+                                    "`==`/`!=` between an Optional (`{}`) and a plain value (`{}`): unwrap with `??` or compare against None/Some",
+                                    registry.display_name(lt),
+                                    registry.display_name(rt)
+                                ),
+                                expr.span,
+                            );
+                        }
+                    }
+                }
                 HirExprKind::BinOp {
                     op: self.lower_binop(*op),
-                    lhs: Box::new(self.lower_expr_typed(left, registry)),
-                    rhs: Box::new(self.lower_expr_typed(right, registry)),
+                    lhs: Box::new(lhs_hir),
+                    rhs: Box::new(rhs_hir),
                 }
             }
 
@@ -539,6 +572,25 @@ impl Lower {
                         );
                     }
                 }
+                // A standalone call carries its declared return type
+                // (the binding `let a = mk()` then knows `a`'s type —
+                // iterating or indexing it resolves like a literal's).
+                if let ExprKind::Ident(fname) = &func.kind {
+                    if let Some(rt) = self.fn_return_types.get(fname).cloned() {
+                        let mut out = HirExpr::new(
+                            HirExprKind::Call {
+                                func: Box::new(self.lower_expr_typed(func, registry)),
+                                args: args
+                                    .iter()
+                                    .map(|a| self.lower_expr_typed(a, registry))
+                                    .collect(),
+                            },
+                            expr.span,
+                        );
+                        out.type_id = Some(self.resolve_type_expr(&rt, registry));
+                        return out;
+                    }
+                }
                 HirExprKind::Call {
                     func: Box::new(self.lower_expr_typed(func, registry)),
                     args: args
@@ -553,6 +605,70 @@ impl Lower {
                 method,
                 args,
             } => {
+                // Arity: a method called with the wrong number of
+                // arguments otherwise compiled and read garbage
+                // (`m.set(1)` stored an uninitialized value).
+                if let ExprKind::Ident(recv_name) = &object.kind {
+                    let hir_recv = self.resolve_name(recv_name);
+                    if let Some(ty_name) = self
+                        .var_types
+                        .get(&hir_recv)
+                        .and_then(|t| crate::lowering::type_name_of(*t, registry))
+                    {
+                        if let Some(&want) = self.method_arities.get(&(ty_name.clone(), method.clone()))
+                        {
+                            if want != args.len() {
+                                self.emit_error(
+                                    format!(
+                                        "`{}.{}` expects {} argument{}, but {} {} supplied",
+                                        ty_name,
+                                        method,
+                                        want,
+                                        if want == 1 { "" } else { "s" },
+                                        args.len(),
+                                        if args.len() == 1 { "was" } else { "were" }
+                                    ),
+                                    expr.span,
+                                );
+                            }
+                        }
+                    }
+                }
+                // `x.clone()` on a user struct (no user-defined clone
+                // method): the compiler's deep-clone node — the same
+                // one arrays/maps/sets use. Without this the call
+                // lowered to a missing `_method_X_clone`.
+                if method == "clone" && args.is_empty() {
+                    if let Some(tid) = self.peek_expr_type(object, registry) {
+                        let is_user_struct = matches!(
+                            registry.get(tid).map(|i| &i.kind),
+                            Some(TypeKind::Struct { def })
+                                if !matches!(def.name.resolve(), "Array" | "Map" | "Set")
+                        );
+                        let has_own_clone = registry
+                            .get(tid)
+                            .and_then(|i| match &i.kind {
+                                TypeKind::Struct { def } => Some(def.name.resolve().to_string()),
+                                _ => None,
+                            })
+                            .map(|n| {
+                                self.known_qualified_methods
+                                    .get(&n)
+                                    .map(|ms| ms.contains("clone"))
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        if is_user_struct && !has_own_clone {
+                            let recv = self.lower_expr_typed(object, registry);
+                            let mut out = HirExpr::new(
+                                HirExprKind::Clone(Box::new(recv)),
+                                expr.span,
+                            );
+                            out.type_id = Some(tid);
+                            return out;
+                        }
+                    }
+                }
                 // The mutation rule (audit §10, general for all
                 // types): calling a `mut self` method through an
                 // immutable binding would write through the borrow
@@ -639,13 +755,20 @@ impl Lower {
                         }
                     }
                 }
+                let recv_hir = self.lower_expr_typed(object, registry);
+                let recv_ty = recv_hir.type_id;
+                let args_hir: Vec<HirExpr> = args
+                    .iter()
+                    .map(|a| self.lower_expr_typed(a, registry))
+                    .collect();
+                // The method's declared return type rides on the call
+                // (resolved through the method tables), so a binding of
+                // it is typed — `??` on a non-Optional result, indexing
+                // and iteration of a method result all resolve.
                 HirExprKind::MethodCall {
-                    receiver: Box::new(self.lower_expr_typed(object, registry)),
+                    receiver: Box::new(recv_hir),
                     method: method.clone(),
-                    args: args
-                        .iter()
-                        .map(|a| self.lower_expr_typed(a, registry))
-                        .collect(),
+                    args: args_hir,
                 }
             }
 
@@ -1563,6 +1686,35 @@ impl Lower {
         }
 
         out
+    }
+
+    /// A type with no unresolved component (no Any, no type
+    /// parameter, and — for collections — concrete element types).
+    pub(crate) fn type_is_concrete(tid: TypeId, registry: &TypeRegistry) -> bool {
+        use doo_core::types::TypeKind;
+        let Some(kind) = registry.get(tid).map(|i| i.kind.clone()) else {
+            return false;
+        };
+        match kind {
+            TypeKind::Any | TypeKind::TypeParam { .. } => false,
+            // A struct is concrete only when every field is (a generic
+            // struct without substitutions still has parameter fields).
+            TypeKind::Struct { def } => def
+                .fields
+                .iter()
+                .all(|f| Self::type_is_concrete(f.type_id, registry)),
+            TypeKind::Array { element } | TypeKind::Set { element } => {
+                Self::type_is_concrete(element, registry)
+            }
+            TypeKind::Optional { inner } => Self::type_is_concrete(inner, registry),
+            TypeKind::Result { ok, err } => {
+                Self::type_is_concrete(ok, registry) && Self::type_is_concrete(err, registry)
+            }
+            TypeKind::Map { key, value } => {
+                Self::type_is_concrete(key, registry) && Self::type_is_concrete(value, registry)
+            }
+            _ => true,
+        }
     }
 
     /// Lower a match expression to HIR.

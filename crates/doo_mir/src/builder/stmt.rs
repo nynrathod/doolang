@@ -766,6 +766,33 @@ fn emit_nested_field_writeback(
         field: inner_field,
     } = object
     {
+        // Aggregate fields (struct/map/set/array) are HEAP BOXES at
+        // every store path: the FieldGet above yielded the box
+        // pointer and the leaf store mutated the box IN PLACE. A
+        // write-back would store the same pointer again — the
+        // FieldSet ownership rule boxes a copy and releases the
+        // "old" field, freeing buffers the copy still points to
+        // (`other.m.len = 0` double-freed the whole map). Only a
+        // field copied OUT by value (an inline scalar aggregate)
+        // needs the write-back.
+        let modified_ty = builder.infer_operand_type(modified_value);
+        let is_boxed_aggregate = builder
+            .type_registry
+            .get(modified_ty)
+            .map(|info| {
+                matches!(
+                    info.kind,
+                    doo_core::types::TypeKind::Struct { .. }
+                        | doo_core::types::TypeKind::Map { .. }
+                        | doo_core::types::TypeKind::Set { .. }
+                        | doo_core::types::TypeKind::Array { .. }
+                )
+            })
+            .unwrap_or(false);
+        if is_boxed_aggregate {
+            return;
+        }
+
         // Build the parent object to get a handle for write-back
         let parent_operand = builder.build_expr(inner_object);
 

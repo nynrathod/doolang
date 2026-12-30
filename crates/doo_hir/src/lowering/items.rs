@@ -182,6 +182,15 @@ impl Lower {
         self.var_types.clear();
         self.begin_function_scope(&f.params.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
         self.register_param_muts(&f.params, &f.param_muts);
+        // The owned-return contract applies when the function's
+        // annotated return type is Str.
+        self.current_fn_returns_str = f
+            .return_type
+            .as_ref()
+            .map(|t| {
+                matches!(&t.kind, ast::TypeExprKind::Named(n) if n == "Str")
+            })
+            .unwrap_or(false);
 
         // Register type parameters as placeholders in the registry
         for tp in &f.type_params {
@@ -226,11 +235,28 @@ impl Lower {
             })
             .collect();
 
-        let body = f
+        let body: Vec<HirStmt> = f
             .body
             .iter()
             .map(|stmt| self.lower_stmt_typed(stmt, registry))
             .collect();
+        // Compile-time borrow checking over the lowered body (the
+        // inferred-borrow model: borrowed_bindings marks the views).
+        // `@borrow` methods and the index-get lang items return views
+        // by contract.
+        let is_borrow_fn = f
+            .decorators
+            .iter()
+            .any(|d| d.name == "borrow" || d.name == "lang");
+        for (msg, span) in crate::lowering::borrow_check::check_function_borrows_in(
+            self,
+            &body,
+            registry,
+            is_borrow_fn,
+        ) {
+            self.emit_error(msg, span);
+        }
+        self.borrowed_bindings.clear();
         self.end_function_scope();
 
         let decorators = f

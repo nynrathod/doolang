@@ -430,9 +430,16 @@ fn emit_null_coalesce<'ctx>(
         inner_tid.map(|t| ctx.get_llvm_type(t));
     // The result temp IS the unwrapped payload — register its type so
     // FieldGet/FieldSet, drops and clones on this temp resolve (the
-    // same contract call results get in calls/mod.rs).
+    // same contract call results get in calls/mod.rs): the variable
+    // type AND the struct-name association. Without the association a
+    // struct-valued FIELD of the result lost its own type — `q.value.id`
+    // read the field's box pointer as the Int (garbage), and the drop
+    // ran on the wrong layout.
     if let Some(t) = inner_tid {
         ctx.set_variable_type(&resolve(*dest), t);
+        if let Some(name) = ctx.get_struct_name_from_type_id(t) {
+            ctx.set_temp_struct_type(&resolve(*dest), &name);
+        }
     }
 
     // A pair VALUE (an aggregate return / rebuilt pair) materializes

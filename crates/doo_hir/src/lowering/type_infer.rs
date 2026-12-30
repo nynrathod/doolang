@@ -134,11 +134,15 @@ impl Lower {
             "isEmpty" => Some(builtin::BOOL),
             "contains" | "add" | "remove" => Some(builtin::BOOL),
             // take(value): the removed element, owned (V?).
-            "take" => Some(registry.register_optional(element)),
+            "take" | "get" | "replace" => Some(registry.register_optional(element)),
             // elemAt(i): direct entry access for iteration (like
             // Map keyAt/valueAt).
             "elemAt" => Some(element),
-            "clear" | "reserve" => Some(builtin::VOID),
+            "clear" | "reserve" | "extend" | "retain" | "shrink" => Some(builtin::VOID),
+            "isDisjointWith" | "isSubsetOf" | "isSupersetOf" => Some(builtin::BOOL),
+            "union" | "intersection" | "difference" | "symmetricDifference" => {
+                Some(registry.register_set(element))
+            }
             "clone" => Some(registry.register_set(element)),
             _ => None,
         }
@@ -193,8 +197,17 @@ impl Lower {
                 // valueAt(i) returns V (direct entry access)
                 Some(value_type)
             }
-            // removeEntry(key) returns K? (the key transfers out).
-            "removeEntry" => Some(registry.register_optional(key_type)),
+            // takeKey(key) returns K? (the stored key transfers out —
+            // the key-only removal Set is built on).
+            "takeKey" => Some(registry.register_optional(key_type)),
+            // getKey(key) -> K? (the stored key); insert(key, v) -> V?
+            // (the previous value); update(key, f) -> V? (the old value).
+            "getKey" => Some(registry.register_optional(key_type)),
+            "insert" | "update" => Some(registry.register_optional(value_type)),
+            // getOrDefault(key, f) -> V (Rust entry().or_insert_with).
+            "getOrDefault" => Some(value_type),
+            "shrink" | "extend" => Some(builtin::VOID),
+            "eq" => Some(builtin::BOOL),
             // insertIfAbsent(key, val) -> Bool (inserted?)
             "insertIfAbsent" => Some(builtin::BOOL),
             "set" | "clear" | "retain" | "reserve" | "drainInto" => {

@@ -277,6 +277,12 @@ pub fn run_command_with_compiler(
     // a std edit otherwise kept serving the stale cached executable
     // (observed: keyAt fix invisible until the manual rebuild).
     record_std_sources(&mut cache, &stdlib_root(&run_root));
+    // The compiler itself is an input: a rebuilt compiler must
+    // invalidate cached executables exactly like a source change,
+    // otherwise a codegen fix stays invisible behind a stale cache.
+    if let Ok(exe) = std::env::current_exe() {
+        cache.note_ffi_lib(&exe); // same identity scheme (nanos, size)
+    }
 
     if !cache.has_changes() && cached_exe_path.exists() && !doo_files.is_empty()
     {

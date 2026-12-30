@@ -203,8 +203,7 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     // Add the implicit prelude as its own virtual file (base 0), then
     // the main file with the USER source only — spans the parser
     // assigns past the prelude length resolve to real user lines.
-    let prelude_file_id =
-        session.add_source_file(&input_path, "<prelude>", PRELUDE);
+    let prelude_file_id = session.add_source_file(&input_path, "<prelude>", PRELUDE);
     let _ = prelude_file_id;
     let user_source = &source[PRELUDE.len()..];
     let main_file_id = session.add_source_file(&input_path, main_filename, user_source);
@@ -472,14 +471,11 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
                     doo_core::errors::codes::ErrorCode::TypeMismatch
                 };
                 doo_core::errors::codes::CompilerError::new(code, e.message.clone(), e.span)
-                .with_file_id(fid)
+                    .with_file_id(fid)
             })
             .collect();
         let mut emitter = doo_diagnostics::DiagnosticEmitter::new(false);
-        let _ = emitter.emit_all(
-            &errors,
-            &session.source_map.borrow(),
-        );
+        let _ = emitter.emit_all(&errors, &session.source_map.borrow());
         return Err(format!(
             "{} error(s) during expression lowering",
             errors.len()
@@ -2110,7 +2106,8 @@ mod tests {
         let mut lowerer = doo_thir::ThirLoweringContext::new(&registry);
         let thir = lowerer.lower_program(&hir);
         let ownership = doo_analysis::ownership::ThirOwnershipResults::new();
-        let mut inserter = doo_analysis::ownership::drop_insertion::ThirDropInserter::new(&registry, &ownership);
+        let mut inserter =
+            doo_analysis::ownership::drop_insertion::ThirDropInserter::new(&registry, &ownership);
         for item in &thir.items {
             if let doo_thir::ThirItem::Function(f) = item {
                 inserter.insert_drops(&mut f.clone());

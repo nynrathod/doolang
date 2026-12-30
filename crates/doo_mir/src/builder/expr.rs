@@ -270,7 +270,26 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                 unreachable!("`in` operator reached MIR unconverted");
             } else {
                 let l = builder.build_expr(lhs);
-                let r = builder.build_expr(rhs);
+                // The fallback of `??` keeps its binding: a NAMED local is
+                // read in place, never moved into an operand temp. The Some
+                // branch drops an unowned operand temp as the loser — a moved
+                // copy of a named binding would be dropped there AND by the
+                // binding's own scheduled release (a double free). The
+                // binding's release (its own last use, or the view's when
+                // it backs one) is the drop inserter's job.
+                let r = if matches!(op, HirBinOp::NullCoalesce) {
+                    match &rhs.kind {
+                        HirExprKind::Local { name }
+                            if !builder.static_names.contains(name)
+                                && builder.get_local_type(name).is_some() =>
+                        {
+                            MirOperand::Local(sym(name))
+                        }
+                        _ => builder.build_expr(rhs),
+                    }
+                } else {
+                    builder.build_expr(rhs)
+                };
                 let dest = builder.new_temp();
                 
                 // Propagate type information from the expression, or infer from operands

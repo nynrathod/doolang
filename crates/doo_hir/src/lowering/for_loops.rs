@@ -208,7 +208,7 @@ impl Lower {
                     span,
                 ),
                 mutable: false,
-                ownership: Ownership::Borrowed { mutable: false },
+                ownership: if matches!(set_expr.kind, ExprKind::Ident(_)) { Ownership::Borrowed { mutable: false } } else { Ownership::Owned },
             },
             span,
         );
@@ -319,9 +319,14 @@ impl Lower {
                 HirStmtKind::Let {
                     name: elem_var.clone(),
                     type_id: elem_type,
-                    value: elem_init_value,
+                    value: elem_init_value.clone(),
                     mutable: false,
-                    ownership: Ownership::Owned,
+                    ownership: self.loop_element_ownership(
+                        &elem_var,
+                        &elem_init_value,
+                        elem_type,
+                        registry,
+                    ),
                 },
                 span,
             ),
@@ -413,7 +418,7 @@ impl Lower {
                     span,
                 ),
                 mutable: false,
-                ownership: Ownership::Borrowed { mutable: false },
+                ownership: if matches!(set_expr.kind, ExprKind::Ident(_)) { Ownership::Borrowed { mutable: false } } else { Ownership::Owned },
             },
             span,
         );
@@ -728,7 +733,7 @@ impl Lower {
                     span,
                 ),
                 mutable: false,
-                ownership: Ownership::Borrowed { mutable: false },
+                ownership: if matches!(array_expr.kind, ExprKind::Ident(_)) { Ownership::Borrowed { mutable: false } } else { Ownership::Owned },
             },
             span,
         );
@@ -969,7 +974,7 @@ impl Lower {
                     span,
                 ),
                 mutable: false,
-                ownership: Ownership::Borrowed { mutable: false },
+                ownership: if matches!(map_expr.kind, ExprKind::Ident(_)) { Ownership::Borrowed { mutable: false } } else { Ownership::Owned },
             },
             span,
         );
@@ -1062,7 +1067,14 @@ impl Lower {
             // Re-lower using map-specific lowering
             // Since we already lowered, we can use that result
             return self
-                .lower_map_for_loop_typed_with_lowered(pattern, lowered, body, span, registry);
+                .lower_map_for_loop_typed_with_lowered(
+                    pattern,
+                    lowered,
+                    matches!(iter_expr.kind, ExprKind::Ident(_)),
+                    body,
+                    span,
+                    registry,
+                );
         }
 
         if is_set {
@@ -1329,9 +1341,14 @@ impl Lower {
             HirStmtKind::Let {
                 name: elem_var.clone(),
                 type_id: elem_type,
-                value: index_expr,
+                value: index_expr.clone(),
                 mutable: false,
-                ownership: Ownership::Owned,
+                ownership: self.loop_element_ownership(
+                    &elem_var,
+                    &index_expr,
+                    elem_type,
+                    registry,
+                ),
             },
             span,
         );
@@ -1413,7 +1430,7 @@ impl Lower {
                     span,
                 ),
                 mutable: false,
-                ownership: Ownership::Borrowed { mutable: false },
+                ownership: if matches!(array_expr.kind, ExprKind::Ident(_)) { Ownership::Borrowed { mutable: false } } else { Ownership::Owned },
             },
             span,
         );
@@ -1609,9 +1626,14 @@ impl Lower {
                 HirStmtKind::Let {
                     name: key_var.clone(),
                     type_id: None,
-                    value: key_init_value,
+                    value: key_init_value.clone(),
                     mutable: false,
-                    ownership: Ownership::Owned,
+                    ownership: self.loop_element_ownership(
+                        &key_var,
+                        &key_init_value,
+                        key_init_value.type_id,
+                        registry,
+                    ),
                 },
                 span,
             ),
@@ -1664,9 +1686,14 @@ impl Lower {
                     HirStmtKind::Let {
                         name: val_name.clone(),
                         type_id: None,
-                        value: value_init_value,
+                        value: value_init_value.clone(),
                         mutable: false,
-                        ownership: Ownership::Owned,
+                        ownership: self.loop_element_ownership(
+                            &val_name,
+                            &value_init_value,
+                            value_init_value.type_id,
+                            registry,
+                        ),
                     },
                     span,
                 ),
@@ -1760,7 +1787,7 @@ impl Lower {
                     span,
                 ),
                 mutable: false,
-                ownership: Ownership::Borrowed { mutable: false },
+                ownership: if matches!(map_expr.kind, ExprKind::Ident(_)) { Ownership::Borrowed { mutable: false } } else { Ownership::Owned },
             },
             span,
         );
@@ -1804,6 +1831,7 @@ impl Lower {
         &mut self,
         pattern: &Pattern,
         lowered_map: HirExpr,
+        iterable_is_binding: bool,
         body: &[Stmt],
         span: Span,
         registry: &mut TypeRegistry,
@@ -1890,9 +1918,14 @@ impl Lower {
                 HirStmtKind::Let {
                     name: key_var.clone(),
                     type_id: None,
-                    value: key_init_value,
+                    value: key_init_value.clone(),
                     mutable: false,
-                    ownership: Ownership::Owned,
+                    ownership: self.loop_element_ownership(
+                        &key_var,
+                        &key_init_value,
+                        key_init_value.type_id,
+                        registry,
+                    ),
                 },
                 span,
             ),
@@ -1945,9 +1978,14 @@ impl Lower {
                     HirStmtKind::Let {
                         name: val_name.clone(),
                         type_id: None,
-                        value: value_init_value,
+                        value: value_init_value.clone(),
                         mutable: false,
-                        ownership: Ownership::Owned,
+                        ownership: self.loop_element_ownership(
+                            &val_name,
+                            &value_init_value,
+                            value_init_value.type_id,
+                            registry,
+                        ),
                     },
                     span,
                 ),
@@ -2042,7 +2080,7 @@ impl Lower {
                     span,
                 ),
                 mutable: false,
-                ownership: Ownership::Borrowed { mutable: false },
+                ownership: if iterable_is_binding { Ownership::Borrowed { mutable: false } } else { Ownership::Owned },
             },
             span,
         );

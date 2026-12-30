@@ -130,22 +130,102 @@ impl<'ctx> CodegenContext<'ctx> {
         // the actual heap-allocated field. Same resolution as FieldGet —
         // one layout, one path, reads and writes agree.
         if name.contains('.') {
-            if let Some((obj_name, field_name)) = name.split_once('.') {
-                let obj_name = obj_name.to_string();
-                let field_name = field_name.to_string();
+            {
+                let parts: Vec<&str> = name.split('.').collect();
+                let obj_name = parts[0].to_string();
+                let field_name = parts[parts.len() - 1].to_string();
 
-                let struct_name: Option<String> =
-                    self.get_temp_struct_type(&obj_name).cloned().or_else(|| {
-                        self.get_variable_type(&obj_name).and_then(|tid| {
-                            self.get_type_kind(tid).and_then(|kind| {
-                                if let doo_core::types::TypeKind::Struct { def } = kind {
-                                    Some(def.name.resolve().to_string())
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                    });
+                // Resolve the object's struct layout: an explicit
+                // temp-struct association first, else the variable's
+                // type. Collection-kind bindings (`[T]`, `{K, V}`,
+                // `#{T}`) name the SAME std specialization as their
+                // generic struct, so a field store on one writes
+                // through the real descriptor.
+                let struct_name_of = |ctx: &Self, binding: &str| -> Option<String> {
+                    ctx.get_temp_struct_type(binding).cloned().or_else(|| {
+                        ctx.get_variable_type(binding)
+                            .and_then(|tid| ctx.get_struct_name_from_type_id(tid))
+                    })
+                };
+
+                // A nested path (`other.m.len`): walk the INTERMEDIATE
+                // fields to the parent object's own storage. Each
+                // aggregate field is a box, so the walk loads the box
+                // pointer — the store then writes the leaf field IN
+                // PLACE. (Splitting only at the first dot resolved
+                // `m.len` as no field and fell back to index 0: the
+                // store overwrote `m` itself and released the map.)
+                let mut parent_ptr: Option<inkwell::values::PointerValue<'ctx>> = None;
+                let mut parent_struct: Option<String> = None;
+                if parts.len() > 2 {
+                    let mut cur_struct = struct_name_of(self, &obj_name);
+                    let cur_val = self.get_value(&obj_name);
+                    let mut cur_ptr: Option<inkwell::values::PointerValue<'ctx>> =
+                        match cur_val {
+                            Some(v) if v.is_pointer_value() => Some(v.into_pointer_value()),
+                            Some(v) if v.is_int_value() => self
+                                .builder
+                                .build_int_to_ptr(v.into_int_value(), self.ptr_type(), "nest_i2p")
+                                .ok(),
+                            _ => None,
+                        };
+                    for part in &parts[1..parts.len() - 1] {
+                        let (sn, st, cp) = match (&cur_struct, &mut cur_ptr) {
+                            (Some(sn), Some(cp)) => {
+                                let st = self.get_or_build_struct_type(sn);
+                                (sn.clone(), st, *cp)
+                            }
+                            _ => break,
+                        };
+                        let Some(st) = st else { break };
+                        let Some(idx) = self.get_field_index(&sn, part) else { break };
+                        let Ok(fptr) = (unsafe {
+                            self.builder.build_gep(
+                                st,
+                                cp,
+                                &[
+                                    self.context.i32_type().const_zero(),
+                                    self.context.i32_type().const_int(idx as u64, false),
+                                ],
+                                "nest_field_ptr",
+                            )
+                        }) else {
+                            break;
+                        };
+                        let Ok(loaded) =
+                            self.builder.build_load(self.ptr_type(), fptr, "nest_box")
+                        else {
+                            break;
+                        };
+                        let field_ty = self
+                            .get_struct_field_types(&sn)
+                            .and_then(|fs| fs.get(idx as usize).copied());
+                        let next_struct = field_ty
+                            .and_then(|t| self.get_struct_name_from_type_id(t));
+                        let loaded_ptr = if loaded.is_pointer_value() {
+                            Some(loaded.into_pointer_value())
+                        } else if loaded.is_int_value() {
+                            self.builder
+                                .build_int_to_ptr(loaded.into_int_value(), self.ptr_type(), "nest_i2p")
+                                .ok()
+                        } else {
+                            None
+                        };
+                        match (next_struct, loaded_ptr) {
+                            (Some(ns), Some(np)) => {
+                                cur_struct = Some(ns);
+                                cur_ptr = Some(np);
+                            }
+                            _ => break,
+                        }
+                    }
+                    parent_struct = cur_struct;
+                    parent_ptr = cur_ptr;
+                }
+
+                let struct_name: Option<String> = parent_struct
+                    .clone()
+                    .or_else(|| struct_name_of(self, &obj_name));
 
                 let struct_type = struct_name
                     .as_ref()
@@ -153,9 +233,24 @@ impl<'ctx> CodegenContext<'ctx> {
                 let field_index = struct_name
                     .as_ref()
                     .and_then(|sn| self.get_field_index(sn, &field_name));
+                // A leaf that is not a field of the resolved struct is
+                // never stored (no index-0 fallback: that overwrote a
+                // different field).
+                let field_index = match field_index {
+                    Some(i) => Some(i),
+                    None if parts.len() > 2 => None,
+                    None => struct_name
+                        .as_ref()
+                        .map(|sn| self.get_field_index(sn, &field_name))
+                        .unwrap_or(None),
+                };
 
+                let obj_value: Option<BasicValueEnum<'ctx>> = match parent_ptr {
+                    Some(p) => Some(p.into()),
+                    None => self.get_value(&obj_name),
+                };
                 if let (Some(obj_val), Some(st), Some(idx)) =
-                    (self.get_value(&obj_name), struct_type, field_index)
+                    (obj_value, struct_type, field_index)
                 {
                     let ptr = if obj_val.is_pointer_value() {
                         Some(obj_val.into_pointer_value())

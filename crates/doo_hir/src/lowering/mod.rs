@@ -9,6 +9,7 @@
 //! - `for x in iter` → while loop (basic structure)
 //! - Range expressions → Range construction
 
+mod borrow_check;
 mod constraints;
 mod expr;
 mod for_loops;
@@ -77,6 +78,21 @@ pub struct Lower {
     pub(crate) str_binding_heap: FxHashMap<String, bool>,
     /// Hoist counter for owned expression temporaries.
     pub(crate) hoist_counter: u64,
+    /// Methods whose RESULT is a borrowed view of their receiver,
+    /// declared `@borrow` in the stdlib: type name -> method names.
+    /// The compiler infers borrows from calls to them (plus the
+    /// index-get lang item) — users never write reference syntax.
+    pub(crate) borrowing_methods: FxHashMap<String, FxHashSet<String>>,
+    /// Methods whose receiver they CONSUME (`@consume`: the binding
+    /// is unusable afterwards — Rust's move rule, without `mut`).
+    pub(crate) consuming_methods: FxHashMap<String, FxHashSet<String>>,
+    /// (type, method) → required argument count (params minus `self`):
+    /// the arity check for method calls.
+    pub(crate) method_arities: FxHashMap<(String, String), usize>,
+    /// Borrowed bindings of the function being lowered: HIR binding
+    /// name -> the HIR names of the bindings whose storage it views.
+    /// Consumed by the borrow checker at the end of the function.
+    pub(crate) borrowed_bindings: FxHashMap<String, Vec<String>>,
     /// The enclosing function's return type is Str (the owned-return
     /// contract applies to its returns).
     pub(crate) current_fn_returns_str: bool,
@@ -95,6 +111,70 @@ pub struct Lower {
     pub(crate) set_literal_counter: u64,
 
     pub(crate) array_literal_counter: usize,
+}
+
+/// A type's source-level name as the stdlib names it in impl blocks
+/// (`Array`, `Map`, `Set`, or a struct's name — the generic ORIGIN for a
+/// specialization, which is where its impl methods are registered).
+pub(crate) fn type_name_of(tid: TypeId, registry: &TypeRegistry) -> Option<String> {
+    use doo_core::types::TypeKind;
+    let info = registry.get(tid)?;
+    match &info.kind {
+        TypeKind::Array { .. } => Some("Array".to_string()),
+        TypeKind::Map { .. } => Some("Map".to_string()),
+        TypeKind::Set { .. } => Some("Set".to_string()),
+        TypeKind::Struct { def } => Some(
+            registry
+                .struct_type_args(tid)
+                .map(|(origin, _)| origin)
+                .unwrap_or_else(|| def.name.resolve().to_string()),
+        ),
+        _ => None,
+    }
+}
+
+/// The Copy classification the borrow rules need: a value whose bits ARE
+/// its value (integers, floats, bools, chars) copies for free and never
+/// borrows; everything that owns heap storage (Str, collections, structs
+/// with owned fields, Optionals of owned values) does. Mirrors the
+/// ownership analyzer's `is_copy`, kept here because the HIR crate
+/// cannot depend on the analysis crate.
+pub(crate) fn is_copy_type(tid: TypeId, registry: &TypeRegistry) -> bool {
+    use doo_core::types::TypeKind;
+    fn go(tid: TypeId, registry: &TypeRegistry, seen: &mut Vec<TypeId>) -> bool {
+        if seen.contains(&tid) {
+            return false;
+        }
+        let Some(info) = registry.get(tid) else { return false };
+        match &info.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Int8
+            | TypeKind::Int16
+            | TypeKind::Int32
+            | TypeKind::Int64
+            | TypeKind::Int
+            | TypeKind::UInt8
+            | TypeKind::UInt16
+            | TypeKind::UInt32
+            | TypeKind::UInt64
+            | TypeKind::UInt
+            | TypeKind::Float32
+            | TypeKind::Float64 => true,
+            TypeKind::Optional { inner } => go(*inner, registry, seen),
+            TypeKind::Struct { def } => {
+                if registry.has_drop_method(def.name.resolve()) {
+                    return false;
+                }
+                seen.push(tid);
+                let r = def.fields.iter().all(|f| go(f.type_id, registry, seen));
+                seen.pop();
+                r
+            }
+            _ => false,
+        }
+    }
+    go(tid, registry, &mut Vec::new())
 }
 
 /// Lowering error.
@@ -133,6 +213,10 @@ impl Lower {
             iterated_bindings: Vec::new(),
             str_binding_heap: FxHashMap::default(),
             hoist_counter: 0,
+            borrowing_methods: FxHashMap::default(),
+            consuming_methods: FxHashMap::default(),
+            method_arities: FxHashMap::default(),
+            borrowed_bindings: FxHashMap::default(),
             current_fn_returns_str: false,
             type_var_table: constraints::TypeVarTable::new(),
             array_literal_counter: 0,
@@ -231,6 +315,7 @@ impl Lower {
                         | ast::ExprKind::MapLit(_)
                         | ast::ExprKind::SetLit(_)
                         | ast::ExprKind::StructLit { .. }
+                        | ast::ExprKind::Closure { .. }
                         | ast::ExprKind::Call { .. }
                         | ast::ExprKind::MethodCall { .. }
                         | ast::ExprKind::Binary { .. }
@@ -249,7 +334,15 @@ impl Lower {
             ast::ExprKind::ArrayLit(_) | ast::ExprKind::MapLit(_) | ast::ExprKind::SetLit(_) => {
                 true
             }
+            // A zero-field struct literal is a zero-sized value: no
+            // heap, no drop (hoisting it added a per-call drop to
+            // every Set.add — `insertIfAbsent(value, Unit {})`).
+            ast::ExprKind::StructLit { fields, .. } if fields.is_empty() => false,
             ast::ExprKind::StructLit { .. } => true,
+            // A closure literal is a heap object ({fn, env}); in an
+            // argument or discarded position it is a temporary that
+            // releases at the statement's end.
+            ast::ExprKind::Closure { .. } => true,
             ast::ExprKind::Binary { op, left, right } => {
                 // Concat materializes an owned Str temporary (the
                 // heap-ified concat result).
@@ -263,6 +356,16 @@ impl Lower {
                 // whose drop never runs otherwise (the missing
                 // coalesce-receiver destructor).
                 if matches!(op, ast::BinaryOp::NullCoalesce) {
+                    // A coalesce whose LEFT is a borrowed view (an
+                    // index read or an `@borrow` method on a
+                    // collection binding) is itself a view (or aliases
+                    // the fallback binding): it must NOT become an
+                    // owned `$own` temp — that temp's drop would free
+                    // the collection's storage. The borrow checker
+                    // rejects a freshly-owned fallback in this form.
+                    if self.left_is_borrow_view(left, registry) {
+                        return false;
+                    }
                     if self.expr_type_is_strish(expr) {
                         return true;
                     }
@@ -296,8 +399,8 @@ impl Lower {
                 // owner, the binding, whose drop runs at the
                 // statement's end.
                 let ty = self.peek_expr_type(expr, registry);
-                ty.map(|t| {
-                    matches!(
+                if let Some(t) = ty {
+                    return matches!(
                         registry.get(t).map(|i| i.kind.clone()),
                         Some(TypeKind::Str)
                             | Some(TypeKind::Struct { .. })
@@ -305,12 +408,168 @@ impl Lower {
                             | Some(TypeKind::Map { .. })
                             | Some(TypeKind::Set { .. })
                             | Some(TypeKind::Optional { .. })
-                    )
-                })
-                .unwrap_or(false)
+                    );
+                }
+                // Unresolved method result (`a.map(f).len()`: the
+                // element type depends on the closure). No std method
+                // returns its receiver, and views are `@borrow`, so a
+                // method result on a binding receiver that is not a
+                // view is an owning temporary (its drop is a no-op
+                // when the resolved type turns out to be a primitive).
+                if let ast::ExprKind::MethodCall { object, method, .. } = &expr.kind {
+                    if let ast::ExprKind::Ident(recv) = &object.kind {
+                        // Only a real binding's methods: module calls
+                        // (`Ptr.Read`, `Mem.Grow`, `Math.Abs`) have
+                        // their own contracts — Ptr.Read is a raw view.
+                        // Hoist temps (`$own*`) are bindings created by
+                        // this pass — not yet in var_types.
+                        let is_binding = recv.starts_with("$own")
+                            || self
+                                .var_types
+                                .contains_key(&self.resolve_name(&recv.clone()));
+                        if is_binding {
+                            return !self.left_is_borrow_view(expr, registry);
+                        }
+                    }
+                }
+                false
             }
         }
     }
+
+    /// AST-level test: is this expression a borrowed view (an index
+    /// read or an `@borrow` method call on a binding of collection
+    /// type)? Used by the hoister to keep views out of owned temps.
+    fn left_is_borrow_view(&mut self, expr: &ast::Expr, registry: &mut TypeRegistry) -> bool {
+        match &expr.kind {
+            ast::ExprKind::Index { object, .. } => {
+                matches!(object.kind, ast::ExprKind::Ident(_))
+            }
+            // A binding that is itself a view (`let got = m.get(1);
+            // got ?? fallback`).
+            ast::ExprKind::Ident(name) => self
+                .borrowed_bindings
+                .contains_key(&self.resolve_name(&name.clone())),
+            ast::ExprKind::MethodCall { object, method, .. } => {
+                let ast::ExprKind::Ident(name) = &object.kind else {
+                    return false;
+                };
+                let Some(tid) = self.peek_expr_type(object, registry) else {
+                    return false;
+                };
+                let _ = name;
+                type_name_of(tid, registry)
+                    .and_then(|tn| self.borrowing_methods.get(&tn).map(|ms| ms.contains(method)))
+                    .unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    /// Is this HIR expression a BORROWED VIEW of some binding's storage?
+    /// Returns the HIR names of the bindings it views when it is:
+    ///   - the index-get lang item (`a[i]`, `m[k]`) — views its receiver;
+    ///   - a raw index on a binding (the map index before monomorphization);
+    ///   - a call to an `@borrow` method on a binding (`a.first()`);
+    ///   - a binding that is itself borrowed (`let y = x` propagates);
+    ///   - `lhs ?? rhs` where lhs borrows — and rhs, when a binding,
+    ///     is viewed too (the result aliases whichever side won).
+    /// `None` means the expression owns its value (or is a plain copy).
+    pub(crate) fn borrow_sources_of(
+        &self,
+        expr: &HirExpr,
+        registry: &TypeRegistry,
+    ) -> Option<Vec<String>> {
+        match &expr.kind {
+            HirExprKind::Index { object, .. } => self.base_binding(object).map(|n| vec![n]),
+            HirExprKind::Call { func, args } => {
+                // The index-get lang item: `IndexGet(a, i)` (and the
+                // map form after monomorphization) views its receiver.
+                let is_index_get = matches!(&func.kind, HirExprKind::Local { name }
+                    | HirExprKind::Global { name } if name == "IndexGet" || name == "MapIndexGet");
+                if is_index_get {
+                    return args.first().and_then(|a| self.base_binding(a)).map(|n| vec![n]);
+                }
+                None
+            }
+            HirExprKind::MethodCall { receiver, method, .. } => {
+                let recv = self.base_binding(receiver)?;
+                // `var_types` only knows bindings that went through
+                // lower_stmt; loop lowering emits its hidden iterable
+                // (`__k_m_N`) as ready-made HIR, so fall back to the
+                // type carried on the receiver expression itself.
+                let recv_ty = self
+                    .var_types
+                    .get(&recv)
+                    .copied()
+                    .or(receiver.type_id)
+                    .filter(|t| *t != doo_core::types::builtin::ANY);
+                let ty_name = recv_ty.and_then(|t| type_name_of(t, registry))?;
+                let is_borrow = self
+                    .borrowing_methods
+                    .get(&ty_name)
+                    .map(|ms| ms.contains(method))
+                    .unwrap_or(false);
+                if is_borrow {
+                    Some(vec![recv])
+                } else {
+                    None
+                }
+            }
+            HirExprKind::Local { name } => self.borrowed_bindings.get(name).cloned(),
+            HirExprKind::BinOp { op, lhs, rhs } if *op == HirBinOp::NullCoalesce => {
+                let mut srcs = self.borrow_sources_of(lhs, registry)?;
+                if let Some(r) = self.base_binding(rhs) {
+                    if !srcs.contains(&r) {
+                        srcs.push(r);
+                    }
+                }
+                Some(srcs)
+            }
+            _ => None,
+        }
+    }
+
+    /// Ownership for a loop's element binding (`for x in a`, `for k, v
+    /// in m`): a borrowed view of the hidden iterable binding when the
+    /// element type owns heap storage; a plain copy otherwise.
+    pub(crate) fn loop_element_ownership(
+        &mut self,
+        var: &str,
+        value: &HirExpr,
+        elem_type: Option<TypeId>,
+        registry: &TypeRegistry,
+    ) -> Ownership {
+        let owns_heap = elem_type
+            .map(|t| !is_copy_type(t, registry))
+            .unwrap_or(false);
+        if std::env::var("DOO_DEBUG_TEMPS").is_ok() {
+            eprintln!(
+                "[loop-elem] {} elem_type={:?} owns_heap={} sources={:?}",
+                var,
+                elem_type.map(|t| registry.display_name(t)),
+                owns_heap,
+                self.borrow_sources_of(value, registry)
+            );
+        }
+        if owns_heap {
+            if let Some(srcs) = self.borrow_sources_of(value, registry) {
+                self.borrowed_bindings.insert(var.to_string(), srcs);
+                return Ownership::Borrowed { mutable: false };
+            }
+        }
+        Ownership::Owned
+    }
+
+    /// The binding an expression reads its storage from, when that is a
+    /// plain local (the index/method receiver forms that can borrow).
+    fn base_binding(&self, expr: &HirExpr) -> Option<String> {
+        match &expr.kind {
+            HirExprKind::Local { name } => Some(name.clone()),
+            _ => None,
+        }
+    }
+
 
     /// A type peek WITHOUT lowering: identifiers through var_types;
     /// standalone function calls resolve through the pre-collected
@@ -321,6 +580,28 @@ impl Lower {
         match &expr.kind {
             ast::ExprKind::Ident(name) => {
                 self.var_types.get(&self.resolve_name(name)).copied()
+            }
+            // A method call's return type through the method tables
+            // (the receiver's type decides the instantiation).
+            ast::ExprKind::MethodCall { object, method, .. } => {
+                let recv_ty = self.peek_expr_type(object, registry)?;
+                return self.infer_method_call_type(
+                    recv_ty,
+                    method,
+                    &mut Vec::new(),
+                    registry,
+                );
+            }
+            // `view ?? fallback` has the payload's type.
+            ast::ExprKind::Binary { left, op, .. }
+                if matches!(op, ast::BinaryOp::NullCoalesce) =>
+            {
+                let t = self.peek_expr_type(left, registry)?;
+                match registry.get(t).map(|i| i.kind.clone()) {
+                    Some(doo_core::types::TypeKind::Optional { inner }) => Some(inner),
+                    Some(doo_core::types::TypeKind::Result { ok, .. }) => Some(ok),
+                    _ => Some(t),
+                }
             }
             // A standalone call's declared return annotation, resolved
             // through the registry. A call result of an owning kind in
@@ -419,11 +700,24 @@ impl Lower {
     }
 
     fn hoist_in_expr(&mut self, expr: &mut ast::Expr, hoists: &mut Vec<ast::Stmt>, registry: &mut TypeRegistry) {
+        let expr_is_strish = self.expr_type_is_strish(expr);
         match &mut expr.kind {
             ast::ExprKind::Call { func, args } => {
                 self.hoist_in_expr(func, hoists, registry);
+                // The payload-wrapping constructors (`Some(x)`, `Ok(x)`,
+                // `Err(x)`) MOVE their argument into the result. A
+                // hoisted owned temp would drop the moved bytes at the
+                // statement's end — the result's nested field boxes
+                // then dangled (`Some(Q { value: n })` dropped `n`
+                // early and the unwrapped value read freed memory).
+                let consumes_payload = matches!(&func.kind, ast::ExprKind::Ident(n)
+                    if matches!(n.as_str(), "Some" | "Ok" | "Err"));
                 for a in args.iter_mut() {
-                    self.hoist_one_arg(a, hoists, registry);
+                    if consumes_payload {
+                        self.hoist_in_expr(a, hoists, registry);
+                    } else {
+                        self.hoist_one_arg(a, hoists, registry);
+                    }
                 }
             }
             ast::ExprKind::MethodCall { object, args, .. } => {
@@ -449,7 +743,30 @@ impl Lower {
                     self.hoist_one_arg(a, hoists, registry);
                 }
             }
-            ast::ExprKind::Binary { left, right, .. } => {
+            ast::ExprKind::Binary { left, right, op } => {
+                // `view ?? fallback` (a borrowed read on the left): the
+                // whole coalesce is a view and must never become an
+                // owned temp. The fallback, when it is an owning
+                // expression, becomes an `$own_ext` temp instead — the
+                // drop inserter releases it at the view binding's last
+                // use (Rust's temporary lifetime extension), so it is
+                // dropped exactly once whether or not it wins.
+                if matches!(op, ast::BinaryOp::NullCoalesce)
+                    && self.left_is_borrow_view(left, registry)
+                {
+                    self.hoist_in_expr(left, hoists, registry);
+                    self.hoist_in_expr(right, hoists, registry);
+                    if !matches!(right.kind, ast::ExprKind::Ident(_))
+                        && (expr_is_strish
+                            || self.expr_type_is_strish(right)
+                            || self.expr_owning_kind(right, registry))
+                    {
+                        let heapify = (expr_is_strish || self.expr_type_is_strish(right))
+                            && !self.str_expr_is_heap(right);
+                        self.hoist_one_as(right, hoists, registry, "$own_ext", heapify);
+                    }
+                    return;
+                }
                 self.hoist_in_expr(left, hoists, registry);
                 self.hoist_in_expr(right, hoists, registry);
             }
@@ -550,12 +867,42 @@ impl Lower {
         if !self.arg_needs_hoisting(arg, registry) {
             return;
         }
+        self.hoist_one_as(arg, hoists, registry, "$own", false);
+    }
+
+    /// Bind `arg` to a fresh compiler temp (`$own` / `$own_ext`) and
+    /// replace it with the temp's name. `heapify` wraps a static Str
+    /// value as `value + ""` so the temp owns a heap string (a
+    /// coalesce result must be uniformly heap or uniformly static).
+    fn hoist_one_as(
+        &mut self,
+        arg: &mut ast::Expr,
+        hoists: &mut Vec<ast::Stmt>,
+        _registry: &mut TypeRegistry,
+        prefix: &str,
+        heapify: bool,
+    ) {
         self.hoist_counter += 1;
-        let name = format!("$own{}", self.hoist_counter);
+        let name = format!("{}{}", prefix, self.hoist_counter);
         let value = std::mem::replace(
             arg,
             ast::Expr::new(ast::ExprKind::IntLit(0), doo_core::Span::dummy()),
         );
+        let value = if heapify {
+            ast::Expr::new(
+                ast::ExprKind::Binary {
+                    left: Box::new(value),
+                    op: ast::BinaryOp::Add,
+                    right: Box::new(ast::Expr::new(
+                        ast::ExprKind::StrLit(String::new()),
+                        doo_core::Span::dummy(),
+                    )),
+                },
+                doo_core::Span::dummy(),
+            )
+        } else {
+            value
+        };
         hoists.push(ast::Stmt::new(
             ast::StmtKind::Let {
                 // Mutable: hoisted temps may receive `mut self` method
@@ -599,6 +946,7 @@ impl Lower {
     /// function's ABI).
     pub(crate) fn begin_function_scope(&mut self, param_names: &[String]) {
         self.bound_names.clear();
+        self.borrowed_bindings.clear();
         self.scope_stack.clear();
         self.push_scope();
         for p in param_names {
@@ -941,6 +1289,29 @@ impl Lower {
                             (assoc_type.clone(), f.name.clone()),
                             f.param_muts.first().copied().unwrap_or(false),
                         );
+                        if f.decorators.iter().any(|d| d.name == "borrow") {
+                            self.borrowing_methods
+                                .entry(assoc_type.clone())
+                                .or_default()
+                                .insert(f.name.clone());
+                        }
+                        if f.decorators.iter().any(|d| d.name == "consume") {
+                            self.consuming_methods
+                                .entry(assoc_type.clone())
+                                .or_default()
+                                .insert(f.name.clone());
+                        }
+                        self.method_arities.insert(
+                            (assoc_type.clone(), f.name.clone()),
+                            f.params.len().saturating_sub(1),
+                        );
+                        // A destructor opts the type out of Copy for
+                        // every decision made DURING lowering (loop
+                        // elements, view bindings) — not only for the
+                        // post-monorphization ownership analysis.
+                        if f.name == "drop" {
+                            registry.mark_has_drop_method(&assoc_type);
+                        }
                     } else {
                         // Standalone function only
                         self.known_functions.insert(f.name.clone());
@@ -961,6 +1332,25 @@ impl Lower {
                             (impl_decl.struct_name.clone(), method.name.clone()),
                             method.param_muts.first().copied().unwrap_or(false),
                         );
+                        if method.decorators.iter().any(|d| d.name == "borrow") {
+                            self.borrowing_methods
+                                .entry(impl_decl.struct_name.clone())
+                                .or_default()
+                                .insert(method.name.clone());
+                        }
+                        if method.decorators.iter().any(|d| d.name == "consume") {
+                            self.consuming_methods
+                                .entry(impl_decl.struct_name.clone())
+                                .or_default()
+                                .insert(method.name.clone());
+                        }
+                        self.method_arities.insert(
+                            (impl_decl.struct_name.clone(), method.name.clone()),
+                            method.params.len().saturating_sub(1),
+                        );
+                        if method.name == "drop" {
+                            registry.mark_has_drop_method(&impl_decl.struct_name);
+                        }
                     }
                 }
                 _ => {}

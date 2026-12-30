@@ -137,7 +137,20 @@ impl Parser {
                     // Generic instantiation of a named type — std structs
                     // (Array<T>) and user generics. The args are kept and
                     // resolve to a registered specialization.
-                    return Ok(TypeExpr::new(TypeExprKind::Generic { name, args }, start));
+                    let generic = TypeExpr::new(TypeExprKind::Generic { name, args }, start);
+                    // `Name<T, U>?` is the Optional of the specialization,
+                    // the same postfix marker the plain `T?` form accepts
+                    // below (returning here skipped it, so `Pair<K, V>?`
+                    // parsed as a bare Pair and the signature lost its
+                    // body).
+                    if self.check(TokenKind::Question) {
+                        self.advance();
+                        return Ok(TypeExpr::new(
+                            TypeExprKind::Optional(Box::new(generic)),
+                            start,
+                        ));
+                    }
+                    return Ok(generic);
                 }
             }
         }
