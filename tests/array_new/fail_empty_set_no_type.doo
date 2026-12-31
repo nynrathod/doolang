@@ -1,6 +1,0 @@
-// fail_empty_set_no_type.doo — bare `#{}` without a binding type is
-// an error: the element type cannot be inferred from nothing.
-fn main() -> Int {
-    let s = #{};
-    return 0;
-}

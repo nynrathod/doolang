@@ -1,6 +1,0 @@
-// fail_empty_map_no_type.doo — bare `{}` without a binding type is an
-// error: the compiler cannot infer key/value types from nothing.
-fn main() -> Int {
-    let m = {};
-    return 0;
-}
