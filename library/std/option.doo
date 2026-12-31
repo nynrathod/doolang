@@ -1,7 +1,7 @@
 // Option — Standard optional type.
 // Some(T) and None are language-level expression keywords.
 // The compiler handles this type intrinsically.
-enum Option<T> {
+pub enum Option<T> {
     Some(T),
     None
 }

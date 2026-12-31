@@ -1,0 +1,77 @@
+pub struct Str {
+    #data: Int
+    #len: Int
+}
+
+@extern("c", "strlen")
+pub fn doo_str_len(ptr: Int) -> Int => 0;
+
+@extern("c", "malloc")
+pub fn doo_str_alloc(size: Int) -> Int => 0;
+
+@extern("c", "memcpy")
+pub fn doo_str_copy(dst: Int, src: Int, n: Int) -> Void => nil;
+
+@extern("c", "free")
+pub fn doo_str_free(ptr: Int) -> Void => nil;
+
+@extern("c", "strcmp")
+pub fn doo_str_cmp(a: Int, b: Int) -> Int => 0;
+
+impl Str {
+    pub fn len(self) -> Int {
+        return self.len;
+    }
+
+    pub fn is_empty(self) -> Bool {
+        return self.len == 0;
+    }
+
+    pub fn concat(self, other: Str) -> Str {
+        let new_len = self.len + other.len;
+        let result = doo_str_alloc(new_len + 1);
+        doo_str_copy(result, self.data, self.len);
+        doo_str_copy(result + self.len, other.data, other.len + 1);
+        return Str { data: result, len: new_len };
+    }
+
+    pub fn equals(self, other: Str) -> Bool {
+        if self.len != other.len {
+            return false;
+        }
+        return doo_str_cmp(self.data, other.data) == 0;
+    }
+
+    @extern("doo_string", "doo_string_clone")
+    pub fn clone(self) -> Str => "";
+
+    @extern("doo_string", "doo_string_substring")
+    pub fn substring(self, start: Int, end: Int) -> Str => "";
+
+    @extern("doo_string", "doo_string_index_of")
+    pub fn index_of(self, needle: Str) -> Int => 0;
+
+    @extern("doo_string", "doo_string_to_upper")
+    pub fn to_upper(self) -> Str => "";
+
+    @extern("doo_string", "doo_string_to_lower")
+    pub fn to_lower(self) -> Str => "";
+
+    @extern("doo_string", "doo_string_trim")
+    pub fn trim(self) -> Str => "";
+
+    @extern("doo_string", "doo_string_replace_all")
+    pub fn replace(self, old: Str, new: Str) -> Str => "";
+
+    @extern("doo_string", "doo_string_contains")
+    pub fn contains(self, needle: Str) -> Bool => false;
+
+    @extern("doo_string", "doo_string_starts_with")
+    pub fn starts_with(self, prefix: Str) -> Bool => false;
+
+    @extern("doo_string", "doo_string_ends_with")
+    pub fn ends_with(self, suffix: Str) -> Bool => false;
+
+    @extern("doo_string", "doo_string_split")
+    pub fn split(self, delimiter: Str) -> Array<Str> => [];
+}

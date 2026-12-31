@@ -1,6 +1,6 @@
 // One Map — the std generic hash map (Rust HashMap role).
 //
-// Architecture (mirrors std Array.doo):
+// Architecture (mirrors std array.doo):
 //   Core declares the panic ABI, Mem the realloc ABI, Ptr the raw
 //   memory ABI, Hash the key-hashing protocol, and this file is the
 //   ONLY place with the hash-table algorithm — open addressing with
@@ -35,7 +35,7 @@
 // bounds): a key implements
 //   fn hashInto(self, seed: Int) -> Int
 //   fn eq(self, other: Self) -> Bool
-// Int, Float, Bool and Str implement them in std/Hash.doo; a user
+// Int, Float, Bool and Str implement them in std/hash.doo; a user
 // struct implements them on its own impl block. The compiler rejects
 // Map<K, V> whose K lacks the protocol. Hashing is SipHash-1-3 with a
 // fresh OS-random key per map — BOTH seed words feed every hash (the
@@ -54,30 +54,30 @@
 // iteration; the loop holds the map borrowed, so the views live as
 // long as the loop.
 
-struct Map<K, V> {
-    entries: Int,
-    ecap: Int,
-    idx: Int,
-    cap: Int,
-    len: Int,
-    seed: Int,
-    seed2: Int,
+pub struct Map<K, V> {
+    #entries: Int,
+    #ecap: Int,
+    #idx: Int,
+    #cap: Int,
+    #len: Int,
+    #seed: Int,
+    #seed2: Int,
 }
 
 // One OS-entropy word for the map's hash key (salt distinguishes the
 // two words of one map's key so they are drawn independently).
 @extern("doo_core", "doo_random_u64")
-fn RandomWord(salt: Int) -> Int;
+pub fn random_word(salt: Int) -> Int;
 
 // Index lang items: the desugar targets for m[key] and m[key] = v.
 // Bounds/missing-key panics live HERE, in std — never in codegen.
 @lang("map_index_get")
-fn MapIndexGet<K, V>(m: Map<K, V>, key: K) -> V {
+pub fn map_index_get<K, V>(m: Map<K, V>, key: K) -> V {
     return m.at(key);
 }
 
 @lang("map_index_set")
-fn MapIndexSet<K, V>(mut m: Map<K, V>, key: K, val: V) -> Void {
+pub fn map_index_set<K, V>(mut m: Map<K, V>, key: K, val: V) -> Void {
     m.set(key, val);
 }
 
@@ -88,9 +88,9 @@ impl Map<K, V> {
     // ====================================================================
 
     @inline
-    fn ksz(self) -> Int { return Ptr.SizeOf(K); }
+    fn ksz(self) -> Int { return ptr::size_of(K); }
     @inline
-    fn vsz(self) -> Int { return Ptr.SizeOf(V); }
+    fn vsz(self) -> Int { return ptr::size_of(V); }
 
     // Round a byte size up to a multiple of 8. The explicit bound
     // keeps `n + 7` overflow-checked; n comes from Ptr.SizeOf, so the
@@ -98,7 +98,7 @@ impl Map<K, V> {
     @inline
     fn pad8(self, n: Int) -> Int {
         if n < 0 || n > 9223372036854775807 - 7 {
-            Panic("map layout overflow");
+            panic("map layout overflow");
         };
         return (n + 7) / 8 * 8;
     }
@@ -111,17 +111,17 @@ impl Map<K, V> {
 
     // Byte offset of entry i's hash / key / value.
     @inline
-    fn hashOff(self, i: Int) -> Int { return i * self.stride(); }
+    fn hash_off(self, i: Int) -> Int { return i * self.stride(); }
     @inline
-    fn keyOff(self, i: Int) -> Int { return i * self.stride() + 8; }
+    fn key_off(self, i: Int) -> Int { return i * self.stride() + 8; }
     @inline
-    fn valOff(self, i: Int) -> Int {
+    fn val_off(self, i: Int) -> Int {
         return i * self.stride() + 8 + self.pad8(self.ksz());
     }
 
     @inline
-    fn entryHash(self, i: Int) -> Int {
-        return Ptr.Read(Int, self.entries + self.hashOff(i), 0);
+    fn entry_hash(self, i: Int) -> Int {
+        return ptr::read(Int, self.entries + self.hash_off(i), 0);
     }
     // Owned snapshots — the uniform call contract (every returned
     // value is owned by the caller). Raw reads here handed out the
@@ -130,8 +130,8 @@ impl Map<K, V> {
     // probe path compares via DIRECT arguments (never bound), which
     // never hit the drop machinery.
     @inline
-    fn entryKey(self, i: Int) -> K {
-        return Ptr.CloneValue(K, Ptr.Read(K, self.entries + self.keyOff(i), 0));
+    fn entry_key(self, i: Int) -> K {
+        return ptr::clone_value(K, ptr::read(K, self.entries + self.key_off(i), 0));
     }
     // Borrowed read for PROBE comparisons and byte-copying consumers
     // (toString, concat operands): the raw slot value — for Str and
@@ -144,37 +144,37 @@ impl Map<K, V> {
     // the 100k-lookup Str-key probe).
     @inline
     @borrow
-    fn entryKeyRaw(self, i: Int) -> K {
-        return Ptr.Read(K, self.entries + self.keyOff(i), 0);
+    fn entry_key_raw(self, i: Int) -> K {
+        return ptr::read(K, self.entries + self.key_off(i), 0);
     }
     @inline
-    fn entryVal(self, i: Int) -> V {
-        return Ptr.CloneValue(V, Ptr.Read(V, self.entries + self.valOff(i), 0));
+    fn entry_val(self, i: Int) -> V {
+        return ptr::clone_value(V, ptr::read(V, self.entries + self.val_off(i), 0));
     }
     // Borrowed read — the same direct-argument contract as entryKeyRaw.
     @inline
     @borrow
-    fn entryValRaw(self, i: Int) -> V {
-        return Ptr.Read(V, self.entries + self.valOff(i), 0);
+    fn entry_val_raw(self, i: Int) -> V {
+        return ptr::read(V, self.entries + self.val_off(i), 0);
     }
     @inline
-    fn setEntryKey(self, i: Int, key: K) -> Void {
-        Ptr.Write(K, self.entries + self.keyOff(i), 0, key);
+    fn set_entry_key(self, i: Int, key: K) -> Void {
+        ptr::write(K, self.entries + self.key_off(i), 0, key);
     }
     @inline
-    fn setEntryVal(self, i: Int, val: V) -> Void {
-        Ptr.Write(V, self.entries + self.valOff(i), 0, val);
+    fn set_entry_val(self, i: Int, val: V) -> Void {
+        ptr::write(V, self.entries + self.val_off(i), 0, val);
     }
 
     // One-element drops: the exactly-once guarantee for replaced and
     // removed entries. Copy keys/values are no-ops.
     @inline
-    fn dropKeyAt(self, i: Int) -> Void {
-        Ptr.DropRange(K, self.entries + self.keyOff(i), 0, 1);
+    fn drop_key_at(self, i: Int) -> Void {
+        ptr::drop_range(K, self.entries + self.key_off(i), 0, 1);
     }
     @inline
-    fn dropValAt(self, i: Int) -> Void {
-        Ptr.DropRange(V, self.entries + self.valOff(i), 0, 1);
+    fn drop_val_at(self, i: Int) -> Void {
+        ptr::drop_range(V, self.entries + self.val_off(i), 0, 1);
     }
 
     // ====================================================================
@@ -190,20 +190,20 @@ impl Map<K, V> {
     // NaN keys are rejected inside Float.hashInto (hashOf stays
     // generic — `key != key` would not compile for struct keys).
     @inline
-    fn hashOf(self, key: K) -> Int {
-        return key.hashInto(self.seed, self.seed2);
+    fn hash_of(self, key: K) -> Int {
+        return key.hash_into(self.seed, self.seed2);
     }
 
     // Key equality through the key's own eq (the Eq trait).
     @inline
-    fn keyEq(self, a: K, b: K) -> Bool {
+    fn key_eq(self, a: K, b: K) -> Bool {
         return a.eq(b);
     }
 
     // Low-bit mask indexing: cap is a power of two, so the mask is the
     // modulus — no division, non-negative for negative hashes too.
     @inline
-    fn bucketOf(self, h: Int) -> Int {
+    fn bucket_of(self, h: Int) -> Int {
         return h & (self.cap - 1);
     }
 
@@ -230,7 +230,7 @@ impl Map<K, V> {
     // ====================================================================
 
     @inline
-    fn tagOf(self, h: Int) -> Int {
+    fn tag_of(self, h: Int) -> Int {
         // The hash's high bits (Doo has no shift operators — the
         // division IS the logical shift for the non-negative words,
         // and any deterministic function works as long as encode and
@@ -241,28 +241,28 @@ impl Map<K, V> {
     }
 
     @inline
-    fn wordOf(self, h: Int, e: Int) -> Int {
-        return (self.tagOf(h) * 4294967296) + e;
+    fn word_of(self, h: Int, e: Int) -> Int {
+        return (self.tag_of(h) * 4294967296) + e;
     }
 
     @inline
-    fn wordEntry(self, w: Int) -> Int {
+    fn word_entry(self, w: Int) -> Int {
         return w & 4294967295;
     }
 
     @inline
-    fn findEntryWith(self, h: Int, key: K) -> Int {
+    fn find_entry_with(self, h: Int, key: K) -> Int {
         if self.len == 0 {
             return -1;
         };
-        let tag = self.tagOf(h);
-        let mut b = self.bucketOf(h);
+        let tag = self.tag_of(h);
+        let mut b = self.bucket_of(h);
         for _ in 0..self.cap {
-            let w = Ptr.Read(Int, self.idx, b);
+            let w = ptr::read(Int, self.idx, b);
             if w >= 0 {
                 if (w / 4294967296) == tag {
-                    let e = self.wordEntry(w);
-                    if self.keyEq(self.entryKeyRaw(e), key) {
+                    let e = self.word_entry(w);
+                    if self.key_eq(self.entry_key_raw(e), key) {
                         return e;
                     };
                 };
@@ -279,19 +279,19 @@ impl Map<K, V> {
     }
 
     @inline
-    fn findEntry(self, key: K) -> Int {
-        return self.findEntryWith(self.hashOf(key), key);
+    fn find_entry(self, key: K) -> Int {
+        return self.find_entry_with(self.hash_of(key), key);
     }
 
     // Bucket for a NEW key: the first empty or tombstone slot in the
     // probe chain. Filling a tombstone keeps the chain walkable (the
     // slot stays occupied), so it is both correct and self-cleaning.
     @inline
-    fn bucketForNew(self, h: Int) -> Int {
-        let mut b = self.bucketOf(h);
+    fn bucket_for_new(self, h: Int) -> Int {
+        let mut b = self.bucket_of(h);
         for _ in 0..self.cap {
             // Any negative word (EMPTY or TOMBSTONE) is insertable.
-            if Ptr.Read(Int, self.idx, b) < 0 {
+            if ptr::read(Int, self.idx, b) < 0 {
                 return b;
             };
             b = b + 1;
@@ -299,84 +299,84 @@ impl Map<K, V> {
                 b = 0;
             };
         };
-        Panic("map invariant violated: no empty bucket under the load factor");
+        panic("map invariant violated: no empty bucket under the load factor");
         return 0;
     }
 
     // Rebuild the bucket table at `newCap` from the stored entry
     // hashes. Also used after removal (entry indices shifted).
-    fn rehashTo(mut self, newCap: Int) -> Void {
-        if newCap <= 0 {
+    fn rehash_to(mut self, new_cap: Int) -> Void {
+        if new_cap <= 0 {
             return;
         };
-        if newCap > 1152921504606846975 / 8 {
-            Panic("capacity overflow");
+        if new_cap > 1152921504606846975 / 8 {
+            panic("capacity overflow");
         };
-        let newIdx = Mem.Grow(0, 0, newCap, 8);
-        if newIdx == 0 {
-            Panic("allocation failed");
+        let new_idx = mem::grow(0, 0, new_cap, 8);
+        if new_idx == 0 {
+            panic("allocation failed");
         };
-        for i in 0..newCap {
-            Ptr.Write(Int, newIdx, i, -1);
+        for i in 0..new_cap {
+            ptr::write(Int, new_idx, i, -1);
         };
         if self.idx != 0 {
-            Mem.Free(self.idx);
+            mem::free(self.idx);
         };
-        self.idx = newIdx;
-        self.cap = newCap;
+        self.idx = new_idx;
+        self.cap = new_cap;
         for e in 0..self.len {
-            let h = self.entryHash(e);
-            let b = self.bucketForNew(h);
-            Ptr.Write(Int, self.idx, b, self.wordOf(h, e));
+            let h = self.entry_hash(e);
+            let b = self.bucket_for_new(h);
+            ptr::write(Int, self.idx, b, self.word_of(h, e));
         };
     }
 
     // Keep the load factor under 7/8 (the hashbrown threshold).
-    fn ensureBuckets(mut self) -> Void {
+    fn ensure_buckets(mut self) -> Void {
         if self.cap == 0 {
-            self.rehashTo(8);
+            self.rehash_to(8);
             return;
         };
         if (self.len + 1) * 8 > self.cap * 7 {
-            self.rehashTo(self.cap * 2);
+            self.rehash_to(self.cap * 2);
         };
     }
 
     // Grow the entry buffer geometrically.
-    fn ensureEntryBuf(mut self) -> Void {
+    fn ensure_entry_buf(mut self) -> Void {
         if self.len < self.ecap {
             return;
         };
-        let newEcap: Int = if self.ecap == 0 {
+        let new_ecap: Int = if self.ecap == 0 {
             4
         } else {
             self.ecap * 2
         };
         // The packed probe word carries a 31-bit entry index — the
         // hard entry-count bound of this table architecture.
-        if newEcap > 2147483647 {
-            Panic("capacity overflow");
+        if new_ecap > 2147483647 {
+            panic("capacity overflow");
         };
-        if newEcap > 9223372036854775807 / self.stride() {
-            Panic("capacity overflow");
+        if new_ecap > 9223372036854775807 / self.stride() {
+            panic("capacity overflow");
         };
-        let grown = Mem.Grow(self.entries, self.ecap, newEcap, self.stride());
+        let grown = mem::grow(self.entries, self.ecap, new_ecap, self.stride());
         if grown == 0 {
-            Panic("allocation failed");
+            panic("allocation failed");
         };
         self.entries = grown;
-        self.ecap = newEcap;
+        self.ecap = new_ecap;
     }
 
     // Append a new entry with the given hash and key (value slot left
     // uninitialized) and link it into the bucket table. Caller
     // guarantees ensureBuckets/ensureEntryBuf ran: cap >= 8.
-    fn insertEntry(mut self, h: Int, key: K) -> Int {
+    fn insert_entry(mut self, h: Int, key: K) -> Int {
         let e = self.len;
-        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
-        self.setEntryKey(e, key);
-        let b = self.bucketForNew(h);
-        Ptr.Write(Int, self.idx, b, self.wordOf(h, e));
+        ptr::write(Int, self.entries + self.hash_off(e), 0, h);
+        self.set_entry_key(e, key);
+        let b = self.bucket_for_new(h);
+        ptr::write(Int, self.idx, b, self.word_of(h, e));
         self.len = e + 1;
         return e;
     }
@@ -385,15 +385,15 @@ impl Map<K, V> {
     // Construction
     // ====================================================================
 
-    fn new() -> Map<K, V> {
+    pub fn new() -> Map<K, V> {
         return Map {
             entries: 0,
             ecap: 0,
             idx: 0,
             cap: 0,
             len: 0,
-            seed: RandomWord(1),
-            seed2: RandomWord(2),
+            seed: random_word(1),
+            seed2: random_word(2),
         };
     }
 
@@ -401,16 +401,16 @@ impl Map<K, V> {
     // Reserves BOTH the bucket table (n under the 7/8 load factor,
     // rounded up to a power of two) and the entry buffer (n entries) —
     // the Rust HashMap::with_capacity contract.
-    fn withCapacity(n: Int) -> Map<K, V> {
-        // NOTE: called as Map.withCapacity(n) — a STATIC constructor
+    pub fn with_capacity(n: Int) -> Map<K, V> {
+        // NOTE: called as Map::with_capacity(n) — a static constructor
         // call, so `self` is never bound. Everything here is computed
         // from the impl's type parameters directly.
         if n < 0 {
-            Panic("capacity overflow");
+            panic("capacity overflow");
         };
         // Entry stride, computed locally (stride() needs self).
-        let ksz = (Ptr.SizeOf(K) + 7) / 8 * 8;
-        let vsz = (Ptr.SizeOf(V) + 7) / 8 * 8;
+        let ksz = (ptr::size_of(K) + 7) / 8 * 8;
+        let vsz = (ptr::size_of(V) + 7) / 8 * 8;
         let stride = 8 + ksz + vsz;
         let mut result = Map {
             entries: 0,
@@ -418,8 +418,8 @@ impl Map<K, V> {
             idx: 0,
             cap: 0,
             len: 0,
-            seed: RandomWord(1),
-            seed2: RandomWord(2),
+            seed: random_word(1),
+            seed2: random_word(2),
         };
         if n > 0 {
             // Two explicit bounds: the entry buffer (n * stride) and
@@ -427,10 +427,10 @@ impl Map<K, V> {
             // — n <= 2^59 keeps every multiplication in the loop below
             // the overflow line; no allocation of that size can exist).
             if n > 1152921504606846975 / 16 {
-                Panic("capacity overflow");
+                panic("capacity overflow");
             };
             if n > 9223372036854775807 / stride {
-                Panic("capacity overflow");
+                panic("capacity overflow");
             };
             // Bucket table: n entries need n*8/7 buckets, power of two.
             let mut cap = 8;
@@ -440,23 +440,23 @@ impl Map<K, V> {
                 };
                 cap = cap * 2;
             };
-            result.rehashTo(cap);
+            result.rehash_to(cap);
             // Entry buffer: exactly n entries, no geometric regrowth
             // until n is exceeded.
-            result.entries = Mem.Grow(0, 0, n, stride);
+            result.entries = mem::grow(0, 0, n, stride);
             if result.entries == 0 {
-                Panic("allocation failed");
+                panic("allocation failed");
             };
             result.ecap = n;
         };
         return result;
     }
 
-    fn len(self) -> Int {
+    pub fn len(self) -> Int {
         return self.len;
     }
 
-    fn isEmpty(self) -> Bool {
+    pub fn is_empty(self) -> Bool {
         return self.len == 0;
     }
 
@@ -464,15 +464,15 @@ impl Map<K, V> {
     // reallocation (the Rust HashMap::capacity contract), not the
     // bucket count. The bound is the smaller of the entry buffer and
     // the 7/8 load-factor limit of the bucket table.
-    fn capacity(self) -> Int {
+    pub fn capacity(self) -> Int {
         if self.cap == 0 {
             return 0;
         };
-        let byLoad = self.cap / 8 * 7;
-        if self.ecap < byLoad {
+        let by_load = self.cap / 8 * 7;
+        if self.ecap < by_load {
             return self.ecap;
         };
-        return byLoad;
+        return by_load;
     }
 
     // ====================================================================
@@ -492,8 +492,8 @@ impl Map<K, V> {
     // exist beyond it (regression: /tmp/tomb_repro2 pattern —
     // re-setting survivors of a mass removal duplicated them).
     @inline
-    fn set(mut self, key: K, val: V) -> Void {
-        let h = self.hashOf(key);
+    pub fn set(mut self, key: K, val: V) -> Void {
+        let h = self.hash_of(key);
         // ONE tombstone-correct scan finds an existing entry AND
         // remembers the insert candidate (first tombstone, else the
         // first empty slot). Growth happens ONLY on a miss, and the
@@ -504,10 +504,10 @@ impl Map<K, V> {
         let mut tomb = -1;
         let mut slot = -1;
         if self.len > 0 {
-            let tag = self.tagOf(h);
-            let mut b = self.bucketOf(h);
+            let tag = self.tag_of(h);
+            let mut b = self.bucket_of(h);
             for _ in 0..self.cap {
-                let w = Ptr.Read(Int, self.idx, b);
+                let w = ptr::read(Int, self.idx, b);
                 if w < 0 {
                     // NEGATIVE: empty (nothing lies beyond an empty
                     // slot in a probe chain) or tombstone — remember
@@ -522,8 +522,8 @@ impl Map<K, V> {
                     };
                 } else {
                     if (w / 4294967296) == tag {
-                        let e = self.wordEntry(w);
-                        if self.keyEq(self.entryKeyRaw(e), key) {
+                        let e = self.word_entry(w);
+                        if self.key_eq(self.entry_key_raw(e), key) {
                             found = e;
                             break;
                         };
@@ -538,15 +538,15 @@ impl Map<K, V> {
         if found >= 0 {
             // Replace: the OLD stored value drops exactly once; the
             // incoming value stores an owned clone. No growth work.
-            self.dropValAt(found);
-            self.setEntryVal(found, val);
+            self.drop_val_at(found);
+            self.set_entry_val(found, val);
             return;
         };
-        let oldCap = self.cap;
-        self.ensureBuckets();
-        self.ensureEntryBuf();
+        let old_cap = self.cap;
+        self.ensure_buckets();
+        self.ensure_entry_buf();
         let mut at = -1;
-        if self.cap == oldCap {
+        if self.cap == old_cap {
             // No rehash: the scan's candidate slot is still valid.
             if tomb >= 0 {
                 at = tomb;
@@ -557,30 +557,30 @@ impl Map<K, V> {
             // The table rehashed — re-probe for an insertable slot
             // (the only path that pays a second scan, and only on the
             // O(log n) growth boundaries).
-            at = self.bucketForNew(h);
+            at = self.bucket_for_new(h);
         };
         if at < 0 {
             // The scan never ran (an empty table needs no probe) or
             // exhausted without a candidate — take a direct probe.
-            at = self.bucketForNew(h);
+            at = self.bucket_for_new(h);
         };
         if at < 0 {
-            Panic("map invariant violated: no empty bucket under the load factor");
+            panic("map invariant violated: no empty bucket under the load factor");
         };
         let e = self.len;
         if e >= 2147483647 {
-            Panic("capacity overflow");
+            panic("capacity overflow");
         };
-        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
-        self.setEntryKey(e, key);
-        Ptr.Write(Int, self.idx, at, self.wordOf(h, e));
+        ptr::write(Int, self.entries + self.hash_off(e), 0, h);
+        self.set_entry_key(e, key);
+        ptr::write(Int, self.idx, at, self.word_of(h, e));
         self.len = e + 1;
-        self.setEntryVal(e, val);
+        self.set_entry_val(e, val);
     }
 
     @inline
-    fn has(self, key: K) -> Bool {
-        return self.findEntry(key) >= 0;
+    pub fn has(self, key: K) -> Bool {
+        return self.find_entry(key) >= 0;
     }
 
     // Insert only when absent — the SINGLE-PROBE insert (Rust's
@@ -589,18 +589,18 @@ impl Map<K, V> {
     // incoming key's ownership is disposed exactly once (the stored
     // key stays) and the stored value is untouched.
     @inline
-    fn insertIfAbsent(mut self, key: K, val: V) -> Bool {
-        let h = self.hashOf(key);
+    pub fn insert_if_absent(mut self, key: K, val: V) -> Bool {
+        let h = self.hash_of(key);
         // ONE scan (the HashSet::insert core): a duplicate is one
         // probe, zero allocation, zero growth; a fresh insert grows
         // only when needed and rescans only across a rehash.
         let mut tomb = -1;
         let mut slot = -1;
         if self.len > 0 {
-            let tag = self.tagOf(h);
-            let mut b = self.bucketOf(h);
+            let tag = self.tag_of(h);
+            let mut b = self.bucket_of(h);
             for _ in 0..self.cap {
-                let w = Ptr.Read(Int, self.idx, b);
+                let w = ptr::read(Int, self.idx, b);
                 if w < 0 {
                     if w == -1 {
                         slot = b;
@@ -611,8 +611,8 @@ impl Map<K, V> {
                     };
                 } else {
                     if (w / 4294967296) == tag {
-                        let e = self.wordEntry(w);
-                        if self.keyEq(self.entryKeyRaw(e), key) {
+                        let e = self.word_entry(w);
+                        if self.key_eq(self.entry_key_raw(e), key) {
                             // Present: the incoming key loses — the
                             // CALLER releases it exactly once (a hoisted
                             // `$own` temp at statement end, or the
@@ -630,36 +630,36 @@ impl Map<K, V> {
                 };
             };
         };
-        let oldCap = self.cap;
-        self.ensureBuckets();
-        self.ensureEntryBuf();
+        let old_cap = self.cap;
+        self.ensure_buckets();
+        self.ensure_entry_buf();
         let mut at = -1;
-        if self.cap == oldCap {
+        if self.cap == old_cap {
             if tomb >= 0 {
                 at = tomb;
             } else {
                 at = slot;
             };
         } else {
-            at = self.bucketForNew(h);
+            at = self.bucket_for_new(h);
         };
         if at < 0 {
             // The scan never ran (an empty table needs no probe) or
             // exhausted without a candidate — take a direct probe.
-            at = self.bucketForNew(h);
+            at = self.bucket_for_new(h);
         };
         if at < 0 {
-            Panic("map invariant violated: no empty bucket under the load factor");
+            panic("map invariant violated: no empty bucket under the load factor");
         };
         let e = self.len;
         if e >= 2147483647 {
-            Panic("capacity overflow");
+            panic("capacity overflow");
         };
-        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
-        self.setEntryKey(e, key);
-        Ptr.Write(Int, self.idx, at, self.wordOf(h, e));
+        ptr::write(Int, self.entries + self.hash_off(e), 0, h);
+        self.set_entry_key(e, key);
+        ptr::write(Int, self.idx, at, self.word_of(h, e));
         self.len = e + 1;
-        self.setEntryVal(e, val);
+        self.set_entry_val(e, val);
         return true;
     }
 
@@ -670,12 +670,12 @@ impl Map<K, V> {
     // clone the value explicitly for an owned copy.
     @borrow
     @inline
-    fn get(self, key: K) -> V? {
-        let e = self.findEntry(key);
+    pub fn get(self, key: K) -> V? {
+        let e = self.find_entry(key);
         if e < 0 {
             return None;
         };
-        return Some(self.entryValRaw(e));
+        return Some(self.entry_val_raw(e));
     }
 
     // Panicking index — the m[key] path (Rust's Index on HashMap).
@@ -684,12 +684,12 @@ impl Map<K, V> {
     // is Rust's `m[&k]` — no clone.
     @borrow
     @inline
-    fn at(self, key: K) -> V {
-        let e = self.findEntry(key);
+    pub fn at(self, key: K) -> V {
+        let e = self.find_entry(key);
         if e < 0 {
-            Panic("map: key not found");
+            panic("map: key not found");
         };
-        return self.entryValRaw(e);
+        return self.entry_val_raw(e);
     }
 
     // The entry() API's essential use: return the existing value or
@@ -700,8 +700,8 @@ impl Map<K, V> {
     // remembered as the insert candidate, probing continues to an
     // empty bucket or a match.
     @inline
-    fn getOrSet(mut self, key: K, def: V) -> V {
-        let h = self.hashOf(key);
+    pub fn get_or_set(mut self, key: K, def: V) -> V {
+        let h = self.hash_of(key);
         // ONE scan: the counter pattern hits existing keys far more
         // often than it inserts — the hit path never grows, never
         // rescans; the miss path grows when needed and rescans only
@@ -710,10 +710,10 @@ impl Map<K, V> {
         let mut tomb = -1;
         let mut slot = -1;
         if self.len > 0 {
-            let tag = self.tagOf(h);
-            let mut b = self.bucketOf(h);
+            let tag = self.tag_of(h);
+            let mut b = self.bucket_of(h);
             for _ in 0..self.cap {
-                let w = Ptr.Read(Int, self.idx, b);
+                let w = ptr::read(Int, self.idx, b);
                 if w < 0 {
                     if w == -1 {
                         slot = b;
@@ -724,8 +724,8 @@ impl Map<K, V> {
                     };
                 } else {
                     if (w / 4294967296) == tag {
-                        let e = self.wordEntry(w);
-                        if self.keyEq(self.entryKeyRaw(e), key) {
+                        let e = self.word_entry(w);
+                        if self.key_eq(self.entry_key_raw(e), key) {
                             found = e;
                             break;
                         };
@@ -745,45 +745,45 @@ impl Map<K, V> {
             // slots under Doo's ABI: disposing here too would
             // double-drop (Rust's entry().or_insert(v) drops the unused
             // default the same way — once, at the caller).
-            return self.entryVal(found);
+            return self.entry_val(found);
         };
-        let oldCap = self.cap;
-        self.ensureBuckets();
-        self.ensureEntryBuf();
+        let old_cap = self.cap;
+        self.ensure_buckets();
+        self.ensure_entry_buf();
         let mut at = -1;
-        if self.cap == oldCap {
+        if self.cap == old_cap {
             if tomb >= 0 {
                 at = tomb;
             } else {
                 at = slot;
             };
         } else {
-            at = self.bucketForNew(h);
+            at = self.bucket_for_new(h);
         };
         if at < 0 {
             // The scan never ran (an empty table needs no probe) or
             // exhausted without a candidate — take a direct probe.
-            at = self.bucketForNew(h);
+            at = self.bucket_for_new(h);
         };
         if at < 0 {
-            Panic("map invariant violated: no empty bucket under the load factor");
+            panic("map invariant violated: no empty bucket under the load factor");
         };
         let e = self.len;
         if e >= 2147483647 {
-            Panic("capacity overflow");
+            panic("capacity overflow");
         };
-        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
-        self.setEntryKey(e, key);
-        Ptr.Write(Int, self.idx, at, self.wordOf(h, e));
+        ptr::write(Int, self.entries + self.hash_off(e), 0, h);
+        self.set_entry_key(e, key);
+        ptr::write(Int, self.idx, at, self.word_of(h, e));
         self.len = e + 1;
-        self.setEntryVal(e, def);
-        return self.entryVal(e);
+        self.set_entry_val(e, def);
+        return self.entry_val(e);
     }
 
     @inline
-    fn remove(mut self, key: K) -> V? {
-        let h = self.hashOf(key);
-        let e = self.findEntryWith(h, key);
+    pub fn remove(mut self, key: K) -> V? {
+        let h = self.hash_of(key);
+        let e = self.find_entry_with(h, key);
         if e < 0 {
             return None;
         };
@@ -792,18 +792,18 @@ impl Map<K, V> {
         // the value; no clone, no leak — the entry slot is logically
         // dead after this, overwritten by the swap below or left
         // beyond len).
-        let val = Ptr.Take(V, self.entries + self.valOff(e), 0);
-        self.dropKeyAt(e);
+        let val = ptr::take(V, self.entries + self.val_off(e), 0);
+        self.drop_key_at(e);
         let last = self.len - 1;
         // 1. Tombstone the removed entry's bucket slot (its probe
         //    chain keeps working for everything behind it). The slot
         //    holds the PACKED word — decode its entry index.
-        let mut b = self.bucketOf(h);
+        let mut b = self.bucket_of(h);
         for _ in 0..self.cap {
-            let w = Ptr.Read(Int, self.idx, b);
+            let w = ptr::read(Int, self.idx, b);
             if w >= 0 {
-                if self.wordEntry(w) == e {
-                    Ptr.Write(Int, self.idx, b, -2);
+                if self.word_entry(w) == e {
+                    ptr::write(Int, self.idx, b, -2);
                     break;
                 };
             };
@@ -818,16 +818,16 @@ impl Map<K, V> {
             let bytes = self.stride();
             let src = self.entries + last * bytes;
             let dst = self.entries + e * bytes;
-            Ptr.MoveBytes(src, dst, bytes);
+            ptr::move_bytes(src, dst, bytes);
             // The moved entry's hash now sits at index e — rewrite its
             // packed word with the relocated index.
-            let hm = self.entryHash(e);
-            let mut b2 = self.bucketOf(hm);
+            let hm = self.entry_hash(e);
+            let mut b2 = self.bucket_of(hm);
             for _ in 0..self.cap {
-                let w2 = Ptr.Read(Int, self.idx, b2);
+                let w2 = ptr::read(Int, self.idx, b2);
                 if w2 >= 0 {
-                    if self.wordEntry(w2) == last {
-                        Ptr.Write(Int, self.idx, b2, self.wordOf(hm, e));
+                    if self.word_entry(w2) == last {
+                        ptr::write(Int, self.idx, b2, self.word_of(hm, e));
                         break;
                     };
                 };
@@ -847,21 +847,21 @@ impl Map<K, V> {
     // the key's ownership moves to the caller. Public code should use
     // removeEntry (key AND value) or remove (value only).
     @inline
-    fn takeKey(mut self, key: K) -> K? {
-        let h = self.hashOf(key);
-        let e = self.findEntryWith(h, key);
+    pub fn take_key(mut self, key: K) -> K? {
+        let h = self.hash_of(key);
+        let e = self.find_entry_with(h, key);
         if e < 0 {
             return None;
         };
-        let k = Ptr.Take(K, self.entries + self.keyOff(e), 0);
-        self.dropValAt(e);
+        let k = ptr::take(K, self.entries + self.key_off(e), 0);
+        self.drop_val_at(e);
         let last = self.len - 1;
-        let mut b = self.bucketOf(h);
+        let mut b = self.bucket_of(h);
         for _ in 0..self.cap {
-            let w = Ptr.Read(Int, self.idx, b);
+            let w = ptr::read(Int, self.idx, b);
             if w >= 0 {
-                if self.wordEntry(w) == e {
-                    Ptr.Write(Int, self.idx, b, -2);
+                if self.word_entry(w) == e {
+                    ptr::write(Int, self.idx, b, -2);
                     break;
                 };
             };
@@ -874,14 +874,14 @@ impl Map<K, V> {
             let bytes = self.stride();
             let src = self.entries + last * bytes;
             let dst = self.entries + e * bytes;
-            Ptr.MoveBytes(src, dst, bytes);
-            let hm = self.entryHash(e);
-            let mut b2 = self.bucketOf(hm);
+            ptr::move_bytes(src, dst, bytes);
+            let hm = self.entry_hash(e);
+            let mut b2 = self.bucket_of(hm);
             for _ in 0..self.cap {
-                let w2 = Ptr.Read(Int, self.idx, b2);
+                let w2 = ptr::read(Int, self.idx, b2);
                 if w2 >= 0 {
-                    if self.wordEntry(w2) == last {
-                        Ptr.Write(Int, self.idx, b2, self.wordOf(hm, e));
+                    if self.word_entry(w2) == last {
+                        ptr::write(Int, self.idx, b2, self.word_of(hm, e));
                         break;
                     };
                 };
@@ -904,13 +904,13 @@ impl Map<K, V> {
 
     // Drop every key and value; buffers are kept for reuse. Safe on a
     // never-allocated (cap 0) map.
-    fn clear(mut self) -> Void {
+    pub fn clear(mut self) -> Void {
         for e in 0..self.len {
-            self.dropKeyAt(e);
-            self.dropValAt(e);
+            self.drop_key_at(e);
+            self.drop_val_at(e);
         };
         for b in 0..self.cap {
-            Ptr.Write(Int, self.idx, b, -1);
+            ptr::write(Int, self.idx, b, -1);
         };
         self.len = 0;
     }
@@ -918,7 +918,7 @@ impl Map<K, V> {
     // Keep the entries for which f(key, value) is true. Removed
     // entries are dropped exactly once. Safe on an empty or
     // never-allocated map (nothing to compact, no table to rebuild).
-    fn retain(mut self, f: (K, V) -> Bool) -> Void {
+    pub fn retain(mut self, f: (K, V) -> Bool) -> Void {
         let n = self.len;
         if n == 0 {
             return;
@@ -929,7 +929,7 @@ impl Map<K, V> {
             // borrows the stored key and value (Doo's arg ABI), so no
             // entry is cloned for the predicate. Cloning here
             // deep-copied both on every retain call.
-            if f(self.entryKeyRaw(read), self.entryValRaw(read)) {
+            if f(self.entry_key_raw(read), self.entry_val_raw(read)) {
                 if keep != read {
                     // Bitwise move-down of the entry (the stored hash
                     // rides along; the entry is compacted, not
@@ -937,42 +937,42 @@ impl Map<K, V> {
                     let bytes = self.stride();
                     let src = self.entries + read * bytes;
                     let dst = self.entries + keep * bytes;
-                    Ptr.MoveBytes(src, dst, bytes);
+                    ptr::move_bytes(src, dst, bytes);
                 };
                 keep = keep + 1;
             } else {
-                self.dropKeyAt(read);
-                self.dropValAt(read);
+                self.drop_key_at(read);
+                self.drop_val_at(read);
             };
         };
         self.len = keep;
-        self.rehashTo(self.cap);
+        self.rehash_to(self.cap);
     }
 
     // Reserve room for `additional` more entries without reallocating
     // (Rust HashMap::reserve). Grows both the entry buffer and the
     // bucket table.
-    fn reserve(mut self, additional: Int) -> Void {
+    pub fn reserve(mut self, additional: Int) -> Void {
         if additional < 0 {
-            Panic("capacity overflow");
+            panic("capacity overflow");
         };
         if additional > 9223372036854775807 - self.len {
-            Panic("capacity overflow");
+            panic("capacity overflow");
         };
         let need = self.len + additional;
-        let byLoad = self.cap / 8 * 7;
+        let by_load = self.cap / 8 * 7;
         if need <= self.ecap {
-            if need <= byLoad {
+            if need <= by_load {
                 return;
             };
         };
         if need > 9223372036854775807 / self.stride() {
-            Panic("capacity overflow");
+            panic("capacity overflow");
         };
         // Entry buffer: exact fit.
-        let grown = Mem.Grow(self.entries, self.ecap, need, self.stride());
+        let grown = mem::grow(self.entries, self.ecap, need, self.stride());
         if grown == 0 {
-            Panic("allocation failed");
+            panic("allocation failed");
         };
         self.entries = grown;
         self.ecap = need;
@@ -985,7 +985,7 @@ impl Map<K, V> {
             cap = cap * 2;
         };
         if cap > self.cap {
-            self.rehashTo(cap);
+            self.rehash_to(cap);
         };
     }
 
@@ -997,47 +997,47 @@ impl Map<K, V> {
     // entry(key).or_insert_with(f)): the closure runs only when the
     // key is absent, so an expensive default is never built for an
     // existing key. Returns the stored value as an owned snapshot.
-    fn getOrDefault(mut self, key: K, f: () -> V) -> V {
-        let h = self.hashOf(key);
-        let e = self.findEntryWith(h, key);
+    pub fn get_or_default(mut self, key: K, f: () -> V) -> V {
+        let h = self.hash_of(key);
+        let e = self.find_entry_with(h, key);
         if e >= 0 {
-            return self.entryVal(e);
+            return self.entry_val(e);
         };
         let def = f();
-        self.setEntry(h, key, def);
-        return self.entryVal(self.len - 1);
+        self.set_entry(h, key, def);
+        return self.entry_val(self.len - 1);
     }
 
     // The single-insert tail shared by the lazy insert paths: assumes
     // the key is absent. Stores an owned clone of `def`.
-    fn setEntry(mut self, h: Int, key: K, def: V) -> Void {
-        self.ensureBuckets();
-        self.ensureEntryBuf();
-        let at = self.bucketForNew(h);
+    fn set_entry(mut self, h: Int, key: K, def: V) -> Void {
+        self.ensure_buckets();
+        self.ensure_entry_buf();
+        let at = self.bucket_for_new(h);
         let e = self.len;
         if e >= 2147483647 {
-            Panic("capacity overflow");
+            panic("capacity overflow");
         };
-        Ptr.Write(Int, self.entries + self.hashOff(e), 0, h);
-        self.setEntryKey(e, key);
-        Ptr.Write(Int, self.idx, at, self.wordOf(h, e));
+        ptr::write(Int, self.entries + self.hash_off(e), 0, h);
+        self.set_entry_key(e, key);
+        ptr::write(Int, self.idx, at, self.word_of(h, e));
         self.len = e + 1;
-        self.setEntryVal(e, def);
+        self.set_entry_val(e, def);
     }
 
     // Insert, returning the PREVIOUS value when the key was present
     // (Rust's HashMap::insert -> Option<V>): the old value's ownership
     // moves to the caller, the incoming value stores an owned clone.
     // On a fresh insert the incoming value is stored and None returns.
-    fn insert(mut self, key: K, val: V) -> V? {
-        let h = self.hashOf(key);
-        let e = self.findEntryWith(h, key);
+    pub fn insert(mut self, key: K, val: V) -> V? {
+        let h = self.hash_of(key);
+        let e = self.find_entry_with(h, key);
         if e < 0 {
-            self.setEntry(h, key, val);
+            self.set_entry(h, key, val);
             return None;
         };
-        let old = Ptr.Take(V, self.entries + self.valOff(e), 0);
-        self.setEntryVal(e, val);
+        let old = ptr::take(V, self.entries + self.val_off(e), 0);
+        self.set_entry_val(e, val);
         return Some(old);
     }
 
@@ -1045,12 +1045,12 @@ impl Map<K, V> {
     // HashMap::get_key_value's key half): None when absent. The
     // A borrowed view of the stored key (`@borrow`).
     @borrow
-    fn getKey(self, key: K) -> K? {
-        let e = self.findEntry(key);
+    pub fn get_key(self, key: K) -> K? {
+        let e = self.find_entry(key);
         if e < 0 {
             return None;
         };
-        return Some(self.entryKeyRaw(e));
+        return Some(self.entry_key_raw(e));
     }
 
     // Update an existing value in place through f, or insert `def`
@@ -1058,27 +1058,27 @@ impl Map<K, V> {
     // the closure receives the stored value and returns the replacement.
     // The `def` default is only evaluated on the insert path when
     // passed as a closure — see getOrDefault for the lazy form.
-    fn update(mut self, key: K, f: (V) -> V) -> V? {
-        let h = self.hashOf(key);
-        let e = self.findEntryWith(h, key);
+    pub fn update(mut self, key: K, f: (V) -> V) -> V? {
+        let h = self.hash_of(key);
+        let e = self.find_entry_with(h, key);
         if e < 0 {
             return None;
         };
-        let old = Ptr.Take(V, self.entries + self.valOff(e), 0);
-        self.setEntryVal(e, f(old));
+        let old = ptr::take(V, self.entries + self.val_off(e), 0);
+        self.set_entry_val(e, f(old));
         return Some(old);
     }
 
     // Release unused capacity: the bucket table shrinks to the next
     // power of two that holds `len` at the 7/8 load factor and the
     // entry buffer shrinks to `len` (Rust's shrink_to_fit).
-    fn shrink(mut self) -> Void {
+    pub fn shrink(mut self) -> Void {
         if self.len == 0 {
             if self.entries != 0 {
-                Mem.Free(self.entries);
+                mem::free(self.entries);
             };
             if self.idx != 0 {
-                Mem.Free(self.idx);
+                mem::free(self.idx);
             };
             self.entries = 0;
             self.ecap = 0;
@@ -1087,9 +1087,9 @@ impl Map<K, V> {
             return;
         };
         if self.ecap > self.len {
-            let grown = Mem.Grow(self.entries, self.ecap, self.len, self.stride());
+            let grown = mem::grow(self.entries, self.ecap, self.len, self.stride());
             if grown == 0 {
-                Panic("allocation failed");
+                panic("allocation failed");
             };
             self.entries = grown;
             self.ecap = self.len;
@@ -1102,7 +1102,7 @@ impl Map<K, V> {
             cap = cap * 2;
         };
         if cap < self.cap {
-            self.rehashTo(cap);
+            self.rehash_to(cap);
         };
     }
 
@@ -1110,17 +1110,17 @@ impl Map<K, V> {
     // over a borrowed iterator): existing keys take `other`'s value
     // (the old value drops once); `other` is unchanged — `set` stores
     // clones of the key and value. Self-extension is rejected.
-    fn extend(mut self, other: Map<K, V>) -> Void {
+    pub fn extend(mut self, other: Map<K, V>) -> Void {
         if other.len > 0 && other.entries == self.entries {
-            Panic("cannot extend a map with itself");
+            panic("cannot extend a map with itself");
         };
         let n = other.len;
         if n > 0 {
             self.reserve(n);
             let osz = other.stride();
             for r in 0..n {
-                let k = Ptr.Read(K, other.entries + 8 + r * osz, 0);
-                let v = Ptr.Read(V, other.entries + 8 + self.pad8(other.ksz()) + r * osz, 0);
+                let k = ptr::read(K, other.entries + 8 + r * osz, 0);
+                let v = ptr::read(V, other.entries + 8 + self.pad8(other.ksz()) + r * osz, 0);
                 self.set(k, v);
             };
         };
@@ -1129,17 +1129,17 @@ impl Map<K, V> {
     // Equality (Rust's HashMap PartialEq): same length and every key
     // of self maps to an equal value in other. Values compare through
     // their own eq.
-    fn eq(self, other: Map<K, V>) -> Bool {
+    pub fn eq(self, other: Map<K, V>) -> Bool {
         if self.len != other.len {
             return false;
         };
         for e in 0..self.len {
-            let k = self.entryKeyRaw(e);
-            let oe = other.findEntryWith(other.hashOf(k), k);
+            let k = self.entry_key_raw(e);
+            let oe = other.find_entry_with(other.hash_of(k), k);
             if oe < 0 {
                 return false;
             };
-            if !self.entryValRaw(e).eq(other.entryValRaw(oe)) {
+            if !self.entry_val_raw(e).eq(other.entry_val_raw(oe)) {
                 return false;
             };
         };
@@ -1163,49 +1163,39 @@ impl Map<K, V> {
     // compiler never drops, and the iterable is borrowed read-only for
     // the whole loop.
     @borrow
-    fn keyAt(self, i: Int) -> K {
-        return Ptr.Read(K, self.entries + self.keyOff(i), 0);
+    pub fn key_at(self, i: Int) -> K {
+        return ptr::read(K, self.entries + self.key_off(i), 0);
     }
     // Borrowed key read for DIRECT argument use only (never bound —
     // a binding's drop would free the map's key): the set algebra
     // hands each element straight to add/contains.
     @inline
     @borrow
-    fn keyAtRaw(self, i: Int) -> K {
-        return Ptr.Read(K, self.entries + self.keyOff(i), 0);
+    fn key_at_raw(self, i: Int) -> K {
+        return ptr::read(K, self.entries + self.key_off(i), 0);
     }
     @borrow
-    fn valueAt(self, i: Int) -> V {
-        return Ptr.Read(V, self.entries + self.valOff(i), 0);
+    pub fn value_at(self, i: Int) -> V {
+        return ptr::read(V, self.entries + self.val_off(i), 0);
     }
 
     // Keys in entry order — the result owns deep clones of the keys
     // (Str keys must not be freed twice).
-    fn keys(self) -> Array<K> {
-        let mut result: Array<K> = Array { data: 0, len: 0, cap: 0 };
-        if self.len > 0 {
-            let sz = Ptr.SizeOf(K);
-            result.data = result.allocElems(self.len);
-            result.cap = self.len;
-            for e in 0..self.len {
-                Ptr.CloneRange(K, self.entries + self.keyOff(e), result.data + e * sz, 1);
-            };
-            result.len = self.len;
+    pub fn keys(self) -> Array<K> {
+        // Built through the Array API (its storage is private to
+        // std::array): push stores one clone of each raw key view.
+        let mut result: Array<K> = Array::with_capacity(self.len);
+        for e in 0..self.len {
+            result.push(self.entry_key_raw(e));
         };
         return result;
     }
 
     // Values in entry order, deep-cloned the same way.
-    fn values(self) -> Array<V> {
-        let mut result: Array<V> = Array { data: 0, len: 0, cap: 0 };
-        if self.len > 0 {
-            let sz = Ptr.SizeOf(V);
-            result.data = result.allocElems(self.len);
-            result.cap = self.len;
-            for e in 0..self.len {
-                Ptr.CloneRange(V, self.entries + self.valOff(e), result.data + e * sz, 1);
-            };
-            result.len = self.len;
+    pub fn values(self) -> Array<V> {
+        let mut result: Array<V> = Array::with_capacity(self.len);
+        for e in 0..self.len {
+            result.push(self.entry_val_raw(e));
         };
         return result;
     }
@@ -1216,21 +1206,21 @@ impl Map<K, V> {
     // left with the caller through f. Values live inline in the map's
     // buffer, so f receives owned clones (Ptr.CloneValue), and drop()
     // sees len = 0 and no buffers.
-    fn drainInto(mut self, f: (K, V) -> Void) -> Void {
+    pub fn drain_into(mut self, f: (K, V) -> Void) -> Void {
         // TAKE each key and value out of its entry — ownership
         // transfers to f (no clones, no leaks), then the buffers are
         // released without further drops.
         for e in 0..self.len {
-            let k = Ptr.Take(K, self.entries + self.keyOff(e), 0);
-            let v = Ptr.Take(V, self.entries + self.valOff(e), 0);
+            let k = ptr::take(K, self.entries + self.key_off(e), 0);
+            let v = ptr::take(V, self.entries + self.val_off(e), 0);
             f(k, v);
         };
         self.len = 0;
         if self.entries != 0 {
-            Mem.Free(self.entries);
+            mem::free(self.entries);
         };
         if self.idx != 0 {
-            Mem.Free(self.idx);
+            mem::free(self.idx);
         };
         self.entries = 0;
         self.ecap = 0;
@@ -1248,7 +1238,7 @@ impl Map<K, V> {
     // when key AND value are copy kinds the whole entries buffer is
     // one memcpy; owned kinds (Str/struct/array/map) deep-clone
     // through their type's clone glue, field by field.
-    fn clone(self) -> Map<K, V> {
+    pub fn clone(self) -> Map<K, V> {
         let mut result = Map {
             entries: 0,
             ecap: 0,
@@ -1261,26 +1251,26 @@ impl Map<K, V> {
         if self.len > 0 {
             // Entry buffer: same capacity as the source.
             let ecap = if self.ecap > 0 { self.ecap } else { self.len };
-            result.entries = Mem.Grow(0, 0, ecap, self.stride());
+            result.entries = mem::grow(0, 0, ecap, self.stride());
             if result.entries == 0 {
-                Panic("allocation failed");
+                panic("allocation failed");
             };
             result.ecap = ecap;
-            let kcopy = Ptr.IsCopy(K);
-            let vcopy = Ptr.IsCopy(V);
+            let kcopy = ptr::is_copy(K);
+            let vcopy = ptr::is_copy(V);
             let ksz = self.pad8(self.ksz());
             if kcopy {
                 if vcopy {
                     // All-copy payloads: hash + key + value are plain
                     // bytes — one memcpy for the whole buffer.
-                    Ptr.CopyBytes(self.entries, result.entries, self.len * self.stride());
+                    ptr::copy_bytes(self.entries, result.entries, self.len * self.stride());
                 } else {
                     // Copy keys and hashes, clone owned values.
                     for e in 0..self.len {
                         let src = self.entries + e * self.stride();
                         let dst = result.entries + e * self.stride();
-                        Ptr.CopyBytes(src, dst, 8 + ksz);
-                        Ptr.CloneRange(V, src + 8 + ksz, dst + 8 + ksz, 1);
+                        ptr::copy_bytes(src, dst, 8 + ksz);
+                        ptr::clone_range(V, src + 8 + ksz, dst + 8 + ksz, 1);
                     };
                 };
             } else {
@@ -1290,45 +1280,45 @@ impl Map<K, V> {
                     for e in 0..self.len {
                         let src = self.entries + e * self.stride();
                         let dst = result.entries + e * self.stride();
-                        Ptr.CopyBytes(src, dst, 8);
-                        Ptr.CloneRange(K, src + 8, dst + 8, 1);
-                        Ptr.CopyBytes(src + 8 + ksz, dst + 8 + ksz, vsz);
+                        ptr::copy_bytes(src, dst, 8);
+                        ptr::clone_range(K, src + 8, dst + 8, 1);
+                        ptr::copy_bytes(src + 8 + ksz, dst + 8 + ksz, vsz);
                     };
                 } else {
                     // Clone owned keys and owned values.
                     for e in 0..self.len {
                         let src = self.entries + e * self.stride();
                         let dst = result.entries + e * self.stride();
-                        Ptr.CopyBytes(src, dst, 8);
-                        Ptr.CloneRange(K, src + 8, dst + 8, 1);
-                        Ptr.CloneRange(V, src + 8 + ksz, dst + 8 + ksz, 1);
+                        ptr::copy_bytes(src, dst, 8);
+                        ptr::clone_range(K, src + 8, dst + 8, 1);
+                        ptr::clone_range(V, src + 8 + ksz, dst + 8 + ksz, 1);
                     };
                 };
             };
             result.len = self.len;
             // Bucket table: same seeds + same entries in the same
             // order → identical contents; copy it wholesale.
-            result.idx = Mem.Grow(0, 0, self.cap, 8);
+            result.idx = mem::grow(0, 0, self.cap, 8);
             if result.idx == 0 {
-                Panic("allocation failed");
+                panic("allocation failed");
             };
-            Ptr.CopyBytes(self.idx, result.idx, self.cap * 8);
+            ptr::copy_bytes(self.idx, result.idx, self.cap * 8);
             result.cap = self.cap;
         };
         return result;
     }
 
     // Drop glue: every key and value exactly once, then the buffers.
-    fn drop(mut self) -> Void {
+    pub fn drop(mut self) -> Void {
         for e in 0..self.len {
-            self.dropKeyAt(e);
-            self.dropValAt(e);
+            self.drop_key_at(e);
+            self.drop_val_at(e);
         };
         if self.entries != 0 {
-            Mem.Free(self.entries);
+            mem::free(self.entries);
         };
         if self.idx != 0 {
-            Mem.Free(self.idx);
+            mem::free(self.idx);
         };
         self.entries = 0;
         self.ecap = 0;
@@ -1339,22 +1329,22 @@ impl Map<K, V> {
 
     // Entry-ordered "{k: v, k2: v2}" — Str keys/values are quoted,
     // other primitives print bare (the documented map format).
-    fn toStr(self) -> Str {
+    pub fn to_str(self) -> Str {
         let mut result = "{";
         for e in 0..self.len {
             if e > 0 {
                 result = result + ", ";
             };
-            if Ptr.IsStr(K) {
-                result = result + "\"" + self.entryKeyRaw(e) + "\"";
+            if ptr::is_str(K) {
+                result = result + "\"" + self.entry_key_raw(e) + "\"";
             } else {
-                result = result + self.entryKeyRaw(e);
+                result = result + self.entry_key_raw(e);
             };
             result = result + ": ";
-            if Ptr.IsStr(V) {
-                result = result + "\"" + self.entryValRaw(e) + "\"";
+            if ptr::is_str(V) {
+                result = result + "\"" + self.entry_val_raw(e) + "\"";
             } else {
-                result = result + self.entryValRaw(e);
+                result = result + self.entry_val_raw(e);
             };
         };
         result = result + "}";

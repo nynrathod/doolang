@@ -31,7 +31,7 @@
 //     * free(addr); Free(0) is a no-op, matching C free(NULL).
 
 @intrinsic
-fn Grow(addr: Int, oldCount: Int, newCount: Int, elemSize: Int) -> Int
+pub fn grow(addr: Int, old_count: Int, new_count: Int, elem_size: Int) -> Int
 
 @intrinsic
-fn Free(addr: Int) -> Void
+pub fn free(addr: Int) -> Void

@@ -4,17 +4,17 @@
 // algorithm): a Set<T> is its inner Map<T, Unit>. Hashing, probing,
 // tombstones, growth, removal, clone and drop are Map's — this file
 // is a thin adapter, one algorithm in one place. The value column is
-// a ZERO-FIELD STRUCT: Ptr.SizeOf(Unit) is 0, so the entry stride is
+// a zero-field struct: ptr::size_of(Unit) is 0, so the entry stride is
 // hash + key — no dummy value bytes per element (the earlier Bool
 // dummy cost 8 padded bytes per element, a measurable memory
 // footprint difference in the set benchmarks; Rust's HashSet stores
 // no value either).
 //
 // Type syntax: #{T}.   Literals: #{v1, v2, ...} and #{} (with an
-// annotated binding). No user-facing Set<T> or Set.new().
+// annotated binding). No user-facing Set<T> or Set::new().
 //
 // Element requirements (Doo's Eq+Hash bound): the element type must
-// implement the hash protocol — hashInto + eq (std/Hash.doo provides
+// implement the hash protocol — hash_into + eq (std/hash.doo provides
 // Int, Float, Bool, Str; user structs implement their own). The
 // compiler rejects invalid element types at specialization time with
 // an actionable message (the inner Map's key validation fires).
@@ -27,22 +27,22 @@
 
 // The zero-sized value type (LLVM {}: SizeOf 0). A private std
 // detail — user code never names it.
-struct Unit {}
+pub struct Unit {}
 
-struct Set<T> {
-    m: {T, Unit},
+pub struct Set<T> {
+    #m: {T, Unit},
 }
 
 impl Set<T> {
 
     // The internal constructor — the `#{}` literal desugars to this.
-    fn new() -> Set<T> {
-        return Set { m: Map.new() };
+    pub fn new() -> Set<T> {
+        return Set { m: Map::new() };
     }
 
     // Pre-size for n elements (the inner map reserves both buffers).
-    fn withCapacity(n: Int) -> Set<T> {
-        return Set { m: Map.withCapacity(n) };
+    pub fn with_capacity(n: Int) -> Set<T> {
+        return Set { m: Map::with_capacity(n) };
     }
 
     // Insert only if absent. Returns true when the insertion happened,
@@ -50,17 +50,17 @@ impl Set<T> {
     // HashSet::insert). A duplicate add's incoming ownership is
     // disposed exactly once — the element already in the set stays.
     @inline
-    fn add(mut self, value: T) -> Bool {
+    pub fn add(mut self, value: T) -> Bool {
         // ONE probe: the inner map's insertIfAbsent decides and
         // inserts in the same chain walk (Rust's HashSet::insert).
         // On duplicate the incoming ownership is disposed exactly
         // once there; the stored element and its slot stay. The value
         // column stores a zero-byte Unit.
-        return self.m.insertIfAbsent(value, Unit {});
+        return self.m.insert_if_absent(value, Unit {});
     }
 
     @inline
-    fn contains(self, value: T) -> Bool {
+    pub fn contains(self, value: T) -> Bool {
         return self.m.has(value);
     }
 
@@ -70,7 +70,7 @@ impl Set<T> {
     // Detection is by length — a zero-byte payload has no Some/None
     // value worth unwrapping.
     @inline
-    fn remove(mut self, value: T) -> Bool {
+    pub fn remove(mut self, value: T) -> Bool {
         let before = self.m.len();
         self.m.remove(value);
         return self.m.len() != before;
@@ -80,8 +80,8 @@ impl Set<T> {
     // HashSet::take): the element actually held by the set (which
     // `value` merely tested equal to), not the query. None when absent.
     @inline
-    fn take(mut self, value: T) -> T? {
-        return self.m.takeKey(value);
+    pub fn take(mut self, value: T) -> T? {
+        return self.m.take_key(value);
     }
 
     // The STORED element equivalent to `value` (Rust's HashSet::get):
@@ -90,15 +90,15 @@ impl Set<T> {
     // A borrowed view of the stored element (`@borrow`).
     @borrow
     @inline
-    fn get(self, value: T) -> T? {
-        return self.m.getKey(value);
+    pub fn get(self, value: T) -> T? {
+        return self.m.get_key(value);
     }
 
     // Insert `value`, returning the equivalent element it replaced
     // (Rust's HashSet::replace): when an equal element was present
     // its ownership moves to the caller and the set holds `value`;
     // a fresh insert returns None.
-    fn replace(mut self, value: T) -> T? {
+    pub fn replace(mut self, value: T) -> T? {
         let old = self.take(value);
         self.add(value);
         return old;
@@ -106,12 +106,12 @@ impl Set<T> {
 
     // Keep only the elements `f` accepts; removed elements drop
     // exactly once (Rust's HashSet::retain).
-    fn retain(mut self, f: (T) -> Bool) -> Void {
+    pub fn retain(mut self, f: (T) -> Bool) -> Void {
         self.m.retain((k: T, u: Unit) -> Bool => f(k));
     }
 
     // Release unused capacity (Rust's shrink_to_fit).
-    fn shrink(mut self) -> Void {
+    pub fn shrink(mut self) -> Void {
         self.m.shrink();
     }
 
@@ -119,12 +119,12 @@ impl Set<T> {
     // HashSet::extend over a borrowed iterator): `other` is unchanged.
     // `add` stores a clone of each element, so nothing is moved out of
     // `other` — emptying it here would have abandoned its own copies.
-    fn extend(mut self, other: Set<T>) -> Void {
+    pub fn extend(mut self, other: Set<T>) -> Void {
         if other.m.len() > 0 {
             self.m.reserve(other.m.len());
             let n = other.m.len();
             for r in 0..n {
-                self.add(other.m.keyAtRaw(r));
+                self.add(other.m.key_at_raw(r));
             };
         };
     }
@@ -134,12 +134,12 @@ impl Set<T> {
     // `contains`, which clone on store / compare in place.
     @inline
     @borrow
-    fn elemAtRaw(self, i: Int) -> T {
-        return self.m.keyAtRaw(i);
+    fn elem_at_raw(self, i: Int) -> T {
+        return self.m.key_at_raw(i);
     }
 
     @inline
-    fn len(self) -> Int {
+    pub fn len(self) -> Int {
         return self.m.len();
     }
 
@@ -148,28 +148,28 @@ impl Set<T> {
     // A borrowed view of the stored element (`@borrow`).
     @borrow
     @inline
-    fn elemAt(self, i: Int) -> T {
-        return self.m.keyAt(i);
+    pub fn elem_at(self, i: Int) -> T {
+        return self.m.key_at(i);
     }
 
     @inline
-    fn isEmpty(self) -> Bool {
+    pub fn is_empty(self) -> Bool {
         return self.m.len() == 0;
     }
 
-    fn clear(mut self) -> Void {
+    pub fn clear(mut self) -> Void {
         self.m.clear();
     }
 
-    fn reserve(mut self, additional: Int) -> Void {
+    pub fn reserve(mut self, additional: Int) -> Void {
         self.m.reserve(additional);
     }
 
-    fn capacity(self) -> Int {
+    pub fn capacity(self) -> Int {
         return self.m.capacity();
     }
 
-    fn clone(self) -> Set<T> {
+    pub fn clone(self) -> Set<T> {
         return Set { m: self.m.clone() };
     }
 
@@ -181,80 +181,80 @@ impl Set<T> {
     // known; elements are read raw (never cloned for a probe — the
     // result clones once on store).
 
-    fn union(self, other: Set<T>) -> Set<T> {
+    pub fn union(self, other: Set<T>) -> Set<T> {
         let mut result = self.clone();
         result.reserve(other.len());
         for i in 0..other.len() {
-            result.add(other.elemAtRaw(i));
+            result.add(other.elem_at_raw(i));
         };
         return result;
     }
 
     // Probe the SMALLER side against the larger (Rust's strategy):
     // the cost is O(min(len)) probes.
-    fn intersection(self, other: Set<T>) -> Set<T> {
-        let mut result = Set.new();
+    pub fn intersection(self, other: Set<T>) -> Set<T> {
+        let mut result = Set::new();
         if self.len() <= other.len() {
             result.reserve(self.len());
             for i in 0..self.len() {
-                if other.contains(self.elemAtRaw(i)) {
-                    result.add(self.elemAtRaw(i));
+                if other.contains(self.elem_at_raw(i)) {
+                    result.add(self.elem_at_raw(i));
                 };
             };
         } else {
             result.reserve(other.len());
             for i in 0..other.len() {
-                if self.contains(other.elemAtRaw(i)) {
-                    result.add(other.elemAtRaw(i));
+                if self.contains(other.elem_at_raw(i)) {
+                    result.add(other.elem_at_raw(i));
                 };
             };
         };
         return result;
     }
 
-    fn difference(self, other: Set<T>) -> Set<T> {
-        let mut result = Set.new();
+    pub fn difference(self, other: Set<T>) -> Set<T> {
+        let mut result = Set::new();
         result.reserve(self.len());
         for i in 0..self.len() {
-            if !other.contains(self.elemAtRaw(i)) {
-                result.add(self.elemAtRaw(i));
+            if !other.contains(self.elem_at_raw(i)) {
+                result.add(self.elem_at_raw(i));
             };
         };
         return result;
     }
 
-    fn symmetricDifference(self, other: Set<T>) -> Set<T> {
-        let mut result = Set.new();
+    pub fn symmetric_difference(self, other: Set<T>) -> Set<T> {
+        let mut result = Set::new();
         result.reserve(self.len() + other.len());
         for i in 0..self.len() {
-            if !other.contains(self.elemAtRaw(i)) {
-                result.add(self.elemAtRaw(i));
+            if !other.contains(self.elem_at_raw(i)) {
+                result.add(self.elem_at_raw(i));
             };
         };
         for i in 0..other.len() {
-            if !self.contains(other.elemAtRaw(i)) {
-                result.add(other.elemAtRaw(i));
+            if !self.contains(other.elem_at_raw(i)) {
+                result.add(other.elem_at_raw(i));
             };
         };
         return result;
     }
 
-    fn isSubsetOf(self, other: Set<T>) -> Bool {
+    pub fn is_subset_of(self, other: Set<T>) -> Bool {
         for i in 0..self.len() {
-            if !other.contains(self.elemAtRaw(i)) {
+            if !other.contains(self.elem_at_raw(i)) {
                 return false;
             };
         };
         return true;
     }
 
-    fn isSupersetOf(self, other: Set<T>) -> Bool {
-        return other.isSubsetOf(self);
+    pub fn is_superset_of(self, other: Set<T>) -> Bool {
+        return other.is_subset_of(self);
     }
 
-    fn isDisjointWith(self, other: Set<T>) -> Bool {
+    pub fn is_disjoint_with(self, other: Set<T>) -> Bool {
         for i in 0..self.len() {
-            if other.contains(self.elemAtRaw(i)) {
+            if other.contains(self.elem_at_raw(i)) {
                 return false;
             };
         };
@@ -269,12 +269,12 @@ impl Set<T> {
     // BTreeSet gains Hash only from its ordered iteration), so a set
     // is not a map key type. The compiler's Eq+Hash bound rejects
     // such keys with an actionable message.
-    fn eq(self, other: Set<T>) -> Bool {
+    pub fn eq(self, other: Set<T>) -> Bool {
         if self.len() != other.len() {
             return false;
         };
         for i in 0..self.len() {
-            if !other.contains(self.elemAtRaw(i)) {
+            if !other.contains(self.elem_at_raw(i)) {
                 return false;
             };
         };
@@ -283,7 +283,7 @@ impl Set<T> {
 
     // ------------------------------------------------------------ drop
 
-    fn drop(mut self) -> Void {
+    pub fn drop(mut self) -> Void {
         self.m.drop();
     }
 }

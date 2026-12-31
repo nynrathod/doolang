@@ -1,0 +1,14 @@
+@extern("c", "printf")
+pub fn printf(format: Str) -> Int;
+
+@extern("c", "fflush")
+pub fn fflush(stream: Int) -> Int;
+
+@extern("c", "exit")
+pub fn exit(code: Int) -> Void;
+
+@extern("doo_core", "doo_print_str")
+pub fn doo_print_str(s: Str) -> Void;
+
+@extern("doo_core", "doo_println")
+pub fn doo_println() -> Void;
