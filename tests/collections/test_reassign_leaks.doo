@@ -1,0 +1,37 @@
+// test_reassign_leaks.doo — whole-value reassignment of owned
+// bindings must release the overwritten storage. The mention form
+// (x = f(x)) evaluates the RHS first (it borrows the old value),
+// releases the old storage, then stores the new value IN PLACE; the
+// plain form drops before the store. Every intermediate value is
+// freed: the tracer must see ZERO real leaks and no double free.
+//
+// EXPECT output (every line, in order):
+//   round  1   len  3   first  10
+//   round  2   len  4   first  20
+//   round  3   len  5   first  30
+//   fresh  1
+//   REASSIGN PASSED
+
+fn main() -> Int {
+    let mut a: [Int] = [10, 11]
+    for i in 1..4 {
+        // mention form: the RHS reads `a` and returns a fresh array
+        a = append_fresh(a, i)
+        println("round ", i, "  len ", a.len(), "  first ", a[0])
+    }
+    // non-mention form: plain replacement
+    a = [1]
+    println("fresh ", a.len())
+    if a.len() != 1 { return 1 }
+    println("REASSIGN PASSED")
+    return 0
+}
+
+fn append_fresh(x: [Int], n: Int) -> [Int] {
+    let mut out: [Int] = []
+    out.push(n * 10)
+    for v in x {
+        out.push(v)
+    }
+    return out
+}

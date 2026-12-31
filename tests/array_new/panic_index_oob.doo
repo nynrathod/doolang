@@ -1,0 +1,7 @@
+// Runtime panic: reading out of bounds aborts through the std lang
+// item (doo_panic), never codegen.
+
+fn main() -> Int {
+    let a = [1, 2, 3];
+    return a[5];
+}

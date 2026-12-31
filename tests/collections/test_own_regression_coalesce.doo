@@ -1,0 +1,84 @@
+// R3 regression: cross-function optional/coalescing destruction.
+//
+// The pre-fix defect: a set removal in one function and a map
+// removal + `??` in another function of the SAME binary produced one
+// EXTRA destructor call (a stray drop of the moved-out payload,
+// reading freed bytes, then a double free abort). Root cause: the
+// ownership analysis ran AFTER monomorphization, so every
+// specialization of one generic shared (name, span) decision keys —
+// a Copy decision from a POD instantiation (the set's inner
+// Map<Node, Unit>) overwrote the Move decision of the owned-value
+// instantiation (Map<Int, Node>), and the drop inserter released the
+// moved-out value.
+//
+// The unbound coalesce receiver (`(r ?? fallback).id`, never bound
+// to a let) must drop its payload too — its hoisted temporary owns
+// it for the statement's length.
+//
+// Borrowed views (inferred-borrow model): `m.get(k) ?? fallback`
+// binds a VIEW of the stored value when the key is present — no
+// snapshot clone is made or dropped. The owned fallback is a hidden
+// temp released at the view's last use (D snap), whichever side won.
+//
+// EXPECT output (every line, in order):
+//   D  set   1
+//   D  set   2
+//   D  set   2
+//   D  set   1
+//   D  set-rm   1
+//   D  set-take   3
+//   D  set-taken   -1
+//   D  set   2
+//   D  val   5
+//   D  val   6
+//   D  snap   -1
+//   D  val-rm   -1
+//   D  val   5
+//   D  unbound   -1
+//   D  val   6
+//   END
+
+struct Node {
+    id: Int,
+    tag: Str,
+}
+
+impl Node {
+    fn eq(self, o: Node) -> Bool { return self.id == o.id; }
+    fn hash_into(self, s0: Int, s1: Int) -> Int { return self.id.hash_into(s0, s1); }
+    fn drop(mut self) -> Void { println("D ", self.tag, " ", self.id); }
+}
+
+fn set_fn() -> Int {
+    let mut s: #{Node} = #{};
+    s.add(Node { id: 1, tag: "set" });
+    s.add(Node { id: 2, tag: "set" });
+    s.add(Node { id: 2, tag: "set" });
+    if !s.remove(Node { id: 1, tag: "set-rm" }) { return 1; };
+    let tv = s.take(Node { id: 3, tag: "set-take" }) ?? Node { id: -1, tag: "set-taken" };
+    if tv.id != -1 { return 1; };
+    s.clear();
+    return 0;
+}
+
+fn map_fn() -> Int {
+    let mut m: {Int, Node} = {};
+    m.set(1, Node { id: 5, tag: "val" });
+    m.set(2, Node { id: 6, tag: "val" });
+    let snap = m.get(1) ?? Node { id: -1, tag: "snap" };
+    if snap.id != 5 { return 1; };
+    let rm_val = m.remove(1) ?? Node { id: -1, tag: "val-rm" };
+    if rm_val.id != 5 { return 1; };
+    // The unbound receiver: the coalesce result is consumed by the
+    // field read and discarded — it still drops exactly once.
+    let r2 = m.remove(2);
+    if (r2 ?? Node { id: -1, tag: "unbound" }).id != 6 { return 1; };
+    return 0;
+}
+
+fn main() -> Int {
+    if set_fn() != 0 { return 1; };
+    if map_fn() != 0 { return 1; };
+    print("END");
+    return 0;
+}

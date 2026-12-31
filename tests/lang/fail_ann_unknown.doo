@@ -1,0 +1,11 @@
+// ann_unknown.doo — only registered annotations exist; `@derive` has no
+// mechanism behind it and is rejected instead of ignored.
+// REJECT: unknown annotation `@derive`
+@derive(Clone)
+struct Point {
+    x: Int,
+}
+
+fn main() -> Int {
+    return 0;
+}

@@ -1,0 +1,10 @@
+// vis_private_field.doo — `#field` marks a private field: unreadable
+// from outside the module even on a `pub struct`.
+// REJECT: PRIVATE ITEM ACCESS
+use helpers::PubPoint
+
+fn main() -> Int {
+    let p = PubPoint::new(1, 2);
+    print(p.secret);
+    return 0;
+}

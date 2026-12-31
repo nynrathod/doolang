@@ -1,0 +1,7 @@
+// COMPILE-FAIL: a borrowed view cannot be returned — the collection
+// it views would be destroyed while the caller still holds the view.
+struct Node { id: Int, tag: Str }
+fn first_of(m: {Int, Node}) -> Node {
+    return m.get(1) ?? Node { id: 0, tag: "" };
+}
+fn main() -> Int { return 0; }

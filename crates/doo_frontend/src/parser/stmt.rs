@@ -1,35 +1,28 @@
-use super::expr::ParserExpr;
-use super::items::ParserItems;
-use super::types::ParserTypes;
 use super::{ParseResult, Parser};
 use crate::ast::*;
 use crate::lexer::TokenKind;
 use doo_core::{CompilerError, ErrorCode};
 
-/// Trait for parsing statements.
-pub trait ParserStmt {
-    fn parse_statement(&mut self) -> ParseResult<Stmt>;
-    fn parse_let(&mut self) -> ParseResult<Stmt>;
-    fn parse_if(&mut self) -> ParseResult<Stmt>;
-    fn parse_for(&mut self) -> ParseResult<Stmt>;
-    fn parse_return(&mut self) -> ParseResult<Stmt>;
-    fn parse_break(&mut self) -> ParseResult<Stmt>;
-    fn parse_continue(&mut self) -> ParseResult<Stmt>;
-    fn parse_print(&mut self) -> ParseResult<Stmt>;
-    fn parse_block(&mut self) -> ParseResult<Vec<Stmt>>;
-    fn parse_block_stmt(&mut self) -> ParseResult<Stmt>;
-    fn parse_expr_or_assign(&mut self) -> ParseResult<Stmt>;
-    fn expr_to_pattern(&self, expr: &Expr) -> ParseResult<Pattern>;
-}
-
-impl ParserStmt for Parser {
+impl Parser {
     // === Statements ===
 
-    fn parse_statement(&mut self) -> ParseResult<Stmt> {
+    pub fn parse_statement(&mut self) -> ParseResult<Stmt> {
+        let span = self.current_span();
+
+        // Handle empty statements (e.g. `;;` or `};`)
+        if self.check(TokenKind::Semi) {
+            self.advance();
+            return Ok(Stmt::new(
+                StmtKind::Expr(Expr::new(ExprKind::Nil, span)),
+                span,
+            ));
+        }
+
         match self.current().kind {
             TokenKind::Let => self.parse_let(),
             TokenKind::If => self.parse_if(),
             TokenKind::For => self.parse_for(),
+            TokenKind::While => self.parse_while(),
             TokenKind::Return => self.parse_return(),
             TokenKind::Break => self.parse_break(),
             TokenKind::Continue => self.parse_continue(),
@@ -38,15 +31,15 @@ impl ParserStmt for Parser {
             // Local struct/enum declarations inside function bodies
             TokenKind::Struct => {
                 let start = self.current_span();
-                let decl = self.parse_struct()?;
+                let decl = self.parse_struct(false)?;
                 let end = self.prev_span();
-                Ok(Stmt::new(StmtKind::StructDecl(decl), start.merge(&end)))
+                Ok(Stmt::new(StmtKind::StructDecl(decl), start.merge(end)))
             }
             TokenKind::Enum => {
                 let start = self.current_span();
-                let decl = self.parse_enum()?;
+                let decl = self.parse_enum(false)?;
                 let end = self.prev_span();
-                Ok(Stmt::new(StmtKind::EnumDecl(decl), start.merge(&end)))
+                Ok(Stmt::new(StmtKind::EnumDecl(decl), start.merge(end)))
             }
             _ => self.parse_expr_or_assign(),
         }
@@ -114,7 +107,7 @@ impl ParserStmt for Parser {
                     } else {
                         let ok_start = patterns.first().map(|p| p.span).unwrap_or(start);
                         let ok_end = patterns.last().map(|p| p.span).unwrap_or(start);
-                        Pattern::new(PatternKind::Tuple(patterns), ok_start.merge(&ok_end))
+                        Pattern::new(PatternKind::Tuple(patterns), ok_start.merge(ok_end))
                     };
 
                     return Ok(Stmt::new(
@@ -123,7 +116,7 @@ impl ParserStmt for Parser {
                             ok_pattern,
                             error_var,
                         },
-                        start.merge(&end),
+                        start.merge(end),
                     ));
                 }
 
@@ -136,7 +129,7 @@ impl ParserStmt for Parser {
             let pattern_end = patterns.last().map(|p| p.span).unwrap_or(start);
             let pattern = Pattern::new(
                 PatternKind::Tuple(patterns),
-                pattern_start.merge(&pattern_end),
+                pattern_start.merge(pattern_end),
             );
 
             let type_ann = if self.check(TokenKind::Colon) {
@@ -157,7 +150,7 @@ impl ParserStmt for Parser {
                     type_ann,
                     value,
                 },
-                start.merge(&end),
+                start.merge(end),
             ));
         }
 
@@ -202,7 +195,7 @@ impl ParserStmt for Parser {
                     ok_pattern: first_pattern,
                     error_var,
                 },
-                start.merge(&end),
+                start.merge(end),
             ));
         }
 
@@ -226,7 +219,7 @@ impl ParserStmt for Parser {
                 type_ann,
                 value,
             },
-            start.merge(&end),
+            start.merge(end),
         ))
     }
 
@@ -255,7 +248,66 @@ impl ParserStmt for Parser {
                 then_block,
                 else_branch,
             },
-            start.merge(&end),
+            start.merge(end),
+        ))
+    }
+
+    /// `while cond { body }` — a loop with a leading exit guard.
+    /// Desugared to the loop form the compiler already has (an infinite
+    /// `for { }` whose body starts with `if !cond { break }`), so every
+    /// loop rule (borrowing, breaks, drops) applies to it unchanged.
+    fn parse_while(&mut self) -> ParseResult<Stmt> {
+        let start = self.current_span();
+        self.expect(TokenKind::While)?;
+
+        let cond = self.parse_expression().map_err(|_| {
+            CompilerError::new(
+                ErrorCode::InvalidForSyntax,
+                "expected a condition after `while`",
+                self.current_span(),
+            )
+            .with_suggestion("while condition { ... }")
+        })?;
+
+        self.loop_depth += 1;
+        let body = self.parse_block().map_err(|_| {
+            self.loop_depth -= 1;
+            CompilerError::new(
+                ErrorCode::InvalidForSyntax,
+                "expected `{` to start while-loop body",
+                self.current_span(),
+            )
+            .with_suggestion("while condition { ... }")
+        })?;
+        self.loop_depth -= 1;
+
+        let cond_span = cond.span;
+        let not_cond = Expr::new(
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(cond),
+            },
+            cond_span,
+        );
+        let guard = Stmt::new(
+            StmtKind::If {
+                condition: not_cond,
+                then_block: vec![Stmt::new(StmtKind::Break, cond_span)],
+                else_branch: None,
+            },
+            cond_span,
+        );
+
+        let end = self.prev_span();
+        let mut body = body;
+        body.insert(0, guard);
+        Ok(Stmt::new(
+            StmtKind::For {
+                pattern: Pattern::wildcard(start),
+                iterable: None,
+                body,
+            },
+            start.merge(end),
         ))
     }
 
@@ -275,7 +327,7 @@ impl ParserStmt for Parser {
                     iterable: None,
                     body,
                 },
-                start.merge(&end),
+                start.merge(end),
             ));
         }
 
@@ -297,7 +349,7 @@ impl ParserStmt for Parser {
 
             let p_start = patterns.first().map(|p| p.span).unwrap_or(start);
             let p_end = patterns.last().map(|p| p.span).unwrap_or(start);
-            Pattern::new(PatternKind::Tuple(patterns), p_start.merge(&p_end))
+            Pattern::new(PatternKind::Tuple(patterns), p_start.merge(p_end))
         } else {
             first_pattern
         };
@@ -335,7 +387,7 @@ impl ParserStmt for Parser {
                 iterable,
                 body,
             },
-            start.merge(&end),
+            start.merge(end),
         ))
     }
 
@@ -362,7 +414,7 @@ impl ParserStmt for Parser {
         }
 
         let end = self.prev_span();
-        Ok(Stmt::new(StmtKind::Return(values), start.merge(&end)))
+        Ok(Stmt::new(StmtKind::Return(values), start.merge(end)))
     }
 
     fn parse_break(&mut self) -> ParseResult<Stmt> {
@@ -408,37 +460,76 @@ impl ParserStmt for Parser {
 
         self.expect(TokenKind::RParen)?;
         let end = self.prev_span();
-        Ok(Stmt::new(StmtKind::Print(exprs), start.merge(&end)))
+        Ok(Stmt::new(StmtKind::Print(exprs), start.merge(end)))
     }
 
-    fn parse_block(&mut self) -> ParseResult<Vec<Stmt>> {
+    pub(crate) fn parse_block(&mut self) -> ParseResult<Vec<Stmt>> {
+        let (stmts, _) = self.parse_block_parts(false)?;
+        Ok(stmts)
+    }
+
+    /// Parse `{ ... }`.
+    ///
+    /// When `as_expr` is true (if/else expression arms), a final expression
+    /// without a trailing `;` becomes the block's value, matching
+    /// `if cond { 4 } else { x * 2 }`.
+    pub(crate) fn parse_block_parts(
+        &mut self,
+        as_expr: bool,
+    ) -> ParseResult<(Vec<Stmt>, Option<Expr>)> {
         self.expect(TokenKind::LBrace)?;
 
         let mut stmts = Vec::new();
+        let mut tail = None;
         while !self.check(TokenKind::RBrace) && !self.is_at_end() {
+            doo_core::doo_debug!(
+                "parser",
+                "parse_block: parsing statement starting with {:?}",
+                self.current().kind
+            );
+
             match self.parse_statement() {
                 Ok(stmt) => {
-                    // Enforce mandatory semicolons (Rust-like rules)
                     if stmt.kind.needs_semicolon() {
+                        // Semicolons are not required at the end of a
+                        // statement: a newline, a block boundary (`}`) or
+                        // the end of input separates statements just as
+                        // well. A `;` is needed only when the next
+                        // statement continues on the SAME line.
                         if self.check(TokenKind::Semi) {
                             self.advance();
+                            stmts.push(stmt);
+                        } else if as_expr && self.check(TokenKind::RBrace) {
+                            if let StmtKind::Expr(e) = stmt.kind {
+                                tail = Some(e);
+                            } else {
+                                stmts.push(stmt);
+                            }
+                        } else if self.check(TokenKind::RBrace)
+                            || self.is_at_end()
+                            || self.at_line_break()
+                        {
+                            // Block boundary, EOF or newline — done.
+                            stmts.push(stmt);
                         } else {
                             self.errors.push(
                                 CompilerError::new(
                                     ErrorCode::MissingSemicolon,
-                                    "expected `;` after statement",
-                                    self.prev_span(),
+                                    "missing `;` between statements on the same line",
+                                    self.current_span(),
                                 )
-                                .with_suggestion("add `;` at the end of this statement"),
+                                .with_suggestion(
+                                    "separate statements with `;` or put the next statement on its own line",
+                                ),
                             );
+                            stmts.push(stmt);
                         }
                     } else {
-                        // Block-ending statements: consume optional semicolon
                         if self.check(TokenKind::Semi) {
                             self.advance();
                         }
+                        stmts.push(stmt);
                     }
-                    stmts.push(stmt);
                 }
                 Err(e) => {
                     self.errors.push(e);
@@ -448,19 +539,25 @@ impl ParserStmt for Parser {
         }
 
         self.expect(TokenKind::RBrace)?;
-        Ok(stmts)
+        Ok((stmts, tail))
     }
 
     fn parse_block_stmt(&mut self) -> ParseResult<Stmt> {
         let start = self.current_span();
         let stmts = self.parse_block()?;
         let end = self.prev_span();
-        Ok(Stmt::new(StmtKind::Block(stmts), start.merge(&end)))
+        Ok(Stmt::new(StmtKind::Block(stmts), start.merge(end)))
     }
 
     fn parse_expr_or_assign(&mut self) -> ParseResult<Stmt> {
         let start = self.current_span();
         let expr = self.parse_expression()?;
+
+        doo_core::doo_debug!(
+            "parser",
+            "parse_expr_or_assign: parsed expr {:?}",
+            expr.kind
+        );
 
         // Check for assignment
         if self.check(TokenKind::Eq) {
@@ -475,7 +572,7 @@ impl ParserStmt for Parser {
                     target: pattern,
                     value,
                 },
-                start.merge(&end),
+                start.merge(end),
             ));
         }
 
@@ -491,7 +588,7 @@ impl ParserStmt for Parser {
                     op,
                     value,
                 },
-                start.merge(&end),
+                start.merge(end),
             ));
         }
 
@@ -505,16 +602,22 @@ impl ParserStmt for Parser {
                         variable: name.clone(),
                         op,
                     },
-                    start.merge(&end),
+                    start.merge(end),
                 ));
             }
         }
 
         let end = self.prev_span();
-        Ok(Stmt::new(StmtKind::Expr(expr), start.merge(&end)))
+        Ok(Stmt::new(StmtKind::Expr(expr), start.merge(end)))
     }
 
     fn expr_to_pattern(&self, expr: &Expr) -> ParseResult<Pattern> {
+        doo_core::doo_debug!(
+            "parser",
+            "expr_to_pattern called with expr: {:?}",
+            expr.kind
+        );
+
         match &expr.kind {
             ExprKind::Ident(name) => Ok(Pattern::ident(name.clone(), expr.span)),
             ExprKind::TupleLit(items) => {

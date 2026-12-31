@@ -1,0 +1,10 @@
+// ann_misplaced.doo — `@borrow` applies to functions/methods only.
+// REJECT: is not supported on struct declarations
+@borrow
+struct Point {
+    x: Int,
+}
+
+fn main() -> Int {
+    return 0;
+}

@@ -1,0 +1,8 @@
+// ann_on_import.doo — imports take no annotation.
+// REJECT: is not supported on import declarations
+@inline
+use std::ptr
+
+fn main() -> Int {
+    return 0;
+}

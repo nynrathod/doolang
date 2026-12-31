@@ -1,15 +1,13 @@
 //! Pattern matching, operators, and utility methods.
 
+use super::Lower;
+use crate::types::*;
+use doo_core::types::composite::FunctionSig;
 use doo_core::{
     types::{builtin, TypeId, TypeKind, TypeRegistry},
     Span,
 };
-use doo_frontend::ast::{
-    self, BinaryOp, CompoundOp, Pattern, PatternKind,
-    TypeExpr, UnaryOp,
-};
-use crate::types::*;
-use super::Lower;
+use doo_frontend::ast::{self, BinaryOp, CompoundOp, Pattern, PatternKind, TypeExpr, UnaryOp};
 
 impl Lower {
     pub(crate) fn pattern_to_name(&self, pattern: &Pattern) -> String {
@@ -25,13 +23,22 @@ impl Lower {
                 // For field patterns, use the base object name
                 self.pattern_to_name(object)
             }
+            PatternKind::Or(_) => format!("__or_pat_{}", pattern.span.start),
+            PatternKind::Bind { name, .. } => name.clone(),
         }
     }
 
     pub(crate) fn pattern_to_expr(&mut self, pattern: &Pattern) -> HirExpr {
         match &pattern.kind {
             PatternKind::Ident(name) => {
-                HirExpr::new(HirExprKind::Local { name: name.clone() }, pattern.span)
+                // Assignment targets resolve through the scope stack like
+                // any reference (hygienic binding names).
+                HirExpr::new(
+                    HirExprKind::Local {
+                        name: self.resolve_name(name),
+                    },
+                    pattern.span,
+                )
             }
             PatternKind::Wildcard => HirExpr::new(
                 HirExprKind::Local {
@@ -64,6 +71,18 @@ impl Lower {
                     pattern.span,
                 )
             }
+            PatternKind::Bind { name, .. } => {
+                // For let bindings, @ bindings just use the bound name
+                HirExpr::new(HirExprKind::Local { name: name.clone() }, pattern.span)
+            }
+            PatternKind::Or(patterns) => {
+                // Or patterns are not valid in let bindings, fallback to first pattern
+                if let Some(first) = patterns.first() {
+                    self.pattern_to_expr(first)
+                } else {
+                    HirExpr::new(HirExprKind::Const(ConstValue::Nil), pattern.span)
+                }
+            }
         }
     }
 
@@ -93,6 +112,7 @@ impl Lower {
             BinaryOp::Or => HirBinOp::Or,
             BinaryOp::BitAnd => HirBinOp::BitAnd,
             BinaryOp::BitOr => HirBinOp::BitOr,
+            BinaryOp::BitXor => HirBinOp::BitXor,
             BinaryOp::NullCoalesce => HirBinOp::NullCoalesce,
             BinaryOp::In => HirBinOp::In,
         }
@@ -100,11 +120,11 @@ impl Lower {
 
     pub(crate) fn lower_match_pattern(&mut self, p: &ast::MatchPattern) -> HirMatchPattern {
         match p {
+            ast::MatchPattern::Wildcard => HirMatchPattern::Wildcard,
             ast::MatchPattern::Literal(e) => HirMatchPattern::Literal(Box::new(self.lower_expr(e))),
             ast::MatchPattern::Condition(e) => {
                 HirMatchPattern::Condition(Box::new(self.lower_expr(e)))
             }
-            ast::MatchPattern::Wildcard => HirMatchPattern::Wildcard,
             ast::MatchPattern::EnumVariant { enum_name, variant } => HirMatchPattern::EnumVariant {
                 enum_name: enum_name.clone(),
                 variant: variant.clone(),
@@ -123,7 +143,6 @@ impl Lower {
             }
         }
     }
-
     pub(crate) fn lower_match_pattern_typed(
         &mut self,
         p: &ast::MatchPattern,
@@ -210,9 +229,16 @@ impl Lower {
         HirMatchPattern::Condition(Box::new(result))
     }
 
-    pub(crate) fn resolve_type_expr(&mut self, ty: &TypeExpr, registry: &mut TypeRegistry) -> TypeId {
+    pub(crate) fn resolve_type_expr(
+        &mut self,
+        ty: &TypeExpr,
+        registry: &mut TypeRegistry,
+    ) -> TypeId {
         match &ty.kind {
             doo_frontend::ast::TypeExprKind::Named(name) => {
+                // A type declared without `pub` in another module is
+                // unusable here (same module: always fine).
+                self.check_type_visible(name, ty.span);
                 // Check if this name is a registered type parameter first.
                 // Type params are stored as "__typeparam_T" in the registry.
                 let tp_key = format!("__typeparam_{}", name);
@@ -224,6 +250,40 @@ impl Lower {
                     .unwrap_or_else(|| registry.declare_named(name));
                 result
             }
+            // Generic instantiation: `Array<Int>`, `Map<Str, User>`.
+            // Resolve the type arguments, then produce the precise
+            // specialization (Array__Int) through the registry — the
+            // single source of truth shared with monomorphization.
+            // Falls back to the generic type when it is not a generic
+            // struct.
+            doo_frontend::ast::TypeExprKind::Generic { name, args } => {
+                let arg_tids: Vec<TypeId> = args
+                    .iter()
+                    .map(|a| self.resolve_type_expr(a, registry))
+                    .collect();
+                let r = registry
+                    .lookup_or_specialize(name, &arg_tids)
+                    .or_else(|| registry.lookup(name))
+                    .unwrap_or(builtin::ANY);
+                if std::env::var("DOO_TRACE_TYPES").is_ok() {
+                    eprintln!(
+                        "[types] Generic {}<{:?}> -> {} ({})",
+                        name,
+                        arg_tids,
+                        registry.display_name(r),
+                        registry
+                            .get(r)
+                            .map(|i| match &i.kind {
+                                doo_core::types::TypeKind::Struct { .. } => "struct".to_string(),
+                                doo_core::types::TypeKind::TypeRef { .. } => "TYPEREF".to_string(),
+                                doo_core::types::TypeKind::Array { .. } => "array".to_string(),
+                                other => format!("{:?}", std::mem::discriminant(other)),
+                            })
+                            .unwrap_or_default()
+                    );
+                }
+                r
+            }
             doo_frontend::ast::TypeExprKind::Array(inner) => {
                 let elem = self.resolve_type_expr(inner, registry);
                 registry.register_array(elem)
@@ -232,6 +292,10 @@ impl Lower {
                 let key = self.resolve_type_expr(k, registry);
                 let value = self.resolve_type_expr(v, registry);
                 registry.register_map(key, value)
+            }
+            doo_frontend::ast::TypeExprKind::Set(inner) => {
+                let elem = self.resolve_type_expr(inner, registry);
+                registry.register_set(elem)
             }
             doo_frontend::ast::TypeExprKind::Tuple(parts) => {
                 let elements = parts
@@ -255,7 +319,12 @@ impl Lower {
                     .map(|p| self.resolve_type_expr(p, registry))
                     .collect();
                 let returns_id = self.resolve_type_expr(returns, registry);
-                registry.register_function(params_ids, returns_id)
+                registry.register_function(FunctionSig {
+                    params: params_ids,
+                    return_type: returns_id,
+                    error_type: None,
+                    is_closure: false,
+                })
             }
             doo_frontend::ast::TypeExprKind::Range(_inner) => registry.declare_named("Range"),
             doo_frontend::ast::TypeExprKind::Any => builtin::ANY,
@@ -266,7 +335,11 @@ impl Lower {
 
     /// Determine the common element type for an array literal.
     /// Handles Spread elements by extracting the element type from the spread source.
-    pub(crate) fn common_array_elem_type(&self, elements: &[HirExpr], registry: &TypeRegistry) -> TypeId {
+    pub(crate) fn common_array_elem_type(
+        &self,
+        elements: &[HirExpr],
+        registry: &TypeRegistry,
+    ) -> TypeId {
         let mut current: Option<TypeId> = None;
         for e in elements {
             // For Spread elements, extract the element type from the inner array

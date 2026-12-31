@@ -1,0 +1,19 @@
+// test_visibility.doo — `pub` items of another module are reachable:
+// functions, consts, structs, public fields and public methods.
+//
+// EXPECT output:
+//   pub_fn  6
+//   via private  13
+//   x  5  secret  11
+//   answer  42
+
+use helpers::{ANSWER, PubPoint, pub_fn, pub_via_private}
+
+fn main() -> Int {
+    print("pub_fn ", pub_fn(5));
+    print("via private ", pub_via_private(5));
+    let p = PubPoint::new(5, 9);
+    print("x ", p.get_x(), " secret ", p.reveal());
+    print("answer ", ANSWER);
+    return 0;
+}

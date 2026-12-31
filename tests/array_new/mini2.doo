@@ -1,0 +1,5 @@
+fn main() -> Int {
+    let a = [10, 20, 30];
+    println(a.len());
+    return 0;
+}

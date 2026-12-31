@@ -1,0 +1,37 @@
+pub struct JsonValue {
+    #data: Int,
+    #kind: Int
+}
+
+@extern("doo_json", "doo_json_parse")
+pub fn parse(json: Str) -> JsonValue;
+
+@extern("doo_json", "doo_json_stringify")
+pub fn stringify(val: JsonValue) -> Str;
+
+@extern("doo_json", "doo_json_parse_int")
+pub fn parse_int(json: Str) -> Int;
+
+@extern("doo_json", "doo_json_parse_float")
+pub fn parse_float(json: Str) -> Float;
+
+@extern("doo_json", "doo_json_parse_bool")
+pub fn parse_bool(json: Str) -> Bool;
+
+@extern("doo_json", "doo_json_parse_str")
+pub fn parse_str(json: Str) -> Str;
+
+@extern("doo_json", "doo_json_write_int")
+pub fn write_int(val: Int) -> Str;
+
+@extern("doo_json", "doo_json_write_float")
+pub fn write_float(val: Float) -> Str;
+
+@extern("doo_json", "doo_json_write_bool")
+pub fn write_bool(val: Bool) -> Str;
+
+@extern("doo_json", "doo_json_write_string")
+pub fn write_string(val: Str) -> Str;
+
+@extern("doo_json", "doo_json_write_null")
+pub fn write_null() -> Str;

@@ -65,11 +65,11 @@ struct OAuthResult {
 
 // Hash a password using bcrypt
 @extern("doo_auth", "doo_auth_hash_password")
-fn hashPassword(password: Str) -> Str !AuthError {}
+fn hashPassword(password: Str) -> Str !AuthError
 
 // Verify a password against a hash
 @extern("doo_auth", "doo_auth_verify_password")
-fn verifyPassword(password: Str, hashed: Str) -> Bool !AuthError {}
+fn verifyPassword(password: Str, hashed: Str) -> Bool !AuthError
 
 // === JWT Functions ===
 
@@ -77,12 +77,12 @@ fn verifyPassword(password: Str, hashed: Str) -> Bool !AuthError {}
 // Automatically reads JWT_SECRET from environment
 // expiresSeconds: token validity duration (e.g., 3600 for 1 hour)
 @extern("doo_auth", "doo_auth_sign")
-fn signJwt(sub: Str, dataJson: Str, expiresSeconds: Int) -> Str !AuthError {}
+fn signJwt(sub: Str, dataJson: Str, expiresSeconds: Int) -> Str !AuthError
 
 // Verify and decode a JWT token
 // Returns JSON string with claims
 @extern("doo_auth", "doo_auth_verify")
-fn verifyJwt(token: Str) -> Str !AuthError {}
+fn verifyJwt(token: Str) -> Str !AuthError
 
 // === OAuth Functions ===
 
@@ -92,12 +92,12 @@ fn verifyJwt(token: Str) -> Str !AuthError {}
 //   OAUTH_GOOGLE_CLIENT_ID, OAUTH_GOOGLE_CLIENT_SECRET, OAUTH_GOOGLE_REDIRECT_URI
 //   OAUTH_GITHUB_CLIENT_ID, OAUTH_GITHUB_CLIENT_SECRET, OAUTH_GITHUB_REDIRECT_URI
 @extern("doo_auth", "doo_auth_oauth_init")
-fn OAuth.init(configJson: Str) -> Str !AuthError {}
+fn OAuth.init(configJson: Str) -> Str !AuthError
 
 // Get authorization URL for a provider (with PKCE + CSRF state)
 // Returns JSON: {"url": "https://...", "state": "...", "provider": "..."}
 @extern("doo_auth", "doo_auth_oauth_get_auth_url")
-fn OAuth.getAuthUrl(provider: Str) -> Str !AuthError {}
+fn OAuth.getAuthUrl(provider: Str) -> Str !AuthError
 
 // Exchange authorization code for tokens + user info + session JWT
 // provider: "google" or "github"
@@ -105,31 +105,31 @@ fn OAuth.getAuthUrl(provider: Str) -> Str !AuthError {}
 // state: CSRF state from OAuth callback
 // Returns JSON with access_token, refresh_token, session_token, user info
 @extern("doo_auth", "doo_auth_oauth_exchange")
-fn OAuth.exchange(provider: Str, code: Str, state: Str) -> Str !AuthError {}
+fn OAuth.exchange(provider: Str, code: Str, state: Str) -> Str !AuthError
 
 // Refresh an access token using a refresh token
 // Returns JSON with new token response
 @extern("doo_auth", "doo_auth_oauth_refresh")
-fn OAuth.refresh(provider: Str, refreshToken: Str) -> Str !AuthError {}
+fn OAuth.refresh(provider: Str, refreshToken: Str) -> Str !AuthError
 
 // Get user info from provider using access token
 // Returns JSON with normalized user info
 @extern("doo_auth", "doo_auth_oauth_get_user")
-fn OAuth.getUser(provider: Str, accessToken: Str) -> Str !AuthError {}
+fn OAuth.getUser(provider: Str, accessToken: Str) -> Str !AuthError
 
 // Revoke a token with a provider
 @extern("doo_auth", "doo_auth_oauth_revoke")
-fn OAuth.revoke(provider: Str, token: Str) -> Str !AuthError {}
+fn OAuth.revoke(provider: Str, token: Str) -> Str !AuthError
 
 // === Helper Functions ===
 
 // Free auth result
 @extern("doo_auth", "doo_auth_free_result")
-fn freeAuthResult(ptr: Ptr) {}
+fn freeAuthResult(ptr: Ptr)
 
 // Free string from auth
 @extern("doo_auth", "doo_auth_free_string")
-fn freeAuthString(ptr: Ptr) {}
+fn freeAuthString(ptr: Ptr)
 
 // === Auth Middleware ===
 
@@ -137,7 +137,7 @@ fn freeAuthString(ptr: Ptr) {}
 // Usage: import std::Auth::Jwt; app.get("/profile", Jwt(), handler)
 // Works with both password-based auth and OAuth login sessions
 @extern("doo_http", "doo_http_jwt")
-fn Jwt() -> Str {}
+fn Jwt() -> Str
 
 // === OAuth Server Setup ===
 
@@ -167,7 +167,7 @@ fn Jwt() -> Str {}
 // The WebhooksJson key is optional — omit for no webhooks, pass "[]" or config array.
 // Event: "oauth_login" fires on successful OAuth callback
 @extern("doo_auth", "doo_auth_oauth_setup")
-fn Server.oauth(self, options: {Str: Str}?) -> !AuthError {}
+fn Server.oauth(self, options: {Str: Str}?) -> !AuthError
 
 // === Password Reset ===
 
@@ -176,11 +176,11 @@ fn Server.oauth(self, options: {Str: Str}?) -> !AuthError {}
 // Request:  POST /forgot  { "email": "user@example.com" }
 // Response: { "data": { "message": "...", "token": "..." } }
 @extern("doo_http", "doo_http_forgot_password")
-fn Server.forgotPassword(self, path: Str, model: Str, db: Str) -> Void {}
+fn Server.forgotPassword(self, path: Str, model: Str, db: Str) -> Void
 
 // Reset password — register POST endpoint that accepts token + new password
 // Usage: app.resetPassword("/reset", User, db)
 // Request:  POST /reset  { "token": "...", "password": "newpass123" }
 // Response: { "data": { "message": "Password updated successfully" } }
 @extern("doo_http", "doo_http_reset_password")
-fn Server.resetPassword(self, path: Str, model: Str, db: Str) -> Void {}
+fn Server.resetPassword(self, path: Str, model: Str, db: Str) -> Void

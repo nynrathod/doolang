@@ -1,0 +1,17 @@
+// Set duplicate insertion: 1M fresh inserts then 1M duplicate adds
+// (the dedup pattern — every duplicate is a full probe that inserts
+// nothing).
+fn main() -> Int {
+    let mut s: #{Int} = #{};
+    for i in 0..1000000 {
+        s.add(i);
+    };
+    let mut dups = 0;
+    for i in 0..1000000 {
+        if !s.add(i) {
+            dups = dups + 1;
+        };
+    };
+    print(dups + s.len());
+    return 0;
+}

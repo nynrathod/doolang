@@ -1,0 +1,92 @@
+// Map creation and printing — all 16 key/value type combinations.
+//
+// EXPECT output (every line, in order):
+//   implicit: {"age": 30, "score": 100}
+//   int-int: {1: 10, 2: 20}
+//   int-float: {1: 1.5, 2: 2.5}
+//   int-bool: {1: true, 2: false}
+//   int-str: {1: "one", 2: "two"}
+//   float-int: {1.5: 10, 2.5: 20}
+//   float-float: {1.5: 0.5, 2.5: 1.25}
+//   float-bool: {1.5: true, 2.5: false}
+//   float-str: {1.5: "one", 2.5: "two"}
+//   bool-int: {true: 1, false: 0}
+//   bool-float: {true: 1.5, false: 0.5}
+//   bool-bool: {true: false, false: true}
+//   bool-str: {true: "yes", false: "no"}
+//   str-int: {"one": 1, "two": 2}
+//   str-float: {"one": 1.5, "two": 2.5}
+//   str-bool: {"one": true, "two": false}
+//   str-str: {"one": "uno", "two": "dos"}
+//   explicit: {"a": 1, "b": 2}
+//   grown: {"a": 1, "b": 2, "c": 3}
+//   empty: {}
+//   single: {"only": 1}
+//   replaced: {"a": 10, "b": 2}
+//   after-remove: {"b": 2}
+//   cloned: {"a": 10, "b": 2}
+//   negfloat: {-0.5: 1}
+//   negzero: true 2
+//   ALL TYPES DONE
+
+fn main() -> Int {
+    print("implicit:", {"age": 30, "score": 100});
+    print("int-int:", {1: 10, 2: 20});
+    print("int-float:", {1: 1.5, 2: 2.5});
+    print("int-bool:", {1: true, 2: false});
+    print("int-str:", {1: "one", 2: "two"});
+    print("float-int:", {1.5: 10, 2.5: 20});
+    print("float-float:", {1.5: 0.5, 2.5: 1.25});
+    print("float-bool:", {1.5: true, 2.5: false});
+    print("float-str:", {1.5: "one", 2.5: "two"});
+    print("bool-int:", {true: 1, false: 0});
+    print("bool-float:", {true: 1.5, false: 0.5});
+    print("bool-bool:", {true: false, false: true});
+    print("bool-str:", {true: "yes", false: "no"});
+    print("str-int:", {"one": 1, "two": 2});
+    print("str-float:", {"one": 1.5, "two": 2.5});
+    print("str-bool:", {"one": true, "two": false});
+    print("str-str:", {"one": "uno", "two": "dos"});
+
+    // Explicit construction through the std methods. Like Rust's
+    // HashMap::new(), the empty constructor needs the type from its
+    // annotation (or a literal).
+    let mut m: Map<Str, Int> = Map::new();
+    m.set("a", 1);
+    m.set("b", 2);
+    print("explicit:", m);
+
+    // A literal desugars to exactly that construction.
+    let mut g = {"a": 1, "b": 2};
+    g.set("c", 3);
+    print("grown:", g);
+
+    print("empty:", Map::new());
+    print("single:", {"only": 1});
+
+    // Replacing keeps the position, drops the old value exactly once.
+    let mut r = {"a": 1, "b": 2};
+    r.set("a", 10);
+    print("replaced:", r);
+
+    // Removal keeps the relative order of the rest.
+    r.remove("a");
+    print("after-remove:", r);
+
+    // A clone prints the same contents.
+    let c = {"a": 10, "b": 2};
+    print("cloned:", c.clone());
+
+    // A negative Float key is an ordinary distinct key.
+    print("negfloat:", {-0.5: 1});
+
+    // -0.0 canonicalizes to +0.0 as a key (IEEE: -0.0 == +0.0): the
+    // +0.0 lookup finds the entry stored through -0.0.
+    let mut nf = {1.5: 1};
+    let nz = -0.0;
+    nf.set(nz, 2);
+    print("negzero:", nf.has(0.0), nf[0.0]);
+
+    print("ALL TYPES DONE");
+    return 0;
+}

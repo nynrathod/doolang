@@ -5,8 +5,7 @@
 use crate::context::CodegenContext;
 use crate::instructions::InstructionDispatcher;
 use crate::utils::operand_to_value;
-use doo_core::constants::ffi_names::{self, derive_ffi_symbol};
-use doo_core::doo_debug;
+use doo_core::constants::ffi_names::{self};
 use doo_core::types::{builtin, TypeKind, TypeRegistry};
 use doo_mir::sym::resolve;
 use doo_mir::{MirConst, MirFunction, MirGlobal, MirOperand, MirProgram, MirTerminator};
@@ -45,7 +44,46 @@ fn convert_return_value<'ctx>(
     };
 
     // Get the expected LLVM type
-    let expected_llvm_type = ctx.get_llvm_type(expected_type);
+    let expected_llvm_type = if ctx.is_struct_type_id(expected_type) {
+        // Struct returns use the aggregate memory representation —
+        // the operand arrives as a slot pointer and is returned by
+        // value (loaded out of the slot). Never heap-boxed.
+        ctx.get_llvm_memory_type(expected_type)
+    } else {
+        ctx.get_llvm_type(expected_type)
+    };
+
+    // Struct return: the operand is a pointer to the value's slot —
+    // load the aggregate and return it by value.
+    if ctx.is_struct_type_id(expected_type) && val.is_pointer_value() {
+        if let Some(name) = ctx.get_struct_name_from_type_id(expected_type) {
+            if let Some(struct_ty) = ctx.get_or_build_struct_type(&name) {
+                if let Ok(loaded) = ctx.builder.build_load(
+                    struct_ty,
+                    val.into_pointer_value(),
+                    "ret_struct_load",
+                ) {
+                    return loaded;
+                }
+            }
+        }
+    }
+
+    // Optional return: the same slot-pointer rule — the pair
+    // {tag, payload} travels by value (Some(0) stays Some; only the
+    // tag decides). A returned call/temp arrives as a slot pointer.
+    if matches!(ctx.get_type_kind(expected_type), Some(TypeKind::Optional { .. }))
+        && val.is_pointer_value()
+    {
+        if let BasicTypeEnum::StructType(st) = expected_llvm_type {
+            if let Ok(loaded) =
+                ctx.builder
+                    .build_load(st, val.into_pointer_value(), "ret_opt_load")
+            {
+                return loaded;
+            }
+        }
+    }
 
     // Get the expected type kind for semantic decisions
     let expected_kind = ctx.get_type_kind(expected_type);
@@ -115,6 +153,51 @@ fn convert_return_value<'ctx>(
         }
     }
 
+    // Struct value → boxed pointer. The function ABI carries structs
+    // as pointers (i64/ptr) so `mut self` mutations reach the caller's
+    // value — the pointer world. A struct literal produces a typed
+    // struct VALUE; when the return type is a word (i64/ptr), box the
+    // value on the heap and return the pointer — the same malloc +
+    // store pattern the error-wrap path above already uses. Layout
+    // comes from the struct type itself (the single source of truth).
+    let expects_word = expected_llvm_type.is_pointer_type()
+        || (expected_llvm_type.is_int_type()
+            && expected_llvm_type.into_int_type().get_bit_width() == 64);
+    if val.is_struct_value() && expects_word {
+        let struct_val = val.into_struct_value();
+        let struct_ty = struct_val.get_type();
+        if let Some(size) = struct_ty.size_of() {
+            let ptr_type = ctx.context.ptr_type(inkwell::AddressSpace::default());
+            let malloc_fn = ctx.get_function(ffi_names::MALLOC).unwrap_or_else(|| {
+                let fn_type = ptr_type.fn_type(&[ctx.context.i64_type().into()], false);
+                ctx.module.add_function(
+                    ffi_names::MALLOC,
+                    fn_type,
+                    Some(inkwell::module::Linkage::External),
+                )
+            });
+            if let Some(alloc) = ctx
+                .builder
+                .build_call(malloc_fn, &[size.into()], "struct_box")
+                .ok()
+                .and_then(|c| c.try_as_basic_value().basic())
+                .map(|v| v.into_pointer_value())
+            {
+                ctx.builder.build_store(alloc, struct_val).ok();
+                if expected_llvm_type.is_pointer_type() {
+                    return BasicValueEnum::PointerValue(alloc);
+                }
+                if let Ok(as_int) =
+                    ctx.builder
+                        .build_ptr_to_int(alloc, ctx.context.i64_type(), "boxed_as_i64")
+                {
+                    return as_int.into();
+                }
+                return BasicValueEnum::PointerValue(alloc);
+            }
+        }
+    }
+
     // Check if types already match (no conversion needed)
     if val.get_type() == expected_llvm_type {
         return val;
@@ -172,7 +255,7 @@ fn convert_return_value<'ctx>(
                         return loaded;
                     }
                 }
-                TypeKind::Float => {
+                TypeKind::Float32 | TypeKind::Float64 => {
                     // Load f64 from pointer
                     if let Ok(loaded) =
                         ctx.builder
@@ -281,7 +364,7 @@ fn convert_i64_to_type<'ctx>(
                 .map(|v| v.into())
                 .unwrap_or(val)
         }
-        TypeKind::Float => {
+        TypeKind::Float32 | TypeKind::Float64 => {
             // Reinterpret i64 bits as f64
             ctx.builder
                 .build_bit_cast(i64_val, ctx.context.f64_type(), "i64_to_f64")
@@ -404,8 +487,6 @@ impl<'ctx> CodegenBuilder<'ctx> {
         let dispatcher = InstructionDispatcher::new();
 
         // Pre-pass: declare all struct types from the type registry
-        // This ensures struct types are available for FieldGet/FieldSet in methods
-        // that receive structs as parameters (like 'self')
         self.declare_struct_types(&mut ctx);
 
         // Populate struct field decorators from MIR structs
@@ -430,12 +511,6 @@ impl<'ctx> CodegenBuilder<'ctx> {
                 .collect();
             ctx.struct_field_decorators
                 .insert(resolve(*struct_name), field_decorators);
-        }
-
-        // Populate RBAC policies from MIR
-        for (struct_name, policy_json) in &mir.policies {
-            ctx.rbac_policies
-                .insert(resolve(*struct_name), policy_json.clone());
         }
 
         // Populate enum variant inheritance from MIR enums
@@ -473,7 +548,14 @@ impl<'ctx> CodegenBuilder<'ctx> {
             self.generate_function(&mut ctx, func, &dispatcher);
         }
 
-        ctx.module
+        // Builder must not be dropped — its Drop calls LLVMDisposeBuilder which
+        // can crash on Windows due to CRT/allocator mismatch between the Rust
+        // binary and LLVM-C.dll (LLVM 22+). The Module is safely returned.
+        let CodegenContext {
+            module, builder, ..
+        } = ctx;
+        std::mem::forget(builder);
+        module
     }
 
     /// Emit a single LLVM global from a `MirGlobal`.
@@ -488,43 +570,42 @@ impl<'ctx> CodegenBuilder<'ctx> {
 
         match global.kind {
             GlobalKind::Const => {
-                let value = match &global.value {
-                    Some(v) => v,
-                    None => return,
-                };
-                match value {
-                    MirConst::Int(v) => {
-                        let ty = ctx.context.i64_type();
-                        let g = ctx.module.add_global(ty, None, &name);
-                        g.set_initializer(&ty.const_int(*v as u64, true));
-                        g.set_constant(true);
-                        g.set_linkage(Linkage::Internal);
-                        ctx.set_temp(&name, ty.const_int(*v as u64, true).into());
-                    }
-                    MirConst::Float(v) => {
-                        let ty = ctx.context.f64_type();
-                        let g = ctx.module.add_global(ty, None, &name);
-                        g.set_initializer(&ty.const_float(*v));
-                        g.set_constant(true);
-                        g.set_linkage(Linkage::Internal);
-                        ctx.set_temp(&name, ty.const_float(*v).into());
-                    }
-                    MirConst::Bool(v) => {
-                        let ty = ctx.context.i8_type();
-                        let g = ctx.module.add_global(ty, None, &name);
-                        g.set_initializer(&ty.const_int(*v as u64, false));
-                        g.set_constant(true);
-                        g.set_linkage(Linkage::Internal);
-                        ctx.set_temp(&name, ty.const_int(*v as u64, false).into());
-                    }
-                    MirConst::Str(s) => {
-                        if let Ok(g) = ctx.builder.build_global_string_ptr(s, &name) {
-                            ctx.set_temp(&name, g.as_pointer_value().into());
+                if let Some(value) = &global.value {
+                    match value {
+                        MirConst::Int(v) => {
+                            let ty = ctx.context.i64_type();
+                            let g = ctx.module.add_global(ty, None, &name);
+                            g.set_initializer(&ty.const_int(*v as u64, true));
+                            g.set_constant(true);
+                            g.set_linkage(Linkage::Internal);
+                            ctx.set_temp(&name, ty.const_int(*v as u64, true).into());
                         }
+                        MirConst::Float(v) => {
+                            let ty = ctx.context.f64_type();
+                            let g = ctx.module.add_global(ty, None, &name);
+                            g.set_initializer(&ty.const_float(*v));
+                            g.set_constant(true);
+                            g.set_linkage(Linkage::Internal);
+                            ctx.set_temp(&name, ty.const_float(*v).into());
+                        }
+                        MirConst::Bool(v) => {
+                            let ty = ctx.context.i8_type();
+                            let g = ctx.module.add_global(ty, None, &name);
+                            g.set_initializer(&ty.const_int(*v as u64, false));
+                            g.set_constant(true);
+                            g.set_linkage(Linkage::Internal);
+                            ctx.set_temp(&name, ty.const_int(*v as u64, false).into());
+                        }
+                        MirConst::Str(s) => {
+                            if let Ok(g) = ctx.builder.build_global_string_ptr(s.as_str(), &name) {
+                                ctx.set_temp(&name, g.as_pointer_value().into());
+                            }
+                        }
+                        MirConst::Nil => {}
                     }
-                    MirConst::Nil => {}
                 }
             }
+
             GlobalKind::Static => {
                 // Register as a static global for set/get codegen
                 ctx.static_globals.insert(name.clone(), global.type_id);
@@ -561,8 +642,14 @@ impl<'ctx> CodegenBuilder<'ctx> {
             .filter_map(|type_id| {
                 if let Some(type_info) = ctx.type_registry.get(type_id) {
                     match &type_info.kind {
-                        doo_core::types::TypeKind::Struct { name, fields, .. } => {
-                            return Some((name.clone(), fields.clone()));
+                        doo_core::types::TypeKind::Struct { def } => {
+                            let struct_name = def.name.resolve().to_string();
+                            let struct_fields: Vec<(String, doo_core::types::TypeId, bool)> = def
+                                .fields
+                                .iter()
+                                .map(|f| (f.name.resolve().to_string(), f.type_id, f.is_public))
+                                .collect();
+                            return Some((struct_name, struct_fields));
                         }
                         // Handle TypeRef to import struct types from other modules
                         // The TypeRef references struct types from imported modules
@@ -572,13 +659,28 @@ impl<'ctx> CodegenBuilder<'ctx> {
                             // The struct might be registered under a different type_id
                             for other_tid in ctx.type_registry.all_type_ids().collect::<Vec<_>>() {
                                 if let Some(other_info) = ctx.type_registry.get(other_tid) {
-                                    if let doo_core::types::TypeKind::Struct {
-                                        name, fields, ..
-                                    } = &other_info.kind
+                                    if let doo_core::types::TypeKind::Struct { def } =
+                                        &other_info.kind
                                     {
-                                        if name == ref_name {
+                                        if def.name == *ref_name {
                                             if debug {}
-                                            return Some((name.clone(), fields.clone()));
+                                            let struct_name = def.name.resolve().to_string();
+                                            let struct_fields: Vec<(
+                                                String,
+                                                doo_core::types::TypeId,
+                                                bool,
+                                            )> = def
+                                                .fields
+                                                .iter()
+                                                .map(|f| {
+                                                    (
+                                                        f.name.resolve().to_string(),
+                                                        f.type_id,
+                                                        f.is_public,
+                                                    )
+                                                })
+                                                .collect();
+                                            return Some((struct_name, struct_fields));
                                         }
                                     }
                                 }
@@ -600,8 +702,12 @@ impl<'ctx> CodegenBuilder<'ctx> {
                 .map(|(_, field_type_id, _)| ctx.get_llvm_type(*field_type_id))
                 .collect();
 
-            // Cache the struct type
-            let _struct_type = ctx.get_struct_type(&name, &field_types);
+            // Build the struct's LLVM type ONCE and register it in the
+            // name-keyed layout cache — the single source of truth that
+            // FieldGet, FieldSet, and struct-literal construction all
+            // resolve through.
+            let struct_type = ctx.get_struct_type(&name, &field_types);
+            ctx.register_struct_type(&name, struct_type);
 
             // Also register struct metadata (field names)
             let field_names: Vec<String> = fields.iter().map(|(n, _, _)| n.clone()).collect();
@@ -632,10 +738,18 @@ impl<'ctx> CodegenBuilder<'ctx> {
                 param_types.push(llvm_type.into());
             }
 
-            // Use actual return type (default to i64 if none specified)
+            // Use actual return type (default to i64 if none specified).
+            // Struct returns use the aggregate memory representation,
+            // same as ordinary functions.
             let return_llvm_type = func
                 .return_type
-                .map(|t| ctx.get_llvm_type(t))
+                .map(|t| {
+                    if ctx.is_struct_type_id(t) {
+                        ctx.get_llvm_memory_type(t)
+                    } else {
+                        ctx.get_llvm_type(t)
+                    }
+                })
                 .unwrap_or_else(|| ctx.context.i64_type().into());
 
             let fn_type = return_llvm_type.fn_type(&param_types, false);
@@ -674,6 +788,12 @@ impl<'ctx> CodegenBuilder<'ctx> {
         // Build return type
         // If function has an error_type, it returns a Result struct { i64, ptr }
         // Using ptr for the payload field preserves pointer provenance through LLVM O3.
+        //
+        // Struct returns use the AGGREGATE type (the value's memory
+        // representation): the callee loads the aggregate out of the
+        // operand's slot and returns it by value; LLVM lowers this per
+        // the target (registers for small aggregates, sret-style memory
+        // above that). A struct is never heap-boxed to be returned.
         let return_type = if func.error_type.is_some() {
             // Result type: { i64 tag, ptr payload }
             let result_struct_type = ctx.context.struct_type(
@@ -687,7 +807,13 @@ impl<'ctx> CodegenBuilder<'ctx> {
             );
             Some(result_struct_type.into())
         } else {
-            func.return_type.map(|t| ctx.get_llvm_type(t))
+            func.return_type.map(|t| {
+                if ctx.is_struct_type_id(t) {
+                    ctx.get_llvm_memory_type(t)
+                } else {
+                    ctx.get_llvm_type(t)
+                }
+            })
         };
 
         // For FFI functions, use external linkage and register symbol
@@ -737,10 +863,19 @@ impl<'ctx> CodegenBuilder<'ctx> {
 
             // Use explicit symbol if provided, otherwise derive from library + function name
             let ffi_lib = resolve(ffi.library);
-            let symbol = ffi
-                .symbol
-                .map(|s| resolve(s))
-                .unwrap_or_else(|| derive_ffi_symbol(&ffi_lib, &func_name));
+            let symbol = ffi.symbol.map(|s| resolve(s)).unwrap_or_else(|| {
+                let p: Vec<&str> = func_name.split(".").collect();
+                if p.len() == 2 {
+                    format!(
+                        "{}_{}_{}",
+                        ffi_lib,
+                        p[0].to_lowercase(),
+                        p[1].to_lowercase()
+                    )
+                } else {
+                    format!("{}_{}", ffi_lib, func_name.to_lowercase())
+                }
+            });
 
             // Declare FFI function with its EXTERNAL SYMBOL NAME (not the Doo function name)
             // This is critical: linker will look for this exact symbol name
@@ -773,6 +908,16 @@ impl<'ctx> CodegenBuilder<'ctx> {
             );
         } else {
             ctx.declare_function(&func_name, &param_types, return_type);
+            if func.is_inline {
+                // @inline — LLVM alwaysinline: every call site inlines
+                // this function (hashbrown's #[inline] equivalent).
+                if let Some(f) = ctx.module.get_function(&func_name) {
+                    let kind =
+                        inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
+                    let attr = ctx.context.create_enum_attribute(kind, 0);
+                    f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr);
+                }
+            }
         }
     }
 
@@ -789,6 +934,7 @@ impl<'ctx> CodegenBuilder<'ctx> {
         }
 
         let func_name_str = resolve(func.name);
+
         let llvm_func = match ctx.get_function(&func_name_str) {
             Some(f) => f,
             None => return, // Function not declared
@@ -908,31 +1054,31 @@ impl<'ctx> CodegenBuilder<'ctx> {
             // is passed to another function or when its fields are accessed
             if let Some(kind) = ctx.get_type_kind(param.type_id) {
                 match kind {
-                    TypeKind::Struct { name, .. } => {
-                        ctx.set_temp_struct_type(&param_name, &name);
+                    TypeKind::Struct { def } => {
+                        ctx.set_temp_struct_type(&param_name, def.name.resolve());
                     }
                     // CRITICAL: Handle TypeRef for imported/cross-module types
                     // The TypeRef name IS the struct name, use it directly
                     TypeKind::TypeRef { name: ref_name } => {
                         // First try to resolve through lookup
-                        let struct_name =
-                            if let Some(resolved_tid) = ctx.type_registry.lookup(&ref_name) {
-                                if let Some(TypeKind::Struct { name, .. }) =
-                                    ctx.get_type_kind(resolved_tid)
-                                {
-                                    Some(name)
-                                } else {
-                                    // If resolution doesn't give a struct, use the TypeRef name directly
-                                    Some(ref_name.clone())
-                                }
+                        let struct_name: Option<String> = if let Some(resolved_tid) =
+                            ctx.type_registry.lookup(ref_name.resolve())
+                        {
+                            if let Some(TypeKind::Struct { def }) = ctx.get_type_kind(resolved_tid)
+                            {
+                                Some(def.name.resolve().to_string())
                             } else {
-                                // If lookup fails (common for imported types), use the TypeRef name directly
-                                // This is the struct name used for LLVM type lookup
-                                Some(ref_name.clone())
-                            };
+                                // If resolution doesn't give a struct, use the TypeRef name directly
+                                Some(ref_name.resolve().to_string())
+                            }
+                        } else {
+                            // If lookup fails (common for imported types), use the TypeRef name directly
+                            // This is the struct name used for LLVM type lookup
+                            Some(ref_name.resolve().to_string())
+                        };
 
-                        if let Some(name) = struct_name {
-                            ctx.set_temp_struct_type(&param_name, &name);
+                        if let Some(sname) = struct_name {
+                            ctx.set_temp_struct_type(&param_name, &sname);
                         }
                     }
                     other => if std::env::var(doo_core::constants::env_vars::DOO_DEBUG).is_ok() {},
@@ -955,28 +1101,29 @@ impl<'ctx> CodegenBuilder<'ctx> {
                 // This is needed for FieldGet/FieldSet to work correctly
                 if let Some(kind) = ctx.get_type_kind(local.type_id) {
                     match kind {
-                        TypeKind::Struct { name, .. } => {
-                            ctx.set_temp_struct_type(&local_name, &name);
+                        TypeKind::Struct { def } => {
+                            ctx.set_temp_struct_type(&local_name, def.name.resolve());
                         }
                         // CRITICAL: Handle TypeRef for imported/cross-module types
                         // The TypeRef name IS the struct name, use it directly
                         TypeKind::TypeRef { name: ref_name } => {
                             // First try to resolve through lookup
-                            let struct_name =
-                                if let Some(resolved_tid) = ctx.type_registry.lookup(&ref_name) {
-                                    if let Some(TypeKind::Struct { name, .. }) =
-                                        ctx.get_type_kind(resolved_tid)
-                                    {
-                                        Some(name)
-                                    } else {
-                                        Some(ref_name.clone())
-                                    }
+                            let struct_name: Option<String> = if let Some(resolved_tid) =
+                                ctx.type_registry.lookup(ref_name.resolve())
+                            {
+                                if let Some(TypeKind::Struct { def }) =
+                                    ctx.get_type_kind(resolved_tid)
+                                {
+                                    Some(def.name.resolve().to_string())
                                 } else {
-                                    Some(ref_name.clone())
-                                };
+                                    Some(ref_name.resolve().to_string())
+                                }
+                            } else {
+                                Some(ref_name.resolve().to_string())
+                            };
 
-                            if let Some(name) = struct_name {
-                                ctx.set_temp_struct_type(&local_name, &name);
+                            if let Some(sname) = struct_name {
+                                ctx.set_temp_struct_type(&local_name, &sname);
                             }
                         }
                         _ => {}
@@ -1096,7 +1243,16 @@ impl<'ctx> CodegenBuilder<'ctx> {
                                     ctx.set_temp_struct_type(&dest_str, &struct_name);
                                 }
                                 if let Some(src_type) = ctx.get_variable_type(&src_name) {
-                                    ctx.set_variable_type(&dest_str, src_type);
+                                    // A declared local keeps ITS OWN type: the
+                                    // binding's annotation is authoritative.
+                                    // Overwriting it with the source temp's
+                                    // type would lose the element type of
+                                    // `let b: [T] = []` literals (the empty
+                                    // literal carries [Any]), mis-mangling
+                                    // the later drop specialization.
+                                    if ctx.get_variable_type(&dest_str).is_none() {
+                                        ctx.set_variable_type(&dest_str, src_type);
+                                    }
                                 }
                                 if let Some(&elem_type) = ctx.array_element_types.get(&src_name) {
                                     ctx.array_element_types.insert(dest_str.clone(), elem_type);
@@ -1191,9 +1347,11 @@ impl<'ctx> CodegenBuilder<'ctx> {
                 let debug = std::env::var(doo_core::constants::env_vars::DOO_DEBUG).is_ok();
 
                 if is_main {
-                    // For main function, call exit(0) to bypass Tokio runtime shutdown issues.
+                    // For main function, call exit(code) to bypass Tokio runtime shutdown issues.
                     // The tokio runtime used by FFI (doo_db, doo_http) can cause crashes at exit
-                    // if we use normal return. Calling exit(0) cleanly terminates the process.
+                    // if we use normal return. Calling exit() cleanly terminates the process.
+                    // The code is main's return value — the process exit code reports the
+                    // program result, like Rust's main.
 
                     // First flush stdout to ensure all output is written
                     let fflush_fn =
@@ -1217,7 +1375,39 @@ impl<'ctx> CodegenBuilder<'ctx> {
                         .build_call(fflush_fn, &[null_ptr.into()], "flush_stdout")
                         .ok();
 
-                    // Now call exit(0)
+                    // Resolve main's return value: prefer loading from an
+                    // alloca (SSA domination, same rule as the ordinary
+                    // return path), fall back to the operand value.
+                    let code_val = match values.first() {
+                        Some(MirOperand::Temp(name) | MirOperand::Local(name)) => {
+                            let name_str = resolve(*name);
+                            ctx.load_from_local(&name_str)
+                                .or_else(|| operand_to_value(ctx, &values[0]))
+                        }
+                        Some(_) => operand_to_value(ctx, &values[0]),
+                        None => None,
+                    };
+                    let i32_type = ctx.context.i32_type();
+                    let code = match code_val {
+                        Some(v) if v.is_int_value() => {
+                            let i = v.into_int_value();
+                            let bw = i.get_type().get_bit_width();
+                            if bw > 32 {
+                                ctx.builder
+                                    .build_int_truncate(i, i32_type, "main_code")
+                                    .unwrap_or_else(|_| i32_type.const_zero())
+                            } else if bw < 32 {
+                                ctx.builder
+                                    .build_int_z_extend(i, i32_type, "main_code")
+                                    .unwrap_or_else(|_| i32_type.const_zero())
+                            } else {
+                                i
+                            }
+                        }
+                        _ => i32_type.const_zero(),
+                    };
+
+                    // Now call exit(code)
                     let exit_fn = ctx.module.get_function(ffi_names::EXIT).unwrap_or_else(|| {
                         let fn_type = ctx
                             .context
@@ -1225,9 +1415,8 @@ impl<'ctx> CodegenBuilder<'ctx> {
                             .fn_type(&[ctx.context.i32_type().into()], false);
                         ctx.module.add_function(ffi_names::EXIT, fn_type, None)
                     });
-                    let zero = ctx.context.i32_type().const_int(0, false);
                     ctx.builder
-                        .build_call(exit_fn, &[zero.into()], "main_exit")
+                        .build_call(exit_fn, &[code.into()], "main_exit")
                         .ok();
                     ctx.builder.build_unreachable().ok();
                 } else if values.is_empty() {
@@ -1570,5 +1759,63 @@ impl<'ctx> CodegenBuilder<'ctx> {
             let fn_ty = i32_ty.fn_type(&[i32_ty.into()], false);
             ctx.module.add_function(ffi_names::PUTCHAR, fn_ty, None);
         }
+    }
+
+    /// Compile MIR to LLVM, then link into a native executable.
+    ///
+    /// Combines `build()` + `BinaryLinker::link()` so callers
+    /// (like doo_driver) don't need to depend on inkwell.
+    pub fn compile_and_link(
+        &self,
+        mir: &MirProgram,
+        module_name: &str,
+        type_registry: Arc<TypeRegistry>,
+        output_name: &str,
+        extern_libs: Vec<String>,
+    ) -> Result<std::path::PathBuf, doo_core::errors::codes::CompilerError> {
+        let module = self.build(mir, module_name, type_registry);
+        let linker = crate::linker::BinaryLinker::new(output_name, extern_libs);
+        linker.link(&module)
+    }
+}
+
+/// Wrapper that owns the LLVM Context, for callers that don't
+/// want to depend on inkwell directly (e.g. doo_driver).
+///
+/// Delegates to `CodegenBuilder` internally.
+pub struct OwnedCodegenBuilder {
+    context: Context,
+}
+
+impl OwnedCodegenBuilder {
+    pub fn new() -> Self {
+        Self {
+            context: Context::create(),
+        }
+    }
+
+    pub fn with_opt_level(self, _level: crate::optimize::OptLevel) -> Self {
+        // Opt level is passed to optimize_module separately after build().
+        // Stored here for future use when we wire it through.
+        self
+    }
+
+    /// Compile MIR to LLVM, optimize, and link into an executable.
+    pub fn compile_and_link(
+        &self,
+        mir: &MirProgram,
+        module_name: &str,
+        type_registry: Arc<TypeRegistry>,
+        output_name: &str,
+        extern_libs: Vec<String>,
+    ) -> Result<std::path::PathBuf, doo_core::errors::codes::CompilerError> {
+        let builder = CodegenBuilder::new(&self.context);
+        builder.compile_and_link(mir, module_name, type_registry, output_name, extern_libs)
+    }
+}
+
+impl Default for OwnedCodegenBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }

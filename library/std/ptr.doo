@@ -1,0 +1,116 @@
+// Ptr — raw memory intrinsics (Contract 3).
+// Every T-parameterized intrinsic takes T as its FIRST argument (a
+// compile-time type witness). The monomorphizer rewrites the witness
+// to a type-name constant; codegen derives the LLVM element type from
+// it and ignores its runtime value. Ownership effects (D22) are
+// enforced by the ownership checker.
+//
+// Effect contract (what std's RawVec-role code relies on):
+//
+//   Read/Take   load element at index; Take is the same load with
+//               move-out ownership effect on the slot.
+//   Write       store element at index; the caller must own the
+//               slot (move in).
+//   Swap        exchange two live slots bitwise.
+//   Shift       memmove count elements from index `from` to index
+//               `to` inside one buffer (overlapping-safe).
+//   Transfer    memcpy count elements from one buffer to another;
+//               the source slots transfer ownership (std zeroes the
+//               source length afterwards — the buffers never alias,
+//               std guards the self-alias case).
+//   CopyBytes   memcpy of raw bytes; caller checks overlap.
+//   MoveBytes   memmove of raw bytes — the overlapping-safe copy
+//               (used for in-place element shifts).
+//   IsCopy      a compile-time constant capability query: is the
+//               witness type safe to bitwise-copy (integer family,
+//               float, bool — values whose WORD is the value)? The
+//               single source of truth for Copy; libraries never
+//               switch on numeric type IDs.
+//   IsStr       capability query for Formatting: does the witness
+//               type have string semantics (quoted in collection
+//               formatting)?
+//   Rotl        64-bit rotate-left — hashing arithmetic.
+//   WrapAdd     64-bit wrapping addition — hashing arithmetic (Doo's
+//               `+` is checked/nsw; hashes must wrap, not trap).
+//   CloneValue  deep-clone one value through its type's clone glue
+//               (owned snapshot: primitives copy, Str/struct/
+//               collection values allocate fresh).
+//   DropRange   run the element drop glue over [start, end) —
+//               user drop method when the element type declares
+//               one, else the field/box recursion; exactly once per
+//               slot.
+//   CloneRange  deep-clone count elements from one buffer to
+//               another (new ownership at the destination).
+//   SizeOf      the element's byte size, a compile-time constant at
+//               each monomorphization.
+//
+// Zero-sized element types: Doo 0.5 has none (structs travel as
+// pointers, Bool is 1 byte), so every effect above is defined over
+// size >= 1. If zero-sized types ever arrive, Read must return a
+// default value, and Write/Swap/Shift/Transfer/DropRange/CloneRange
+// must become no-ops at the intrinsic level — that is the required
+// follow-up the Array ZST policy (never allocate) depends on.
+
+@intrinsic
+pub fn read<T>(ty: T, addr: Int, index: Int) -> T
+
+@intrinsic
+pub fn take<T>(ty: T, addr: Int, index: Int) -> T
+
+@intrinsic
+pub fn write<T>(ty: T, addr: Int, index: Int, value: T) -> Void
+
+@intrinsic
+pub fn swap<T>(ty: T, addr: Int, i: Int, j: Int) -> Void
+
+@intrinsic
+pub fn shift<T>(ty: T, addr: Int, from: Int, to: Int, count: Int) -> Void
+
+@intrinsic
+pub fn transfer<T>(ty: T, src: Int, dst: Int, count: Int) -> Void
+
+@intrinsic
+pub fn copy_bytes(src: Int, dst: Int, byte_count: Int) -> Void
+
+@intrinsic
+pub fn move_bytes(src: Int, dst: Int, byte_count: Int) -> Void
+
+@intrinsic
+pub fn is_copy<T>(ty: T) -> Bool
+
+@intrinsic
+pub fn is_str<T>(ty: T) -> Bool
+
+// Rotate-left on the 64-bit word — hashing arithmetic.
+@intrinsic
+pub fn rotl(x: Int, b: Int) -> Int
+
+// Wrapping 64-bit addition — hashing needs wrap-around, not the
+// checked default (Doo's `+` carries the nsw poison flag; overflow
+// there is UB, and hashes overflow constantly by design).
+@intrinsic
+pub fn wrap_add(a: Int, b: Int) -> Int
+
+// Deep-clone ONE value through its type's clone glue — the primitive
+// std collections use to hand out owned snapshots (a copy for
+// primitives, fresh allocations for Str/struct/collection values).
+@intrinsic
+pub fn clone_value<T>(ty: T, value: T) -> T
+
+// Dispose ONE value through its type's drop glue — Rust's
+// `drop(value)` equivalent, the primitive std uses when it receives
+// an owned value it ends up NOT storing (a discarded default).
+// Structs run their user drop method then release owned fields;
+// collections run their std drop spec; Str and primitives are no-ops
+// (the Doo string model: static or borrowed).
+@intrinsic
+pub fn drop_value<T>(ty: T, value: T) -> Void
+
+@intrinsic
+pub fn drop_range<T>(ty: T, addr: Int, start: Int, end: Int) -> Void
+
+@intrinsic
+pub fn clone_range<T>(ty: T, src: Int, dst: Int, count: Int) -> Void
+
+@intrinsic
+pub fn size_of<T>(ty: T) -> Int

@@ -1,0 +1,14 @@
+// fail_move_after_if.doo — a move on a FALL-THROUGH branch still
+// poisons the join: the then-path reaches the later use with the value
+// moved. Branch-sensitivity must not turn this into a false pass.
+// REJECT: USE AFTER MOVE
+fn main() -> Int {
+    let xs: Array<Int> = [1, 2, 3]
+    let flag = true
+    if flag {
+        let taken = xs
+        println("moved ", taken.len())
+    }
+    println("still here ", xs.len())
+    return 0
+}

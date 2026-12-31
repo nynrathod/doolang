@@ -1,0 +1,16 @@
+# Line-ending normalization — prevents phantom "modified" files.
+# The Doo sources are LF; an overlay (zip/patch) from another machine
+# or an editor saving CRLF makes every line of a file differ from the
+# committed bytes, so files with NO content change show as modified.
+#
+# Fix an existing checkout once, then commit:
+#   git add --renormalize .
+#   git commit -m "normalize line endings"
+* text=auto eol=lf
+
+# Never normalize binaries
+*.a binary
+*.so binary
+*.o binary
+*.png binary
+*.zip binary

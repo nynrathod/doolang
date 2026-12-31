@@ -35,9 +35,9 @@ pub enum CompletionKind {
 
 /// Doo language keywords for completion.
 const KEYWORDS: &[&str] = &[
-    "fn", "struct", "enum", "import", "let", "mut", "if", "else", "for", "in", "while", "loop",
-    "break", "continue", "return", "match", "const", "true", "false", "nil", "async", "await", "try",
-    "catch", "throw", "spawn",
+    "fn", "struct", "enum", "interface", "impl", "use", "import", "pub", "let", "mut", "if", "else",
+    "for", "in", "while", "loop", "break", "continue", "return", "match", "const", "static", "true",
+    "false", "nil", "async", "await", "try", "catch", "throw", "spawn",
 ];
 
 /// Built-in types for completion.
@@ -61,11 +61,11 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "split",
     "trim",
     "replace",
-    "startsWith",
-    "endsWith",
+    "starts_with",
+    "ends_with",
     "substring",
     "charAt",
-    "indexOf",
+    "index_of",
 ];
 
 /// Get hover info for a symbol at a given position.

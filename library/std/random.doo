@@ -1,0 +1,17 @@
+@extern("c", "rand")
+pub fn rand() -> Int;
+
+@extern("c", "srand")
+pub fn srand(seed: Int) -> Void;
+
+pub fn next() -> Int {
+    return rand();
+}
+
+pub fn next_int(max: Int) -> Int {
+    return rand() % max;
+}
+
+pub fn next_float() -> Float {
+    return rand() / 2147483647.0;
+}

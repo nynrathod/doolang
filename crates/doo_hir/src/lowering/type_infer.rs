@@ -3,6 +3,7 @@
 use super::Lower;
 use super::{hir_binop_to_kind, hir_unaryop_to_kind};
 use crate::types::*;
+use doo_core::types::composite::FunctionSig;
 use doo_core::{
     infer::{infer_binop_result_type, infer_unaryop_result_type, BinOpKind},
     types::{builtin, TypeId, TypeKind, TypeRegistry},
@@ -18,7 +19,7 @@ impl Lower {
         receiver: &HirExpr,
         method: &str,
         args: &[HirExpr],
-        registry: &mut TypeRegistry,
+        _registry: &mut TypeRegistry,
     ) -> Option<TypeId> {
         // Check if receiver is a module identifier
         let module_name = match &receiver.kind {
@@ -27,7 +28,7 @@ impl Lower {
         };
 
         match module_name {
-            "JSON" => match method {
+            "json" => match method {
                 "stringify" => Some(builtin::STR),
                 "parse" => {
                     // For JSON.parse, try to infer type from the argument
@@ -51,17 +52,26 @@ impl Lower {
                 }
                 _ => None,
             },
-            "Math" => match method {
+            "math" => match method {
                 "abs" | "floor" | "ceil" | "round" | "sqrt" | "pow" | "sin" | "cos" | "tan"
                 | "log" | "exp" | "min" | "max" => Some(builtin::FLOAT),
                 "random" => Some(builtin::FLOAT),
                 _ => None,
             },
-            "Array" => match method {
-                "new" => {
-                    // Array.new() returns Array[Any]
-                    Some(registry.register_array(builtin::ANY))
-                }
+            // The std Map's static constructors, like Rust's
+            // HashMap::new()/with_capacity(): the key/value types come
+            // from the annotation or the first inserts — Any until
+            // then. Returning a Map type (not Any) is what lets
+            // `for k, v in Map.new()` and chained method calls lower
+            // through the map paths.
+            doo_core::constants::STD_MAP_TYPE => match method {
+                "new" | "with_capacity" => Some(_registry.register_map(builtin::ANY, builtin::ANY)),
+                _ => None,
+            },
+            // The std Set's static constructors — the element type
+            // comes from the annotation or the first add.
+            "Set" => match method {
+                "new" | "with_capacity" => Some(_registry.register_set(builtin::ANY)),
                 _ => None,
             },
             _ => None,
@@ -80,7 +90,7 @@ impl Lower {
             // Check if this is JSON.stringify
             if method == "stringify" {
                 if let HirExprKind::Local { name } = &receiver.kind {
-                    if name == "JSON" {
+                    if name == "json" {
                         // Get the type of the first argument to stringify
                         if let Some(first_arg) = args.first() {
                             return first_arg.type_id;
@@ -101,70 +111,51 @@ impl Lower {
     ) -> Option<TypeId> {
         let receiver_info = registry.get(receiver_type)?;
         match &receiver_info.kind {
-            TypeKind::Array { element } => {
-                self.infer_array_method_type(*element, method, args, registry)
-            }
             TypeKind::Map { key, value } => {
                 self.infer_map_method_type(*key, *value, method, args, registry)
             }
+            TypeKind::Set { element } => {
+                self.infer_set_method_type(*element, method, registry)
+            }
             _ => None,
         }
+        .or_else(|| {
+            // Authoritative fallback: the method's DECLARED return type
+            // (fn_return_types, keyed by the mangled `_method_Type_name`).
+            // This covers every NON-generic method — the Str/number/Bool
+            // std methods and any user struct's — from one source of
+            // truth: the declaration. (Generic collection methods keep
+            // the specialized tables above, which substitute K/V.)
+            let type_name = crate::lowering::type_name_of(receiver_type, registry)?;
+            let mangled = doo_core::constants::mangle_method(&type_name, method);
+            let rt = self.fn_return_types.get(&mangled).cloned()?;
+            Some(self.resolve_type_expr(&rt, registry))
+        })
     }
 
-    pub(crate) fn infer_array_method_type(
+    /// Return type of a std Set method on `#{T}` receivers. Mirrors
+    /// the map table: owned-snapshot APIs keep the same shapes.
+    pub(crate) fn infer_set_method_type(
         &mut self,
-        elem_type: TypeId,
+        element: TypeId,
         method: &str,
-        args: &mut [HirExpr],
         registry: &mut TypeRegistry,
     ) -> Option<TypeId> {
         match method {
-            "len" | "indexOf" => Some(builtin::INT),
-            "isEmpty" | "contains" => Some(builtin::BOOL),
-            "join" => Some(builtin::STR),
-            "first" | "last" | "pop" => Some(elem_type),
-            "slice" => Some(registry.register_array(elem_type)),
-            "push" | "clear" | "sort" | "reverse" => Some(builtin::VOID),
-            "map" => {
-                let closure_return = args.get_mut(0).and_then(|arg| {
-                    self.apply_closure_signature(arg, &[elem_type], None, registry)
-                });
-                let out_elem = closure_return.unwrap_or(builtin::ANY);
-                Some(registry.register_array(out_elem))
+            "len" | "capacity" => Some(builtin::INT),
+            "is_empty" => Some(builtin::BOOL),
+            "contains" | "add" | "remove" => Some(builtin::BOOL),
+            // take(value): the removed element, owned (V?).
+            "take" | "get" | "replace" => Some(registry.register_optional(element)),
+            // elemAt(i): direct entry access for iteration (like
+            // Map keyAt/valueAt).
+            "elem_at" => Some(element),
+            "clear" | "reserve" | "extend" | "retain" | "shrink" => Some(builtin::VOID),
+            "is_disjoint_with" | "is_subset_of" | "is_superset_of" => Some(builtin::BOOL),
+            "union" | "intersection" | "difference" | "symmetric_difference" => {
+                Some(registry.register_set(element))
             }
-            "filter" => {
-                let _ = args.get_mut(0).and_then(|arg| {
-                    self.apply_closure_signature(arg, &[elem_type], Some(builtin::BOOL), registry)
-                });
-                Some(registry.register_array(elem_type))
-            }
-            "reduce" => {
-                let init_type = args
-                    .get(0)
-                    .and_then(|arg| {
-                        arg.type_id.or_else(|| match &arg.kind {
-                            HirExprKind::Const(ConstValue::Int(_)) => Some(builtin::INT),
-                            HirExprKind::Const(ConstValue::Float(_)) => Some(builtin::FLOAT),
-                            HirExprKind::Const(ConstValue::Bool(_)) => Some(builtin::BOOL),
-                            HirExprKind::Const(ConstValue::Str(_)) => Some(builtin::STR),
-                            _ => None,
-                        })
-                    })
-                    .unwrap_or(builtin::ANY);
-                let closure_return = args.get_mut(1).and_then(|arg| {
-                    self.apply_closure_signature(
-                        arg,
-                        &[init_type, elem_type],
-                        Some(init_type),
-                        registry,
-                    )
-                });
-                if init_type != builtin::ANY {
-                    Some(init_type)
-                } else {
-                    Some(closure_return.unwrap_or(builtin::ANY))
-                }
-            }
+            "clone" => Some(registry.register_set(element)),
             _ => None,
         }
     }
@@ -190,17 +181,58 @@ impl Lower {
                 // has(key) returns bool
                 Some(builtin::BOOL)
             }
-            "len" => {
+            "len" | "capacity" => {
                 // len() returns int
                 Some(builtin::INT)
             }
-            "isEmpty" => {
+            "is_empty" => {
                 // isEmpty() returns bool
                 Some(builtin::BOOL)
             }
-            "clear" | "remove" => {
-                // clear() and remove(key) return void
+            "at" => {
+                // at(key) returns V
+                Some(value_type)
+            }
+            "get" | "remove" => {
+                // get(key)/remove(key) return V?
+                Some(registry.register_optional(value_type))
+            }
+            "get_or_set" => {
+                // getOrSet(key, def) returns V (Rust entry().or_insert)
+                Some(value_type)
+            }
+            "key_at" => {
+                // keyAt(i) returns K (direct entry access)
+                Some(key_type)
+            }
+            "value_at" => {
+                // valueAt(i) returns V (direct entry access)
+                Some(value_type)
+            }
+            // takeKey(key) returns K? (the stored key transfers out —
+            // the key-only removal Set is built on).
+            "take_key" => Some(registry.register_optional(key_type)),
+            // getKey(key) -> K? (the stored key); insert(key, v) -> V?
+            // (the previous value); update(key, f) -> V? (the old value).
+            "get_key" => Some(registry.register_optional(key_type)),
+            "insert" | "update" => Some(registry.register_optional(value_type)),
+            // getOrDefault(key, f) -> V (Rust entry().or_insert_with).
+            "get_or_default" => Some(value_type),
+            "shrink" | "extend" => Some(builtin::VOID),
+            "eq" => Some(builtin::BOOL),
+            // insertIfAbsent(key, val) -> Bool (inserted?)
+            "insert_if_absent" => Some(builtin::BOOL),
+            "set" | "clear" | "retain" | "reserve" | "drain_into" => {
+                // set(key, value)/clear()/retain(f)/reserve(n)/
+                // drainInto(f) return void
                 Some(builtin::VOID)
+            }
+            "to_str" => {
+                Some(builtin::STR)
+            }
+            "clone" => {
+                // clone() returns Map<K, V>
+                Some(registry.register_map(key_type, value_type))
             }
             _ => None,
         }
@@ -250,14 +282,19 @@ impl Lower {
                     .map(|(_, t)| t.unwrap_or(builtin::ANY))
                     .collect();
                 let return_type = body.type_id.unwrap_or(builtin::ANY);
-                expr.type_id = Some(registry.register_function(param_ids, return_type));
+                expr.type_id = Some(registry.register_function(FunctionSig {
+                    params: param_ids,
+                    return_type: return_type,
+                    error_type: None,
+                    is_closure: true,
+                }));
                 Some(return_type)
             }
             _ => expr
                 .type_id
                 .and_then(|type_id| match registry.get(type_id) {
-                    Some(info) => match info.kind {
-                        TypeKind::Function { returns, .. } => Some(returns),
+                    Some(info) => match &info.kind {
+                        TypeKind::Function { sig } => Some(sig.return_type),
                         _ => None,
                     },
                     None => None,
@@ -429,12 +466,10 @@ impl Lower {
                                 param_types.get(i).and_then(|(_, opt_type)| {
                                     opt_type.and_then(|param_type| {
                                         registry.get(param_type).and_then(|info| {
-                                            if let TypeKind::Function {
-                                                params: ref expected_params,
-                                                returns,
-                                            } = &info.kind
-                                            {
-                                                Some((expected_params.clone(), Some(*returns)))
+                                            if let TypeKind::Function { sig } = &info.kind {
+                                                let expected_params = &sig.params;
+                                                let returns = sig.return_type;
+                                                Some((expected_params.clone(), Some(returns)))
                                             } else {
                                                 None
                                             }
@@ -464,7 +499,10 @@ impl Lower {
                 self.infer_closure_types_in_expr(body, fn_sigs, registry);
             }
 
-            HirExprKind::Block { stmts, expr: block_expr } => {
+            HirExprKind::Block {
+                stmts,
+                expr: block_expr,
+            } => {
                 for stmt in stmts.iter_mut() {
                     self.infer_closure_types_in_stmt(stmt, fn_sigs, registry);
                 }
@@ -482,7 +520,11 @@ impl Lower {
                 self.infer_closure_types_in_expr(operand, fn_sigs, registry);
             }
 
-            HirExprKind::If { condition, then_expr, else_expr } => {
+            HirExprKind::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
                 self.infer_closure_types_in_expr(condition, fn_sigs, registry);
                 self.infer_closure_types_in_expr(then_expr, fn_sigs, registry);
                 if let Some(e) = else_expr {
@@ -554,7 +596,10 @@ impl Lower {
                 self.infer_closure_types_in_expr(end, fn_sigs, registry);
             }
 
-            HirExprKind::UnwrapOrPanic { expr: inner, message } => {
+            HirExprKind::UnwrapOrPanic {
+                expr: inner,
+                message,
+            } => {
                 self.infer_closure_types_in_expr(inner, fn_sigs, registry);
                 self.infer_closure_types_in_expr(message, fn_sigs, registry);
             }
@@ -576,10 +621,7 @@ impl Lower {
             }
 
             // Expressions that don't contain sub-expressions
-            HirExprKind::Const(_)
-            | HirExprKind::Local { .. }
-            | HirExprKind::Global { .. }
-            | HirExprKind::RouteBlock { .. } => {}
+            HirExprKind::Const(_) | HirExprKind::Local { .. } | HirExprKind::Global { .. } => {}
 
             _ => {}
         }

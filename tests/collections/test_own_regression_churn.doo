@@ -1,0 +1,119 @@
+// R2 regression: swap-removal and reinsertion churn — every stored
+// value drops exactly once, keys AND values with custom destructors.
+//
+// The pre-fix defect family: double-drop during swap-removal and
+// reinsertion of {Int, DropStruct} maps (removed entry vs last entry,
+// the moved last entry, reinsertion over a freed slot). The
+// swap-removal moves the LAST entry bitwise into the hole — the
+// moved entry must drop exactly once (at its new slot), the removed
+// value exactly once, and a reinserted key must not resurrect the
+// dead entry's destructor.
+//
+// EXPECT output (every line, in order):
+//   S1
+//   D  0
+//   D  1
+//   D  2
+//   D  0
+//   D  0
+//   D  2
+//   D  2
+//   D  0
+//   D  1
+//   D  1
+//   D  0
+//   D  0
+//   S1 done  0
+//   S2
+//   D  0
+//   D  1
+//   D  2
+//   D  3
+//   D  4
+//   D  5
+//   D  6
+//   D  7
+//   D  8
+//   D  9
+//   D  10
+//   D  11
+//   D  12
+//   D  13
+//   D  14
+//   D  15
+//   D  16
+//   D  17
+//   D  18
+//   D  19
+//   D  0
+//   D  1
+//   D  2
+//   D  3
+//   D  4
+//   D  5
+//   D  6
+//   D  7
+//   D  8
+//   D  9
+//   D  1000
+//   D  1001
+//   D  1002
+//   D  1003
+//   D  1004
+//   D  -1
+//   len  14  r  19
+//   D  19
+//   D  1004
+//   D  18
+//   D  17
+//   D  16
+//   D  15
+//   D  14
+//   D  13
+//   D  12
+//   D  11
+//   D  10
+//   D  1000
+//   D  1001
+//   D  1002
+//   D  1003
+//   END
+
+struct Node {
+    id: Int,
+}
+
+impl Node {
+    fn eq(self, o: Node) -> Bool { return self.id == o.id; }
+    fn hash_into(self, s0: Int, s1: Int) -> Int { return self.id.hash_into(s0, s1); }
+    fn drop(mut self) -> Void { println("D ", self.id); }
+}
+
+fn main() -> Int {
+    // Shape 1: tiny churn — remove first/middle/last, reinsert.
+    print("S1");
+    let mut s: #{Node} = #{};
+    s.add(Node { id: 0 });
+    s.add(Node { id: 1 });
+    s.add(Node { id: 2 });
+    if !s.remove(Node { id: 0 }) { return 1; };  // first entry
+    if !s.remove(Node { id: 2 }) { return 1; }; // last entry (swap path)
+    s.add(Node { id: 0 });                       // reinsert into a slot
+    if !s.remove(Node { id: 1 }) { return 1; };  // remaining middle
+    if !s.remove(Node { id: 0 }) { return 1; };  // the reinserted one
+    println("S1 done ", s.len());
+
+    // Shape 2: bulk churn — every id drops exactly twice (the set()
+    // incoming temp and the removed value) except the reinserted
+    // 1000-ids (temp + teardown) and the -1 fallback (once).
+    print("S2");
+    let mut m: {Int, Node} = {};
+    for i in 0..20 { m.set(i, Node { id: i }); };
+    for i in 0..10 { m.remove(i); };
+    for i in 0..5 { m.set(i, Node { id: 1000 + i }); };
+    for i in 5..8 { m.remove(i); };
+    let r = m.remove(19);
+    println("len ", m.len(), " r ", (r ?? Node { id: -1 }).id);
+    print("END");
+    return 0;
+}

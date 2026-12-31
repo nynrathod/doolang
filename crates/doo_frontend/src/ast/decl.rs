@@ -11,8 +11,7 @@ use doo_core::Span;
 
 /// A compile-time constant declaration: `const Name = expr`
 ///
-/// - PascalCase name → public const (accessible via import)
-/// - camelCase name  → private const (module-internal)
+/// - `pub const` → public (accessible via `use`); otherwise private to the module
 /// - Value must be a compile-time literal expression (no function calls, no structs)
 /// - Can hold: primitives (Int, Float, Bool, Str), arrays of primitives, maps of primitives
 #[derive(Debug, Clone)]
@@ -24,12 +23,13 @@ pub struct ConstDecl {
 }
 
 impl ConstDecl {
+    /// A private const — visibility comes from the `pub` keyword only.
     pub fn new(name: String, value: Expr, span: Span) -> Self {
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
+        Self::with_visibility(name, value, span, false)
+    }
+
+    /// Declare with explicit visibility (`pub` was written, or not).
+    pub fn with_visibility(name: String, value: Expr, span: Span, is_public: bool) -> Self {
         Self {
             name,
             is_public,
@@ -45,8 +45,7 @@ impl ConstDecl {
 
 /// A runtime global variable declaration: `static Name: Type`
 ///
-/// - PascalCase name → public static (accessible across files)
-/// - camelCase name  → private static (module-internal)
+/// - `pub static` → public (accessible across files); otherwise private to the module
 /// - Type annotation is required (compiler needs to allocate OnceLock)
 /// - Set exactly once in main(), immutable after
 /// - Compiles to OnceLock behind the scenes for thread safety
@@ -59,12 +58,13 @@ pub struct StaticDecl {
 }
 
 impl StaticDecl {
+    /// A private static — visibility comes from the `pub` keyword only.
     pub fn new(name: String, type_expr: TypeExpr, span: Span) -> Self {
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
+        Self::with_visibility(name, type_expr, span, false)
+    }
+
+    /// Declare with explicit visibility (`pub` was written, or not).
+    pub fn with_visibility(name: String, type_expr: TypeExpr, span: Span, is_public: bool) -> Self {
         Self {
             name,
             is_public,
@@ -97,12 +97,16 @@ pub struct TypeParam {
 pub struct FunctionDecl {
     /// Function name.
     pub name: String,
-    /// Visibility (public/private based on name casing).
+    /// Visibility: `pub` was written (the only source of visibility).
     pub is_public: bool,
     /// Generic type parameters: `fn first<T>(...)` → `[TypeParam("T")]`.
     pub type_params: Vec<TypeParam>,
     /// Parameters: (name, type?)
     pub params: Vec<(String, Option<TypeExpr>)>,
+    /// Per-parameter mutability (`mut self`, `mut x: T`), parallel to
+    /// `params` (empty = all immutable). The mutability of `self`
+    /// decides whether a call may mutate the receiver binding.
+    pub param_muts: Vec<bool>,
     /// Return type.
     pub return_type: Option<TypeExpr>,
     /// Error type for Result-returning functions.
@@ -124,16 +128,13 @@ pub struct FunctionDecl {
 }
 
 impl FunctionDecl {
+    /// A private function — visibility comes from the `pub` keyword only.
     pub fn new(name: String, span: Span) -> Self {
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
         Self {
             name,
-            is_public,
+            is_public: false,
             type_params: Vec::new(),
+            param_muts: Vec::new(),
             params: Vec::new(),
             return_type: None,
             error_type: None,
@@ -166,15 +167,11 @@ pub struct StructDecl {
 }
 
 impl StructDecl {
+    /// A private struct — visibility comes from the `pub` keyword only.
     pub fn new(name: String, span: Span) -> Self {
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
         Self {
             name,
-            is_public,
+            is_public: false,
             type_params: Vec::new(),
             fields: Vec::new(),
             decorators: Vec::new(),
@@ -189,6 +186,8 @@ impl StructDecl {
 pub struct ImplDecl {
     /// Target struct name.
     pub struct_name: String,
+    /// Generic type parameters for the impl block.
+    pub type_params: Vec<TypeParam>,
     /// Methods defined in the impl block.
     pub methods: Vec<FunctionDecl>,
     /// Impl-level decorators.
@@ -201,6 +200,7 @@ impl ImplDecl {
     pub fn new(struct_name: String, span: Span) -> Self {
         Self {
             struct_name,
+            type_params: Vec::new(),
             methods: Vec::new(),
             decorators: Vec::new(),
             span,
@@ -241,15 +241,11 @@ pub struct EnumDecl {
 }
 
 impl EnumDecl {
+    /// A private enum — visibility comes from the `pub` keyword only.
     pub fn new(name: String, span: Span) -> Self {
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
         Self {
             name,
-            is_public,
+            is_public: false,
             variants: Vec::new(),
             span,
         }
@@ -349,15 +345,11 @@ pub struct InterfaceDecl {
 }
 
 impl InterfaceDecl {
+    /// A private interface — visibility comes from the `pub` keyword only.
     pub fn new(name: String, span: Span) -> Self {
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
         Self {
             name,
-            is_public,
+            is_public: false,
             methods: Vec::new(),
             span,
         }
@@ -387,38 +379,6 @@ impl InterfaceMethodDecl {
             params: Vec::new(),
             return_type: None,
             error_type: None,
-            span,
-        }
-    }
-}
-
-// ============================================================================
-// RBAC Policy
-// ============================================================================
-
-/// A policy block: `policy FooPolicy for Foo { create: public, ... }`.
-///
-/// Policies are compiled into RBAC metadata and enforced by the HTTP FFI at
-/// runtime. They are NOT function bodies — just declarative rule tables.
-#[derive(Debug, Clone)]
-pub struct PolicyDecl {
-    /// Policy name (e.g. "PostPolicy").
-    pub name: String,
-    /// The struct this policy guards (e.g. "Post").
-    pub for_struct: String,
-    /// CRUD + custom actions with their access rules (serialised as strings).
-    /// e.g. `("create", "authenticated")`, `("update", "own|Admin")`
-    pub rules: Vec<(String, String)>,
-    /// Source location.
-    pub span: Span,
-}
-
-impl PolicyDecl {
-    pub fn new(name: String, for_struct: String, span: Span) -> Self {
-        Self {
-            name,
-            for_struct,
-            rules: Vec::new(),
             span,
         }
     }

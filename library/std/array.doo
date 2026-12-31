@@ -1,0 +1,764 @@
+// One Array. Values are { data, len, cap } boxes; the compiler's
+// [T] type kind resolves its methods, indexing, construction, and
+// drop to the calls below. The compiler implements NONE of them.
+//
+// Layering (Rust's): Core declares the panic ABI, Mem the realloc
+// ABI, Ptr the raw-memory ABI, and this file plays the raw_vec +
+// vec roles — the only place with a growth policy, a ZST policy,
+// and capacity-overflow checks.
+
+pub struct Array<T> {
+    #data: Int,
+    #len: Int,
+    #cap: Int,
+}
+
+// Largest checked length/capacity. Int is a 64-bit signed word, so
+// every count and byte product must stay below it.
+pub fn max_count() -> Int {
+    return 9223372036854775807;
+}
+
+
+// Lang items (Contract 2): the desugar targets for a[i] / a[i] = v.
+// Bounds panic lives HERE, in std — never in codegen.
+@lang("index_get")
+pub fn index_get<T>(a: Array<T>, i: Int) -> T {
+    if i < 0 || i >= a.len() {
+        panic("index out of bounds: the len is " + a.len() + " but the index is " + i);
+    };
+    // A BORROWED VIEW of the element: the compiler infers `a[i]` as a
+    // read-only borrow of `a` (the index-get lang item) — the view is
+    // never dropped and the borrow checker proves `a` is not mutated
+    // or moved while it lives. Nothing is cloned; `a[i].clone()` is the
+    // explicit owned copy. Primitives copy bitwise.
+    return ptr::read(T, a.data, i);
+}
+
+@lang("index_set")
+pub fn index_set<T>(a: Array<T>, i: Int, v: T) -> Void {
+    if i < 0 || i >= a.len() {
+        panic("index out of bounds: the len is " + a.len() + " but the index is " + i);
+    };
+    // The slot's previous owner is disposed BEFORE the store: Ptr.Write
+    // clones the incoming value into the slot but never releases what
+    // it overwrites (owned kinds leaked, one element per assign).
+    ptr::drop_range(T, a.data, i, i + 1);
+    ptr::write(T, a.data, i, v);
+}
+
+impl Array<T> {
+    // ------------------------------------------------- Vec<T> parity:
+    // element-wise, ORDER-DEPENDENT Eq + Hash (Rust's Vec<T> impls).
+    // Enables Array as map key / set element when T is a key type.
+    pub fn eq(self, other: Array<T>) -> Bool {
+        if self.len != other.len {
+            return false;
+        };
+        for i in 0..self.len {
+            if !ptr::read(T, self.data, i).eq(ptr::read(T, other.data, i)) {
+                return false;
+            };
+        };
+        return true;
+    }
+
+    pub fn hash_into(self, seed0: Int, seed1: Int) -> Int {
+        // Rust's Hash for [T]: write_length_prefix(len), then each
+        // element. The chain is order-sensitive — rotate+wrap-add are
+        // non-commutative, so [a,b] and [b,a] differ — then one full
+        // SipHash-1-3 pass avalanches the state.
+        let mut acc = self.len.hash_into(seed0, seed1);
+        for i in 0..self.len {
+            let eh = ptr::read(T, self.data, i).hash_into(seed0, seed1);
+            acc = acc ^ eh;
+            acc = ptr::rotl(acc, 13);
+            acc = ptr::wrap_add(acc, 7237128888997146477);
+        };
+        return acc.hash_into(seed0, seed1);
+    }
+
+    // RawVec role: the ONE checked allocation entry point for
+    // element buffers. Panics on capacity overflow (count beyond
+    // MaxCount/sz) and on allocation failure. Never called with a
+    // zero byte product: Doo 0.5 has no zero-sized element types
+    // (structs travel as pointers, Bool is 1 byte), but the size-0
+    // guard keeps the Rust ZST policy — never allocate, never call
+    // the allocator — the day such a type arrives.
+    fn alloc_elems(self, n: Int) -> Int {
+        let sz = ptr::size_of(T);
+        if sz == 0 {
+            return 0;
+        };
+        if n < 0 {
+            panic("capacity overflow");
+        };
+        if n > max_count() / sz {
+            panic("capacity overflow");
+        };
+        let grown = mem::grow(0, 0, n, sz);
+        if grown == 0 {
+            panic("allocation failed");
+        };
+        return grown;
+    }
+
+    pub fn new() -> Array<T> {
+        return Array { data: 0, len: 0, cap: 0 };
+    }
+
+    pub fn with_capacity(n: Int) -> Array<T> {
+        if n < 0 {
+            panic("capacity overflow");
+        };
+        let mut result = Array { data: 0, len: 0, cap: 0 };
+        if n > 0 {
+            if ptr::size_of(T) == 0 {
+                result.cap = max_count();
+            } else {
+                result.data = result.alloc_elems(n);
+                result.cap = n;
+            };
+        };
+        return result;
+    }
+
+    // `[value; count]` desugars here (parser → Array.repeat). One
+    // growable array with `count` initialized elements and capacity
+    // for all of them — no reallocation on construction.
+    //
+    // The element type must be Copy: repeating a non-Copy value would
+    // duplicate ownership `count` times, and Doo never infers Clone.
+    // The type checker rejects non-Copy repeats at the call site.
+    pub fn repeat(val: T, n: Int) -> Array<T> {
+        if n < 0 {
+            panic("repeat count is negative: " + n);
+        };
+        let mut result = Array::with_capacity(n);
+        for _ in 0..n {
+            ptr::write(T, result.data, result.len, val);
+            result.len = result.len + 1;
+        };
+        return result;
+    }
+
+    pub fn len(self) -> Int { return self.len; }
+    pub fn is_empty(self) -> Bool { return self.len == 0; }
+    pub fn capacity(self) -> Int { return self.cap; }
+
+    // first/last/get/find return a BORROWED VIEW of the element
+    // (`@borrow`): Some(...) holds the element itself, not a clone.
+    // Bind the result and read it; `??` may fall back to a binding or a
+    // Copy value; `.clone()` for an owned copy.
+    @borrow
+    pub fn first(self) -> T? {
+        if self.len == 0 { return None; };
+        return Some(ptr::read(T, self.data, 0));
+    }
+
+    @borrow
+    pub fn last(self) -> T? {
+        if self.len == 0 { return None; };
+        return Some(ptr::read(T, self.data, self.len - 1));
+    }
+
+    @borrow
+    pub fn get(self, index: Int) -> T? {
+        if index < 0 || index >= self.len { return None; };
+        return Some(ptr::read(T, self.data, index));
+    }
+
+    pub fn contains(self, val: T) -> Bool {
+        for i in 0..self.len {
+            if ptr::read(T, self.data, i) == val { return true; };
+        };
+        return false;
+    }
+
+    pub fn index_of(self, val: T) -> Int? {
+        for i in 0..self.len {
+            if ptr::read(T, self.data, i) == val { return Some(i); };
+        };
+        return None;
+    }
+
+    pub fn count(self, val: T) -> Int {
+        let mut result = 0;
+        for i in 0..self.len {
+            if ptr::read(T, self.data, i) == val {
+                result = result + 1;
+            };
+        };
+        return result;
+    }
+
+    // Ensure capacity for at least `additional` more elements with
+    // amortized doubling: max(cap * 2, needed), min 8/4/1 by element
+    // size — the same growth policy as Rust's RawVec.
+    pub fn reserve(mut self, additional: Int) -> Void {
+        if additional < 0 || self.len > max_count() - additional {
+            panic("capacity overflow");
+        };
+        let need = self.len + additional;
+        if need <= self.cap { return; };
+        if ptr::size_of(T) == 0 {
+            self.cap = max_count();
+            return;
+        };
+        // The doubling is overflow-checked BEFORE it happens: Doo's
+        // `*` is nsw (overflow is UB), so a `cap * 2` could not be
+        // diagnosed after the fact.
+        let mut new_cap = need;
+        if self.cap <= max_count() / 2 {
+            if self.cap * 2 > new_cap {
+                new_cap = self.cap * 2;
+            };
+        };
+        if new_cap > max_count() / ptr::size_of(T) {
+            panic("capacity overflow");
+        };
+        if self.cap == 0 {
+            let sz = ptr::size_of(T);
+            if sz == 1 {
+                if new_cap < 8 { new_cap = 8; };
+            } else {
+                if sz <= 1024 {
+                    if new_cap < 4 { new_cap = 4; };
+                } else {
+                    if new_cap < 1 { new_cap = 1; };
+                };
+            };
+        };
+        if new_cap < self.cap {
+            panic("capacity overflow");
+        };
+        let grown = mem::grow(self.data, self.cap, new_cap, ptr::size_of(T));
+        if grown == 0 {
+            panic("allocation failed");
+        };
+        self.data = grown;
+        self.cap = new_cap;
+    }
+
+    pub fn push(mut self, val: T) -> Void {
+        if self.len == self.cap {
+            self.reserve(1);
+        };
+        ptr::write(T, self.data, self.len, val);
+        self.len = self.len + 1;
+    }
+
+    pub fn pop(mut self) -> T? {
+        if self.len == 0 { return None; };
+        self.len = self.len - 1;
+        return Some(ptr::take(T, self.data, self.len));
+    }
+
+    pub fn insert(mut self, index: Int, val: T) -> Void {
+        if index < 0 || index > self.len {
+            panic("insert index out of bounds: the len is " + self.len + " but the index is " + index);
+        };
+        if self.len == self.cap { self.reserve(1); };
+        ptr::shift(T, self.data, index, index + 1, self.len - index);
+        ptr::write(T, self.data, index, val);
+        self.len = self.len + 1;
+    }
+
+    pub fn remove_at(mut self, index: Int) -> T {
+        if index < 0 || index >= self.len {
+            panic("remove index out of bounds: the len is " + self.len + " but the index is " + index);
+        };
+        let val = ptr::take(T, self.data, index);
+        ptr::shift(T, self.data, index + 1, index, self.len - index - 1);
+        self.len = self.len - 1;
+        return val;
+    }
+
+    // O(1) remove: move the last element into `index`. Returns the
+    // removed element.
+    pub fn swap_remove(mut self, index: Int) -> T {
+        if index < 0 || index >= self.len {
+            panic("swap_remove index out of bounds: the len is " + self.len + " but the index is " + index);
+        };
+        let last = self.len - 1;
+        // Take the removed element's bytes out (the slot dies with the
+        // length below), then MOVE the last element into the hole
+        // bitwise. A cloning store here left the last slot's original
+        // owner alive beyond `len` — leaked, one per call.
+        let val = ptr::take(T, self.data, index);
+        if index != last {
+            ptr::transfer(T, self.data + last * ptr::size_of(T), self.data + index * ptr::size_of(T), 1);
+        };
+        self.len = last;
+        return val;
+    }
+
+    pub fn set(mut self, index: Int, val: T) -> Void {
+        if index < 0 || index >= self.len {
+            panic("index out of bounds: the len is " + self.len + " but the index is " + index);
+        };
+        // Dispose the replaced owner before the store (Ptr.Write never
+        // releases what it overwrites).
+        ptr::drop_range(T, self.data, index, index + 1);
+        ptr::write(T, self.data, index, val);
+    }
+
+    pub fn swap(mut self, i: Int, j: Int) -> Void {
+        if i < 0 || i >= self.len || j < 0 || j >= self.len {
+            panic("swap index out of bounds: the len is " + self.len + " but the indexes are " + i + " and " + j);
+        };
+        ptr::swap(T, self.data, i, j);
+    }
+
+    pub fn reverse(mut self) -> Void {
+        let half = self.len / 2;
+        for i in 0..half {
+            self.swap(i, self.len - 1 - i);
+        };
+    }
+
+    pub fn fill(mut self, val: T) -> Void {
+        // The old elements are disposed exactly once before their slots
+        // are overwritten (each slot stores a fresh owned clone).
+        ptr::drop_range(T, self.data, 0, self.len);
+        for i in 0..self.len {
+            ptr::write(T, self.data, i, val);
+        };
+    }
+
+    // Stable O(n log n) merge sort, the sort_with counterpart. The
+    // scratch buffer holds bitwise element moves only — every element
+    // is written back before returning, so ownership never duplicates.
+    pub fn sort_with(mut self, f: (T, T) -> Bool) -> Void {
+        let n = self.len;
+        if n < 2 { return; };
+        let buf = self.alloc_elems(n);
+        if buf == 0 {
+            panic("allocation failed");
+        };
+        self.merge_sort_range(f, 0, n, buf);
+        mem::free(buf);
+    }
+
+    // Default sort by the element type's own < ordering.
+    pub fn sort(mut self) -> Void {
+        self.sort_with((a: T, b: T) -> Bool => a < b);
+    }
+
+    fn merge_sort_range(mut self, f: (T, T) -> Bool, lo: Int, hi: Int, buf: Int) -> Void {
+        if hi - lo < 2 { return; };
+        let mid = lo + (hi - lo) / 2;
+        self.merge_sort_range(f, lo, mid, buf);
+        self.merge_sort_range(f, mid, hi, buf);
+        let sz = ptr::size_of(T);
+        ptr::transfer(T, self.data + lo * sz, buf, hi - lo);
+        let left_len = mid - lo;
+        let total = hi - lo;
+        let mut i = 0;
+        let mut j = left_len;
+        let mut k = lo;
+        // Stable merge: on equal keys keep the left run's element, so
+        // the relative order of equal elements survives (take right
+        // only when it is strictly less than the left candidate).
+        for _ in 0..total {
+            if i >= left_len {
+                break;
+            };
+            if j >= total {
+                break;
+            };
+            // Merge writes are bitwise moves from the scratch buffer:
+            // every element was transferred OUT of the array into `buf`
+            // above, so each write puts its single owner back. A cloning
+            // store leaked the scratch copy of every owned element.
+            if !f(ptr::read(T, buf, j), ptr::read(T, buf, i)) {
+                ptr::transfer(T, buf + i * sz, self.data + k * sz, 1);
+                i = i + 1;
+            } else {
+                ptr::transfer(T, buf + j * sz, self.data + k * sz, 1);
+                j = j + 1;
+            };
+            k = k + 1;
+        };
+        for _ in i..left_len {
+            ptr::transfer(T, buf + i * sz, self.data + k * sz, 1);
+            i = i + 1;
+            k = k + 1;
+        };
+        for _ in j..total {
+            ptr::transfer(T, buf + j * sz, self.data + k * sz, 1);
+            j = j + 1;
+            k = k + 1;
+        };
+    }
+
+    // Binary search over a sort-by-< array. Returns the index of an
+    // element equal to `val`, or None. (Rust also reports the
+    // insertion point on Err; Doo has no Result yet.)
+    pub fn binary_search(self, val: T) -> Int? {
+        return self.binary_search_range(val, 0, self.len);
+    }
+
+    // Recursive half-open [lo, hi) helper: log2(depth) recursion,
+    // at most 63 frames.
+    pub fn binary_search_range(self, val: T, lo: Int, hi: Int) -> Int? {
+        if lo >= hi { return None; };
+        let mid = lo + (hi - lo) / 2;
+        let cur = ptr::read(T, self.data, mid);
+        if cur == val { return Some(mid); };
+        if cur < val {
+            return self.binary_search_range(val, mid + 1, hi);
+        };
+        return self.binary_search_range(val, lo, mid);
+    }
+
+    // Remove all but the first of consecutive equal elements.
+    // Removed elements are dropped exactly once.
+    pub fn dedup(mut self) -> Void {
+        if self.len < 2 { return; };
+        let mut write = 1;
+        for read in 1..self.len {
+            if ptr::read(T, self.data, read) == ptr::read(T, self.data, write - 1) {
+                ptr::drop_range(T, self.data, read, read + 1);
+            } else {
+                if write != read {
+                    // Bitwise move (the slot at `write` holds an
+                    // already-disposed duplicate): the kept element's
+                    // single owner relocates, nothing is cloned.
+                    let sz = ptr::size_of(T);
+                    ptr::transfer(T, self.data + read * sz, self.data + write * sz, 1);
+                };
+                write = write + 1;
+            };
+        };
+        self.len = write;
+    }
+
+    // In-place filter: keep the elements for which f returns true.
+    // Each removed element is dropped exactly once; kept elements
+    // move down bitwise.
+    pub fn retain(mut self, f: (T) -> Bool) -> Void {
+        let n = self.len;
+        let mut keep = 0;
+        for idx in 0..n {
+            if f(ptr::read(T, self.data, idx)) {
+                if keep != idx {
+                    // Bitwise move into the slot of a disposed element.
+                    let sz = ptr::size_of(T);
+                    ptr::transfer(T, self.data + idx * sz, self.data + keep * sz, 1);
+                };
+                keep = keep + 1;
+            } else {
+                ptr::drop_range(T, self.data, idx, idx + 1);
+            };
+        };
+        self.len = keep;
+    }
+
+    pub fn clear(mut self) -> Void {
+        ptr::drop_range(T, self.data, 0, self.len);
+        self.len = 0;
+    }
+
+    pub fn truncate(mut self, n: Int) -> Void {
+        if n < 0 {
+            panic("truncate length is negative: " + n);
+        };
+        if n < self.len {
+            ptr::drop_range(T, self.data, n, self.len);
+            self.len = n;
+        };
+    }
+
+    // Grow to n elements, producing new ones with f.
+    pub fn resize_with(mut self, n: Int, f: () -> T) -> Void {
+        if n < 0 {
+            panic("resize length is negative: " + n);
+        };
+        if n < self.len {
+            self.truncate(n);
+            return;
+        };
+        if n > self.cap {
+            self.reserve(n - self.len);
+        };
+        for _ in self.len..n {
+            self.push(f());
+        };
+    }
+
+    // Release unused capacity.
+    pub fn shrink(mut self) -> Void {
+        if self.len == self.cap { return; };
+        if self.len == 0 {
+            if self.data != 0 { mem::free(self.data); };
+            self.data = 0;
+            self.cap = 0;
+            return;
+        };
+        let grown = mem::grow(self.data, self.cap, self.len, ptr::size_of(T));
+        if grown == 0 {
+            panic("allocation failed");
+        };
+        self.data = grown;
+        self.cap = self.len;
+    }
+
+    pub fn clone(self) -> Array<T> {
+        let mut result = Array { data: 0, len: 0, cap: 0 };
+        if self.len > 0 {
+            result.data = result.alloc_elems(self.len);
+            result.cap = self.len;
+            ptr::clone_range(T, self.data, result.data, self.len);
+            result.len = self.len;
+        };
+        return result;
+    }
+
+    // Owned copy of [start, end). start below 0 clamps to 0; end
+    // above len clamps to len; start > end panics — the Rust
+    // slice-range rules.
+    pub fn slice(self, start: Int, end: Int) -> Array<T> {
+        let s: Int = if start < 0 { 0 } else { start };
+        let e: Int = if end > self.len { self.len } else { end };
+        if s > e {
+            panic("slice index starts at " + s + " but ends at " + e);
+        };
+        let mut result = Array { data: 0, len: 0, cap: 0 };
+        if s < e {
+            let count = e - s;
+            let sz = ptr::size_of(T);
+            result.data = result.alloc_elems(count);
+            result.cap = count;
+            ptr::clone_range(T, self.data + s * sz, result.data, count);
+            result.len = count;
+        };
+        return result;
+    }
+
+    // Concatenation (Rust's `[T]::concat` / `Vec::extend` result): a
+    // NEW array holding this array's elements followed by `other`'s.
+    // This array is unchanged; `other` is consumed (its elements move
+    // into the result, its length becomes 0).
+    //
+    // The earlier version extended self in place and returned `self`
+    // — under Doo's borrowed-receiver ABI that returned value ALIASED
+    // the caller's array (two owners of one buffer; `let z =
+    // x.concat(y)` crashed on the second drop). Use `extend` for the
+    // in-place form.
+    pub fn concat(self, other: Array<T>) -> Array<T> {
+        let mut result = self.clone();
+        result.extend(other);
+        return result;
+    }
+
+    // Append all of `other`, moving its elements bitwise. `other`
+    // keeps its buffer (released by its own drop) and transfers
+    // element ownership out (its length becomes 0). Aliasing self
+    // with other is rejected — the bitwise move would overlap.
+    pub fn extend(mut self, other: Array<T>) -> Void {
+        if other.len > 0 && self.data == other.data {
+            panic("cannot extend an array with itself");
+        };
+        if other.len > max_count() - self.len {
+            panic("capacity overflow");
+        };
+        let need = self.len + other.len;
+        if need > self.cap {
+            self.reserve(need - self.len);
+        };
+        let sz = ptr::size_of(T);
+        ptr::transfer(T, other.data, self.data + self.len * sz, other.len);
+        self.len = need;
+        other.len = 0;
+    }
+
+    // Rust Vec::append — move every element of `other` to the end.
+    pub fn append(mut self, other: Array<T>) -> Void {
+        self.extend(other);
+    }
+
+    // Remove [start, end) and return the removed elements as a new
+    // array; the tail moves down bitwise and keeps its capacity.
+    pub fn drain(mut self, start: Int, end: Int) -> Array<T> {
+        if start < 0 || end > self.len || start > end {
+            panic("drain range out of bounds: the len is " + self.len + " but the range is " + start + ".." + end);
+        };
+        let count = end - start;
+        let mut result = Array { data: 0, len: 0, cap: 0 };
+        if count > 0 {
+            let sz = ptr::size_of(T);
+            result.data = result.alloc_elems(count);
+            result.cap = count;
+            ptr::transfer(T, self.data + start * sz, result.data, count);
+            result.len = count;
+            ptr::shift(T, self.data, end, start, self.len - end);
+        };
+        self.len = self.len - count;
+        return result;
+    }
+
+    // Split at `at`: self keeps [0, at), the returned array owns
+    // [at, len).
+    pub fn split_off(mut self, at: Int) -> Array<T> {
+        if at < 0 || at > self.len {
+            panic("split_off index out of bounds: the len is " + self.len + " but the index is " + at);
+        };
+        let count = self.len - at;
+        let mut result = Array { data: 0, len: 0, cap: 0 };
+        if count > 0 {
+            let sz = ptr::size_of(T);
+            result.data = result.alloc_elems(count);
+            result.cap = count;
+            ptr::transfer(T, self.data + at * sz, result.data, count);
+            result.len = count;
+        };
+        self.len = at;
+        return result;
+    }
+
+    // Replace [start, end) with `other`'s elements and return the
+    // removed elements. `other` is emptied.
+    pub fn splice(mut self, start: Int, end: Int, other: Array<T>) -> Array<T> {
+        if start < 0 || end > self.len || start > end {
+            panic("splice range out of bounds: the len is " + self.len + " but the range is " + start + ".." + end);
+        };
+        if other.len > 0 && self.data == other.data {
+            panic("cannot splice an array with itself");
+        };
+        let removed = self.drain(start, end);
+        let count = other.len;
+        if count > 0 {
+            if count > max_count() - self.len {
+                panic("capacity overflow");
+            };
+            let need = self.len + count;
+            if need > self.cap {
+                self.reserve(need - self.len);
+            };
+            let sz = ptr::size_of(T);
+            ptr::shift(T, self.data, start, start + count, self.len - start);
+            ptr::transfer(T, other.data, self.data + start * sz, count);
+            self.len = need;
+            other.len = 0;
+        };
+        return removed;
+    }
+
+    pub fn for_each(self, f: (T) -> Void) -> Void {
+        for i in 0..self.len {
+            f(ptr::read(T, self.data, i));
+        };
+    }
+
+    // Consuming map with exact preallocation — the one allocation
+    // iter().map().collect() performs. The callback BORROWS each
+    // element (it may not retain it); every source element is dropped
+    // once after the pass, and each result slot owns the value the
+    // callback produced. The result's Array<U>
+    // annotation is load-bearing: the monomorphizer specializes the
+    // generic-struct literal from the declared type (U), not the
+    // ambient receiver param (T).
+    // Consumes the source (its elements move into the result and its
+    // length becomes 0): the compiler rejects any later use of the
+    // binding (`@consume`). Chain on a temporary, or `.clone()` first
+    // to keep the source.
+    @consume
+    pub fn map<U>(self, f: (T) -> U) -> Array<U> {
+        let n = self.len;
+        let mut result: Array<U> = Array { data: 0, len: 0, cap: 0 };
+        if n > 0 {
+            result.data = result.alloc_elems(n);
+            result.cap = n;
+        };
+        for i in 0..n {
+            result.push(f(ptr::read(T, self.data, i)));
+        };
+        ptr::drop_range(T, self.data, 0, n);
+        self.len = 0;
+        return result;
+    }
+
+    // Consuming filter with exact preallocation. Failing elements
+    // are dropped exactly once; kept elements transfer ownership
+    // bitwise into the result.
+    // Consumes the source like `map` (`@consume`).
+    @consume
+    pub fn filter(self, f: (T) -> Bool) -> Array<T> {
+        let n = self.len;
+        let mut result = Array { data: 0, len: 0, cap: 0 };
+        if n > 0 {
+            result.data = result.alloc_elems(n);
+            result.cap = n;
+        };
+        for idx in 0..n {
+            if f(ptr::read(T, self.data, idx)) {
+                // Ownership transfers bitwise into the result; the
+                // source slot dies with `len = 0` below (push would
+                // clone it and orphan the source original).
+                let sz = ptr::size_of(T);
+                ptr::transfer(T, self.data + idx * sz, result.data + result.len * sz, 1);
+                result.len = result.len + 1;
+            } else {
+                ptr::drop_range(T, self.data, idx, idx + 1);
+            };
+        };
+        self.len = 0;
+        return result;
+    }
+
+    pub fn reduce<U>(self, f: (U, T) -> U, init: U) -> U {
+        let mut acc = init;
+        for i in 0..self.len {
+            acc = f(acc, ptr::read(T, self.data, i));
+        };
+        return acc;
+    }
+
+    @borrow
+    pub fn find(self, f: (T) -> Bool) -> T? {
+        for i in 0..self.len {
+            if f(ptr::read(T, self.data, i)) {
+                return Some(ptr::read(T, self.data, i));
+            };
+        };
+        return None;
+    }
+
+    pub fn every(self, f: (T) -> Bool) -> Bool {
+        for i in 0..self.len {
+            if !f(ptr::read(T, self.data, i)) { return false; };
+        };
+        return true;
+    }
+
+    pub fn some(self, f: (T) -> Bool) -> Bool {
+        for i in 0..self.len {
+            if f(ptr::read(T, self.data, i)) { return true; };
+        };
+        return false;
+    }
+
+    pub fn join(self, sep: Str) -> Str {
+        let mut result = "";
+        for i in 0..self.len {
+            if i > 0 {
+                result = result + sep;
+            };
+            result = result + ptr::read(T, self.data, i);
+        };
+        return result;
+    }
+
+    // Drop glue entry: every initialized element is dropped exactly
+    // once, then the buffer is released.
+    pub fn drop(mut self) -> Void {
+        ptr::drop_range(T, self.data, 0, self.len);
+        if self.data != 0 {
+            mem::free(self.data);
+        };
+        self.data = 0;
+        self.len = 0;
+        self.cap = 0;
+    }
+}

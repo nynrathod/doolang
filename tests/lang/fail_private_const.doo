@@ -1,0 +1,7 @@
+// vis_private_const.doo — a const without `pub` is module-private.
+// REJECT: PRIVATE IMPORT
+use helpers::PRIVATE_OFFSET
+
+fn main() -> Int {
+    return 0;
+}

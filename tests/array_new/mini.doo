@@ -1,0 +1,6 @@
+fn main() -> Int {
+    let a = [10, 20, 30];
+    let v = a.get(1) ?? -1;
+    println(v);
+    return 0;
+}

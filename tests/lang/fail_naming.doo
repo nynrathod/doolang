@@ -1,0 +1,15 @@
+// fail_naming.doo — the naming policy (doo check --naming): functions,
+// methods, variables and parameters are snake_case; consts and statics
+// SCREAMING_SNAKE_CASE; types PascalCase.
+// REJECT: NAMING CONVENTION (4 errors: myFunc, myArg, myVar, Pi)
+fn myFunc(myArg: Int) -> Int {
+    let myVar = myArg;
+    return myVar;
+}
+
+const Pi = 3;
+
+fn main() -> Int {
+    print(myFunc(Pi));
+    return 0;
+}

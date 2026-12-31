@@ -1,0 +1,37 @@
+// Mem — allocation intrinsics over the Tier A realloc/free ABI.
+//
+// ABI contract (the compiler's Mem.Grow/Mem.Free codegen and the
+// Tier A runtime implement this; std is the only client):
+//
+//   Grow(addr, oldCount, newCount, elemSize) -> Int
+//     * The returned address is a block of newCount * elemSize
+//       bytes. When addr != 0 the block is realloc(addr) — contents
+//       preserved up to the old byte count — else it is malloc.
+//     * Alignment: the C malloc/realloc guarantee (16 bytes on
+//       x86-64 glibc). Doo 0.5 has no over-aligned types, so this
+//       covers every element type (max natural alignment is 8).
+//     * Failure: the runtime returns 0 on OOM; callers in std turn
+//       that into a Panic("allocation failed"). There is no
+//       abort-on-OOM hook yet (Rust's handle_alloc_error) — the
+//       panic path is the contract.
+//     * Byte-count overflow: callers MUST check the product
+//       (count * elemSize against MaxCount) BEFORE calling — Grow
+//       does not re-check. Array.allocElems is the single checked
+//       entry point.
+//     * Zero-sized products: std never calls Grow with
+//       newCount * elemSize == 0. Doo 0.5 has no zero-sized element
+//       types (structs travel as pointers, Bool is 1 byte); the
+//       RawVec-role guard keeps the Rust ZST policy — never
+//       allocate — if one ever arrives.
+//     * oldCount is advisory (the runtime does not read it; it
+//       exists for future in-place growth strategies like
+//       reallocarray).
+//
+//   Free(addr)
+//     * free(addr); Free(0) is a no-op, matching C free(NULL).
+
+@intrinsic
+pub fn grow(addr: Int, old_count: Int, new_count: Int, elem_size: Int) -> Int
+
+@intrinsic
+pub fn free(addr: Int) -> Void

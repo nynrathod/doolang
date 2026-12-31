@@ -1,0 +1,10 @@
+fn main() -> Int {
+    let a = [5, 6, 7];
+    println(a.get(1) ?? -1);
+    println(a.get(3) ?? -1);
+    println(a.first() ?? -1);
+    println(a.last() ?? -1);
+    let e: [Int] = [];
+    println(e.first() ?? -1);
+    return 0;
+}

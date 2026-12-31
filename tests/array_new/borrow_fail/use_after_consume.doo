@@ -1,0 +1,8 @@
+// COMPILE-FAIL: `map`/`filter` consume their source (`@consume`); the
+// consumed binding must not be used afterwards (use-after-move).
+fn main() -> Int {
+    let a = [1, 2, 3];
+    let doubled = a.map((v: Int) -> Int => v * 2);
+    println(a.len(), doubled.len());
+    return 0;
+}

@@ -32,7 +32,7 @@ struct Git {}
 
 // Error type for git operations
 struct GitError {
-    Message: Str,
+    message: Str,
 }
 
 // ============================================================================
@@ -42,16 +42,16 @@ struct GitError {
 // Initialize a new git repository at the given path.
 // Creates directories as needed.
 @extern("doo_git", "doo_git_init")
-fn Git.init(path: Str) -> Void ! GitError {}
+fn Git::init(path: Str) -> Void ! GitError
 
 // Initialize a bare git repository at the given path.
 // Bare repos have no working directory — used as remotes for push/pull.
 @extern("doo_git", "doo_git_init_bare")
-fn Git.initBare(path: Str) -> Void ! GitError {}
+fn Git::init_bare(path: Str) -> Void ! GitError
 
 // Clone a remote repository from url into path.
 @extern("doo_git", "doo_git_clone")
-fn Git.clone(url: Str, path: Str) -> Void ! GitError {}
+fn Git::clone(url: Str, path: Str) -> Void ! GitError
 
 // ============================================================================
 // Commit Operations
@@ -60,7 +60,7 @@ fn Git.clone(url: Str, path: Str) -> Void ! GitError {}
 // Stage all changes (git add -A), commit with message and author, return short hash.
 // This is the primary high-level function: one call = add + commit + hash.
 @extern("doo_git", "doo_git_commit_all")
-fn Git.commitAll(path: Str, message: Str, authorName: Str, authorEmail: Str) -> Str ! GitError {}
+fn Git::commit_all(path: Str, message: Str, author_name: Str, author_email: Str) -> Str ! GitError
 
 // ============================================================================
 // Remote Operations
@@ -68,29 +68,29 @@ fn Git.commitAll(path: Str, message: Str, authorName: Str, authorEmail: Str) -> 
 
 // Push current branch to the specified remote and branch.
 @extern("doo_git", "doo_git_push")
-fn Git.push(path: Str, remote: Str, branch: Str) -> Void ! GitError {}
+fn Git::push(path: Str, remote: Str, branch: Str) -> Void ! GitError
 
 // Force push current branch (overwrites remote history).
 // Needed when local and remote histories diverge.
 @extern("doo_git", "doo_git_force_push")
-fn Git.forcePush(path: Str, remote: Str, branch: Str) -> Void ! GitError {}
+fn Git::force_push(path: Str, remote: Str, branch: Str) -> Void ! GitError
 
 // Push current branch with token-based authentication (for HTTPS remotes).
 // For GitHub: username = "x-access-token", token = OAuth/PAT token.
 @extern("doo_git", "doo_git_push_with_token")
-fn Git.pushWithToken(path: Str, remote: Str, branch: Str, username: Str, token: Str) -> Void ! GitError {}
+fn Git::push_with_token(path: Str, remote: Str, branch: Str, username: Str, token: Str) -> Void ! GitError
 
 // Fetch from origin and fast-forward merge (like git pull --ff-only).
 @extern("doo_git", "doo_git_pull")
-fn Git.pull(path: Str) -> Void ! GitError {}
+fn Git::pull(path: Str) -> Void ! GitError
 
 // Check if any remote is configured.
 @extern("doo_git", "doo_git_has_remote")
-fn Git.hasRemote(path: Str) -> Bool {}
+fn Git::has_remote(path: Str) -> Bool
 
 // Add a named remote to the repository (or update URL if it already exists).
 @extern("doo_git", "doo_git_add_remote")
-fn Git.addRemote(path: Str, name: Str, url: Str) -> Void ! GitError {}
+fn Git::add_remote(path: Str, name: Str, url: Str) -> Void ! GitError
 
 // ============================================================================
 // Status Operations
@@ -98,15 +98,15 @@ fn Git.addRemote(path: Str, name: Str, url: Str) -> Void ! GitError {}
 
 // Check if the working directory has uncommitted changes.
 @extern("doo_git", "doo_git_is_dirty")
-fn Git.isDirty(path: Str) -> Bool {}
+fn Git::is_dirty(path: Str) -> Bool
 
 // Get the short (7 char) HEAD commit hash.
 @extern("doo_git", "doo_git_head_short")
-fn Git.headShort(path: Str) -> Str ! GitError {}
+fn Git::head_short(path: Str) -> Str ! GitError
 
 // Get the current branch name (e.g. "main" or "master").
 @extern("doo_git", "doo_git_current_branch")
-fn Git.currentBranch(path: Str) -> Str ! GitError {}
+fn Git::current_branch(path: Str) -> Str ! GitError
 
 // ============================================================================
 // Stash Operations
@@ -114,11 +114,11 @@ fn Git.currentBranch(path: Str) -> Str ! GitError {}
 
 // Stash all uncommitted changes (including untracked files).
 @extern("doo_git", "doo_git_stash")
-fn Git.stash(path: Str) -> Void ! GitError {}
+fn Git::stash(path: Str) -> Void ! GitError
 
 // Pop the most recent stash, restoring changes.
 @extern("doo_git", "doo_git_stash_pop")
-fn Git.stashPop(path: Str) -> Void ! GitError {}
+fn Git::stash_pop(path: Str) -> Void ! GitError
 
 // ============================================================================
 // Background Operations (non-blocking)
@@ -129,4 +129,4 @@ fn Git.stashPop(path: Str) -> Void ! GitError {}
 // The actual git commit + push runs asynchronously — caller doesn't wait.
 // Push only happens if pushRemote is non-empty. No race condition.
 @extern("doo_git", "doo_git_commit_all_bg")
-fn Git.commitAllAsync(path: Str, message: Str, authorName: Str, authorEmail: Str, pushRemote: Str, pushBranch: Str) -> Str ! GitError {}
+fn Git::commit_all_async(path: Str, message: Str, author_name: Str, author_email: Str, push_remote: Str, push_branch: Str) -> Str ! GitError

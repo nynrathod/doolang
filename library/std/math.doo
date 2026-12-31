@@ -1,0 +1,32 @@
+@extern("c", "sqrt")
+pub fn sqrt(val: Float) -> Float;
+
+@extern("c", "floor")
+pub fn floor(val: Float) -> Float;
+
+@extern("c", "ceil")
+pub fn ceil(val: Float) -> Float;
+
+@extern("c", "round")
+pub fn round(val: Float) -> Float;
+
+@extern("c", "fabs")
+pub fn abs(val: Float) -> Float;
+
+@extern("c", "pow")
+pub fn pow(base: Float, exp: Float) -> Float;
+
+@extern("c", "sin")
+pub fn sin(val: Float) -> Float;
+
+@extern("c", "cos")
+pub fn cos(val: Float) -> Float;
+
+@extern("c", "tan")
+pub fn tan(val: Float) -> Float;
+
+@extern("c", "log")
+pub fn log(val: Float) -> Float;
+
+pub const PI = 3.14159265358979323846;
+pub const E = 2.71828182845904523536;

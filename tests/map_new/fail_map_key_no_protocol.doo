@@ -1,0 +1,15 @@
+// Eq+Hash bound: a struct key type without hashInto/eq is rejected
+// at COMPILE time — Doo's form of Rust's `K: Eq + Hash` requirement.
+// (Old behavior: runtime panic on first hash. The protocol made this
+// a proper compile-time rejection with an actionable message.)
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn main() -> Int {
+    let mut m: {Point, Int} = {};
+    m.set(Point { x: 1, y: 2 }, 9);
+    return 0;
+}

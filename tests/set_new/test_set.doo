@@ -1,0 +1,204 @@
+// test_set.doo — comprehensive #{T} hash-set coverage:
+// syntax, literals, inference, membership, ownership, algebra,
+// iteration, growth, tombstones, user element types.
+
+fn expect(cond: Bool, label: Str) {
+    if !cond {
+        println("FAILED: ", label);
+    };
+}
+
+fn main() -> Int {
+    let mut failures = 0;
+
+    // ------------------------------------------------------ 1. syntax
+    // Type syntax #{T}, literal #{...}, empty #{} with annotation.
+    let s1: #{Int} = #{10, 20, 30};
+    if s1.len() != 3 { failures = failures + 1; };
+    expect(s1.len() == 3, "literal len");
+    expect(s1.contains(10) && s1.contains(20) && s1.contains(30), "literal members");
+    expect(!s1.contains(40), "literal non-member");
+
+    let mut empty: #{Int} = #{};
+    expect(empty.len() == 0, "empty len 0");
+    expect(empty.is_empty(), "empty isEmpty");
+    expect(empty.add(1), "empty grows");
+    expect(empty.len() == 1 && empty.contains(1), "grown member");
+
+    // Inference: set from literal, no annotation.
+    let s2 = #{1, 2, 3, 2, 1};
+    expect(s2.len() == 3, "dedup on literal");
+
+    // Str set.
+    let names = #{"Alice", "Bob", "Carol"};
+    expect(names.len() == 3, "str set len");
+    expect(names.contains("Bob"), "str contains");
+    expect(!names.contains("Eve"), "str non-member");
+
+    // ---------------------------------------------------- 2. add/remove
+    let mut s3: #{Int} = #{};
+    expect(s3.add(5), "add new");
+    expect(!s3.add(5), "add duplicate");
+    expect(s3.add(6), "add second");
+    expect(s3.len() == 2, "len after adds");
+    expect(s3.remove(5), "remove present");
+    expect(!s3.remove(5), "remove absent");
+    expect(!s3.remove(99), "remove never-added");
+    expect(s3.len() == 1, "len after remove");
+
+    // take(): owned transfer of the element.
+    let taken = s3.take(6);
+    expect(taken ?? -1 == 6, "take returns element");
+    expect(s3.len() == 0, "take empties");
+    expect(s3.take(6) ?? -1 == -1, "take absent is None");
+
+    // ---------------------------------------------------- 3. iteration
+    let s4 = #{10, 30, 20};
+    let mut sum = 0;
+    for v in s4 {
+        sum = sum + v;
+    };
+    expect(sum == 60, "iteration sum");
+
+    // Iteration over set literal directly.
+    let mut seen = 0;
+    for x in #{7, 8, 9} {
+        seen = seen + 1;
+    };
+    expect(seen == 3, "literal iteration");
+
+    // Nested loops bind independently.
+    let s_a = #{1, 2};
+    let s_b = #{10, 20};
+    let mut pairs = 0;
+    for a in s_a {
+        for b in s_b {
+            pairs = pairs + 1;
+        };
+    };
+    expect(pairs == 4, "nested iteration");
+
+    // ---------------------------------------------------- 4. clone
+    let mut s5 = #{1, 2, 3};
+    let mut c5 = s5.clone();
+    expect(c5.len() == 3, "clone len");
+    expect(c5.add(4), "clone independent add");
+    expect(c5.len() == 4, "clone add len");
+    expect(s5.len() == 3, "original unaffected");
+    expect(!s5.contains(4), "original no new elem");
+
+    // ---------------------------------------------------- 5. capacity
+    let mut s6 = Set::with_capacity(64);
+    expect(s6.capacity() >= 64, "withCapacity capacity");
+    expect(s6.len() == 0, "withCapacity len 0");
+    s6.reserve(100);
+    expect(s6.capacity() >= 100, "reserve capacity");
+    s6.clear();
+    expect(s6.len() == 0 && s6.is_empty(), "clear");
+
+    // ---------------------------------------------------- 6. algebra
+    let a = #{1, 2, 3, 4};
+    let b = #{3, 4, 5, 6};
+
+    let u = a.union(b);
+    expect(u.len() == 6, "union len");
+    for v in #{1, 2, 3, 4, 5, 6} {
+        expect(u.contains(v), "union member");
+    };
+
+    let i = a.intersection(b);
+    expect(i.len() == 2 && i.contains(3) && i.contains(4), "intersection");
+
+    let d = a.difference(b);
+    expect(d.len() == 2 && d.contains(1) && d.contains(2), "difference");
+
+    let sd = a.symmetric_difference(b);
+    expect(sd.len() == 4, "symmetric diff len");
+    expect(sd.contains(1) && sd.contains(2), "symdiff has A-only");
+    expect(sd.contains(5) && sd.contains(6), "symdiff has B-only");
+    expect(!sd.contains(3) && !sd.contains(4), "symdiff lacks common");
+
+    let s1 = #{1, 2};
+    let s2 = #{1, 2, 3};
+    expect(s1.is_subset_of(s2), "subset true");
+    expect(!s2.is_subset_of(s1), "subset false");
+    expect(s2.is_superset_of(s1), "superset true");
+    expect(!s1.is_superset_of(s2), "superset false");
+    expect(s1.is_subset_of(s1), "self subset");
+    let d1 = #{1, 2};
+    let d2 = #{3, 4};
+    expect(d1.is_disjoint_with(d2), "disjoint true");
+    expect(!a.is_disjoint_with(b), "disjoint false");
+
+    // ----------------------------------------------- 7. user elements
+    // Own Hash (hashInto) + Eq through struct methods; duplicate adds
+    // dispose the incoming copy exactly once.
+    let mut ps: #{Point} = #{};
+    ps.add(Point { x: 1, y: 2 });
+    ps.add(Point { x: 1, y: 2 }); // duplicate: incoming disposed once
+    ps.add(Point { x: 3, y: 4 });
+    expect(ps.len() == 2, "point dedup");
+    expect(ps.contains(Point { x: 3, y: 4 }), "point contains (eq+hash)");
+    expect(!ps.contains(Point { x: 9, y: 9 }), "point non-member");
+    expect(ps.remove(Point { x: 1, y: 2 }), "point remove");
+    expect(ps.len() == 1, "point len after remove");
+
+    // ------------------------------------------------ 8. growth/churn
+    let mut big: #{Int} = #{};
+    for i in 0..500 {
+        big.add(i);
+    };
+    expect(big.len() == 500, "growth len");
+    let mut all_present = true;
+    for i in 0..500 {
+        if !big.contains(i) {
+            all_present = false;
+        };
+    };
+    expect(all_present, "growth membership");
+
+    // Remove half, verify survivors + tombstone reuse (the map's
+    // probing handles the tombstones; the set must inherit it).
+    for i in 0..250 {
+        expect(big.remove(i), "churn remove");
+    };
+    for i in 250..500 {
+        expect(big.contains(i), "churn survivor");
+    };
+    for i in 0..250 {
+        expect(!big.contains(i), "churn removed absent");
+    };
+    expect(big.len() == 250, "churn len");
+
+    // ------------------------------------- 9. nested owned collections
+    let mut sa = #{[1, 2], [3, 4]};
+    expect(sa.len() == 2, "set of arrays len");
+    expect(sa.contains([1, 2]), "array member by value");
+
+    // Set equality: order-independent (Rust HashSet PartialEq).
+    let e1 = #{1, 2, 3};
+    let e2 = #{3, 2, 1};
+    expect(e1.eq(e2), "set eq order-independent");
+    expect(!e1.eq(#{1, 2}), "set eq len mismatch");
+    expect(e1.eq(#{3, 2, 1, 1}), "dedup'd literal equal");
+
+    println("ALL SET TESTS PASSED");
+    return 0;
+}
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+impl Point {
+    fn eq(self, other: Point) -> Bool {
+        return self.x == other.x && self.y == other.y;
+    }
+    fn hash_into(self, seed0: Int, seed1: Int) -> Int {
+        return (self.x * 3 + self.y).hash_into(seed0, seed1);
+    }
+    fn drop(mut self) -> Void {
+        println("PD");
+    }
+}

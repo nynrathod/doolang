@@ -1,0 +1,8 @@
+// COMPILE-FAIL: a borrowed view cannot be bound mutable.
+fn main() -> Int {
+    let a = [[1], [2]];
+    let mut v = a[0];
+    v.push(9);
+    println(v.len());
+    return 0;
+}

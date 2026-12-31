@@ -2,12 +2,13 @@
 
 use super::Lower;
 use crate::types::*;
-use doo_core::{
-    doo_debug,
-    types::{builtin, TypeId, TypeKind, TypeRegistry},
+use doo_core::symbol::Symbol;
+use doo_core::types::composite::{
+    EnumDef, FieldDef, InterfaceDef, MethodSig, StructDef, VariantDef,
 };
+use doo_core::types::{builtin, TypeKind, TypeRegistry};
 use doo_frontend::ast::{
-    self, Decorator, EnumDecl, ExprKind, FunctionDecl, ImportDecl, InterfaceDecl, Item, StaticDecl,
+    self, Decorator, EnumDecl, FunctionDecl, ImportDecl, InterfaceDecl, Item, StaticDecl,
     StructDecl,
 };
 
@@ -21,10 +22,15 @@ impl Lower {
             Item::Enum(e) => Some(HirItem::Enum(self.lower_enum(e))),
             Item::Interface(i) => Some(HirItem::Interface(self.lower_interface(i))),
             Item::Import(i) => Some(HirItem::Import(self.lower_import(i))),
-            Item::Policy(p) => Some(HirItem::Policy(self.lower_policy(p))),
             Item::Impl(impl_decl) => {
                 for method in &impl_decl.methods {
-                    let hir_func = self.lower_function(method);
+                    let mut m = method.clone();
+                    for tp in &impl_decl.type_params {
+                        if !m.type_params.iter().any(|x| x.name == tp.name) {
+                            m.type_params.push(tp.clone());
+                        }
+                    }
+                    let hir_func = self.lower_function(&m);
                     self.hoisted_items.push(HirItem::Function(hir_func));
                 }
                 None
@@ -46,10 +52,15 @@ impl Lower {
             Item::Enum(e) => Some(HirItem::Enum(self.lower_enum_typed(e, registry))),
             Item::Interface(i) => Some(HirItem::Interface(self.lower_interface_typed(i, registry))),
             Item::Import(i) => Some(HirItem::Import(self.lower_import(i))),
-            Item::Policy(p) => Some(HirItem::Policy(self.lower_policy(p))),
             Item::Impl(impl_decl) => {
                 for method in &impl_decl.methods {
-                    let hir_func = self.lower_function_typed(method, registry);
+                    let mut m = method.clone();
+                    for tp in &impl_decl.type_params {
+                        if !m.type_params.iter().any(|x| x.name == tp.name) {
+                            m.type_params.push(tp.clone());
+                        }
+                    }
+                    let hir_func = self.lower_function_typed(&m, registry);
                     self.hoisted_items.push(HirItem::Function(hir_func));
                 }
                 None
@@ -120,6 +131,8 @@ impl Lower {
     }
 
     pub(crate) fn lower_function(&mut self, f: &FunctionDecl) -> HirFunction {
+        self.enter_function_module(f);
+        self.begin_function_scope(&f.params.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
         let params = f
             .params
             .iter()
@@ -133,6 +146,7 @@ impl Lower {
             .collect();
 
         let body = f.body.iter().map(|stmt| self.lower_stmt(stmt)).collect();
+        self.end_function_scope();
 
         let decorators = f
             .decorators
@@ -140,9 +154,8 @@ impl Lower {
             .map(|d| self.lower_decorator(d))
             .collect();
 
-        // Generate mangled name for methods: _method_{TypeName}_{MethodName}
         let func_name = if let Some(type_name) = &f.associated_type {
-            format!("_method_{}_{}", type_name, f.name)
+            doo_core::constants::mangle_method(type_name, &f.name)
         } else {
             f.name.clone()
         };
@@ -160,14 +173,35 @@ impl Lower {
         }
     }
 
+    /// Set the module context of the function being lowered.
+    pub(crate) fn enter_function_module(&mut self, f: &FunctionDecl) {
+        let hir_name = match &f.associated_type {
+            Some(t) => doo_core::constants::mangle_method(t, &f.name),
+            None => f.name.clone(),
+        };
+        self.current_module = self.fn_module.get(&hir_name).cloned().unwrap_or_default();
+    }
+
     pub(crate) fn lower_function_typed(
         &mut self,
         f: &FunctionDecl,
         registry: &mut TypeRegistry,
     ) -> HirFunction {
-        for (i, stmt) in f.body.iter().enumerate() {}
+        self.enter_function_module(f);
+        for (_i, _stmt) in f.body.iter().enumerate() {}
         // Clear variable types for new function scope
         self.var_types.clear();
+        self.begin_function_scope(&f.params.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
+        self.register_param_muts(&f.params, &f.param_muts);
+        // The owned-return contract applies when the function's
+        // annotated return type is Str.
+        self.current_fn_returns_str = f
+            .return_type
+            .as_ref()
+            .map(|t| {
+                matches!(&t.kind, ast::TypeExprKind::Named(n) if n == "Str")
+            })
+            .unwrap_or(false);
 
         // Register type parameters as placeholders in the registry
         for tp in &f.type_params {
@@ -212,11 +246,33 @@ impl Lower {
             })
             .collect();
 
-        let body = f
+        // Str reassignment analysis runs BEFORE the body is lowered:
+        // the Let arm needs the complete set of ever-reassigned Str
+        // bindings to give their initializers uniform heap provenance.
+        self.reassigned_str_bindings = collect_reassigned_str_bindings(&f.body);
+        let body: Vec<HirStmt> = f
             .body
             .iter()
             .map(|stmt| self.lower_stmt_typed(stmt, registry))
             .collect();
+        // Compile-time borrow checking over the lowered body (the
+        // inferred-borrow model: borrowed_bindings marks the views).
+        // `@borrow` methods and the index-get lang items return views
+        // by contract.
+        let is_borrow_fn = f
+            .decorators
+            .iter()
+            .any(|d| d.name == "borrow" || d.name == "lang");
+        for (msg, span) in crate::lowering::borrow_check::check_function_borrows_in(
+            self,
+            &body,
+            registry,
+            is_borrow_fn,
+        ) {
+            self.emit_error(msg, span);
+        }
+        self.borrowed_bindings.clear();
+        self.end_function_scope();
 
         let decorators = f
             .decorators
@@ -224,9 +280,8 @@ impl Lower {
             .map(|d| self.lower_decorator(d))
             .collect();
 
-        // Generate mangled name for methods: _method_{TypeName}_{MethodName}
         let func_name = if let Some(type_name) = &f.associated_type {
-            format!("_method_{}_{}", type_name, f.name)
+            doo_core::constants::mangle_method(type_name, &f.name)
         } else {
             f.name.clone()
         };
@@ -289,6 +344,13 @@ impl Lower {
         s: &StructDecl,
         registry: &mut TypeRegistry,
     ) -> HirStruct {
+        // Register type parameters BEFORE resolving field types, so a
+        // field declared as `T` resolves to the placeholder type instead
+        // of falling back to Any.
+        for tp in &s.type_params {
+            registry.register_type_param(&tp.name);
+        }
+
         let fields: Vec<HirField> = s
             .fields
             .iter()
@@ -338,15 +400,32 @@ impl Lower {
             }
         }
 
-        registry.define_struct(
-            &s.name,
-            fields
+        let struct_def = StructDef {
+            name: Symbol::intern(&s.name),
+            fields: fields
                 .iter()
-                .filter_map(|f| f.type_id.map(|id| (f.name.clone(), id, f.is_public)))
+                .filter_map(|f| {
+                    f.type_id.map(|id| FieldDef {
+                        name: Symbol::intern(&f.name),
+                        type_id: id,
+                        is_public: f.is_public,
+                        is_optional: f.is_optional,
+                        default_value: None,
+                        decorators: vec![],
+                    })
+                })
                 .collect(),
-            field_json_names,
-        );
-
+            is_public: s.is_public,
+            decorators: vec![],
+        };
+        if s.type_params.is_empty() {
+            registry.define_struct(struct_def);
+        } else {
+            // Record the parameter order so positional type arguments
+            // (Array<Int>) can specialize through the registry.
+            let param_names: Vec<String> = s.type_params.iter().map(|tp| tp.name.clone()).collect();
+            registry.define_generic_struct(struct_def, param_names);
+        }
         let decorators = s
             .decorators
             .iter()
@@ -408,13 +487,23 @@ impl Lower {
             })
             .collect();
 
-        registry.define_enum(
-            &e.name,
-            variants
+        let enum_def = EnumDef {
+            name: Symbol::intern(&e.name),
+            variants: e
+                .variants
                 .iter()
-                .map(|v| (v.name.clone(), v.payload))
+                .map(|v| VariantDef {
+                    name: Symbol::intern(&v.name),
+                    payload: v
+                        .payload
+                        .as_ref()
+                        .map(|t| self.resolve_type_expr(t, registry)),
+                    decorators: vec![],
+                })
                 .collect(),
-        );
+            is_public: e.is_public,
+        };
+        registry.define_enum(enum_def);
 
         HirEnum {
             name: e.name.clone(),
@@ -456,7 +545,7 @@ impl Lower {
         i: &InterfaceDecl,
         registry: &mut TypeRegistry,
     ) -> HirInterface {
-        let methods: Vec<HirInterfaceMethod> = i
+        let hir_methods: Vec<HirInterfaceMethod> = i
             .methods
             .iter()
             .map(|m| {
@@ -492,22 +581,26 @@ impl Lower {
             .collect();
 
         // Register the interface type in the registry
-        let method_sigs: Vec<(String, Vec<TypeId>, Option<TypeId>, Option<TypeId>)> = methods
+        let registry_methods: Vec<MethodSig> = hir_methods
             .iter()
-            .map(|m| {
-                (
-                    m.name.clone(),
-                    m.params.iter().filter_map(|p| p.type_id).collect(),
-                    m.return_type,
-                    m.error_type,
-                )
+            .map(|m| MethodSig {
+                name: Symbol::intern(&m.name),
+                params: m.params.iter().filter_map(|p| p.type_id).collect(),
+                return_type: m.return_type.unwrap_or(builtin::VOID),
+                error_type: m.error_type,
             })
             .collect();
-        registry.define_interface(&i.name, method_sigs);
+
+        let interface_def = InterfaceDef {
+            name: Symbol::intern(&i.name),
+            methods: registry_methods,
+            is_public: i.is_public,
+        };
+        registry.define_interface(interface_def);
 
         HirInterface {
             name: i.name.clone(),
-            methods,
+            methods: hir_methods,
             span: i.span,
         }
     }
@@ -540,16 +633,6 @@ impl Lower {
             span: d.span,
         }
     }
-
-    /// Lower a `PolicyDecl` to `HirPolicy`.
-    pub(crate) fn lower_policy(&mut self, p: &doo_frontend::ast::PolicyDecl) -> HirPolicy {
-        HirPolicy {
-            name: p.name.clone(),
-            for_struct: p.for_struct.clone(),
-            rules: p.rules.clone(),
-            span: p.span,
-        }
-    }
 }
 
 /// Extract a primitive `ConstValue` from a lowered HIR expression, if possible.
@@ -566,5 +649,70 @@ fn extract_const_value(expr: &HirExpr) -> Option<ConstValue> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Str `let` bindings that this function's body ever reassigns (a
+/// plain or compound `=` assignment). Recursive through statement
+/// bodies; deliberately NOT through closures (a closure assigning an
+/// outer Str binding is rare and stays untransformed — a leak, never
+/// a rodata free).
+pub(crate) fn collect_reassigned_str_bindings(body: &[ast::Stmt]) -> rustc_hash::FxHashSet<String> {
+    let mut str_lets: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    let mut assigned: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    scan_str_assign_stmts(body, &mut str_lets, &mut assigned);
+    str_lets.intersection(&assigned).cloned().collect()
+}
+
+fn scan_str_assign_stmts(
+    stmts: &[ast::Stmt],
+    str_lets: &mut rustc_hash::FxHashSet<String>,
+    assigned: &mut rustc_hash::FxHashSet<String>,
+) {
+    use doo_frontend::ast::{ElseBranch, PatternKind, StmtKind, TypeExprKind};
+    for s in stmts {
+        match &s.kind {
+            ast::StmtKind::Let {
+                pattern,
+                type_ann,
+                value,
+                ..
+            } => {
+                if let PatternKind::Ident(name) = &pattern.kind {
+                    let ann_str = type_ann
+                        .as_ref()
+                        .map(|t| matches!(&t.kind, TypeExprKind::Named(n) if n == "Str"))
+                        .unwrap_or(false);
+                    if ann_str || matches!(&value.kind, ast::ExprKind::StrLit(_)) {
+                        str_lets.insert(name.clone());
+                    }
+                }
+            }
+            ast::StmtKind::Assign { target, .. } | ast::StmtKind::CompoundAssign { target, .. } => {
+                if let PatternKind::Ident(name) = &target.kind {
+                    assigned.insert(name.clone());
+                }
+            }
+            ast::StmtKind::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                scan_str_assign_stmts(then_block, str_lets, assigned);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => {
+                            scan_str_assign_stmts(b, str_lets, assigned)
+                        }
+                        ElseBranch::ElseIf(s) => {
+                            scan_str_assign_stmts(std::slice::from_ref(s), str_lets, assigned)
+                        }
+                    }
+                }
+            }
+            ast::StmtKind::For { body, .. } => scan_str_assign_stmts(body, str_lets, assigned),
+            ast::StmtKind::Block(b) => scan_str_assign_stmts(b, str_lets, assigned),
+            _ => {}
+        }
     }
 }

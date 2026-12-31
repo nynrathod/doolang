@@ -1,0 +1,10 @@
+// ann_arity.doo — `@lang` names exactly one language item.
+// REJECT: takes exactly 1 argument(s)
+@lang
+fn index_get(a: [Int], i: Int) -> Int {
+    return a[i];
+}
+
+fn main() -> Int {
+    return 0;
+}

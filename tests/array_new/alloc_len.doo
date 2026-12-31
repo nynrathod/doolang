@@ -1,0 +1,16 @@
+// Zero-allocation ops: len/get/index on an existing array must not
+// allocate (the ABI audit's descriptor-box check).
+fn main() -> Int {
+    let mut a: [Int] = [];
+    for i in 0..1000 {
+        a.push(i);
+    }
+    let mut total = 0;
+    for i in 0..1000 {
+        total = total + a[i];
+    }
+    let x = a.get(500) ?? -1;
+    println(total);
+    println(x);
+    return 0;
+}

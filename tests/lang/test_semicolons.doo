@@ -1,0 +1,52 @@
+// test_semicolons.doo — semicolons are NOT required at the end of a
+// statement: newlines and block boundaries separate statements. A `;` is
+// only needed to put several statements on the same line, and a trailing
+// `;` is still fine.
+//
+// EXPECT output:
+//   3
+//   3
+//   one
+//   10
+//   7
+//   3
+//   kept
+fn main() -> Int {
+    // newline-separated statements, no semicolons anywhere
+    let x = 1
+    let y = 2
+    print(x + y)
+    // same line: `;` separates
+    let a = 1; let b = 2; print(a + b)
+    // a trailing `;` stays legal
+    let keep = 3;
+    // block boundaries need nothing
+    if x == 1 { print("one") } else { print("other") }
+    let mut s = 0
+    for k in 1..5 { s = s + k }
+    while s > 10 { s = s - 1 }
+    print(s)
+    // expressions continue onto the next line when the OPERATOR ends the
+    // line …
+    let m = 3 +
+        4
+    print(m)
+    // … and when a literal's or call's elements span lines
+    let xs = [1,
+              2]
+    let total = xs[0] +
+        xs[1]
+    print(total)
+    // `return` alone on its line is a bare return: the newline after
+    // `return` must NOT swallow the next statement as its value.
+    skip_me(false)
+    skip_me(true)
+    return 0
+}
+
+fn skip_me(flag: Bool) -> Void {
+    if !flag {
+        return
+    }
+    print("kept")
+}

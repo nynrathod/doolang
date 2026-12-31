@@ -1,0 +1,7 @@
+// use_missing_module.doo — an unknown std module is an error.
+// REJECT: MODULE NOT FOUND
+use std::nothere
+
+fn main() -> Int {
+    return 0;
+}

@@ -1,0 +1,18 @@
+// 1M hits + 1M misses over a 1M-entry map. Rust: bench_rust map_lookup.
+fn main() -> Int {
+    let mut m: Map<Int, Int> = Map::new();
+    for i in 0..1000000 {
+        m.set(i, i * 3);
+    };
+    let mut total = 0;
+    for i in 0..1000000 {
+        total = total + (m.get(i) ?? -1);
+    };
+    for i in 1000000..2000000 {
+        if !m.has(i) {
+            total = total - 1;
+        };
+    };
+    print(total);
+    return 0;
+}

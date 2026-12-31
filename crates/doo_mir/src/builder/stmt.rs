@@ -2,10 +2,11 @@
 
 use super::MirBuilder;
 use crate::sym::{sym, Sym};
-use crate::types::Span;
+use crate::types::{MirInstruction, MirValue, Span};
 use crate::{LocalDef, MirInstrKind, MirOperand, MirTerminator};
 use doo_core::types::{builtin, TypeId as CoreTypeId, TypeKind};
 use doo_hir::{HirExprKind, HirStmt, HirStmtKind};
+use doo_thir::{ThirStmt, ThirStmtKind};
 
 /// Build a MIR statement from a HIR statement.
 pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
@@ -154,10 +155,10 @@ pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
                         .type_registry
                         .get(receiver_type)
                         .map(|info| {
-                            if let TypeKind::Interface { methods, .. } = &info.kind {
-                                methods
+                            if let TypeKind::Interface { def, .. } = &info.kind {
+                                def.methods
                                     .iter()
-                                    .any(|(mname, _, _, err)| mname == method && err.is_some())
+                                    .any(|m| m.name.resolve() == method && m.error_type.is_some())
                             } else {
                                 false
                             }
@@ -213,12 +214,12 @@ pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
                             .type_registry
                             .get(receiver_type)
                             .and_then(|info| {
-                                if let TypeKind::Interface { methods, .. } = &info.kind {
-                                    methods.iter().find(|(mname, _, _, _)| mname == method).map(
-                                        |(_, _, ret, err)| {
+                                if let TypeKind::Interface { def, .. } = &info.kind {
+                                    def.methods.iter().find(|m| m.name.resolve() == method).map(
+                                        |m| {
                                             (
-                                                ret.unwrap_or(builtin::ANY),
-                                                err.unwrap_or(builtin::ANY),
+                                                m.return_type,
+                                                m.error_type.unwrap_or(builtin::ANY),
                                                 false, // interface methods are never FFI
                                             )
                                         },
@@ -364,6 +365,58 @@ pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
         }
 
         HirStmtKind::Assign { target, value } => {
+            // The reassignment-drop transform's final store:
+            //     let $reassign_N = <rhs>
+            //     drop(x)
+            //     x = $reassign_N
+            // lowers the LAST statement IN PLACE — the value bytes are
+            // stored through x's own value-slot pointer, so x never
+            // re-points at the RHS temp's slot (which every loop
+            // iteration reuses — the reassignment aliasing defect).
+            if let (HirExprKind::Local { name }, HirExprKind::Local { name: value_name }) =
+                (&target.kind, &value.kind)
+            {
+                if value_name.starts_with("$reassign_") {
+                    if let Some(ty) = builder.get_local_type(name) {
+                        // IN PLACE only for slot-indirected struct-likes
+                        // (structs and the std collections): their
+                        // binding is a pointer to a value SLOT, and the
+                        // RHS temp's slot is reused every loop
+                        // iteration — a plain Assign would re-point the
+                        // binding at it (the aliasing defect).
+                        // Str/closure bindings hold their value (the
+                        // C-string / object pointer) DIRECTLY in the
+                        // alloca — a plain Assign is the correct,
+                        // sound store for them.
+                        let is_slot_indirected = builder
+                            .type_registry
+                            .get(ty)
+                            .map(|info| {
+                                use doo_core::types::TypeKind;
+                                matches!(
+                                    info.kind,
+                                    TypeKind::Struct { .. }
+                                        | TypeKind::Array { .. }
+                                        | TypeKind::Map { .. }
+                                        | TypeKind::Set { .. }
+                                )
+                            })
+                            .unwrap_or(false);
+                        if is_slot_indirected {
+                            builder.emit(
+                                MirInstrKind::AssignInPlace {
+                                    dest: sym(name),
+                                    src: sym(value_name),
+                                    ty,
+                                },
+                                span,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+
             let val_operand = builder.build_expr(value);
 
             // Extract the destination name directly from the target expression
@@ -388,114 +441,59 @@ pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
                         span,
                     );
                 }
+
                 HirExprKind::Field { object, field } => {
                     // For field assignment like `obj.field = value`
-                    // CRITICAL: For nested field access like `a.b.c = value`, the MIR must
-                    // write back the modified nested struct to its parent. build_expr(object)
-                    // deep-clones the nested struct (for locals), so we must emit a write-back
-                    // FieldSet after modifying the clone.
-                    let obj_operand = builder.build_expr(object);
-                    builder.emit(
-                        MirInstrKind::FieldSet {
-                            object: obj_operand.clone(),
-                            field: sym(field),
-                            value: val_operand.clone(),
-                        },
-                        span,
-                    );
-                    // Write back: if the object is itself a field access, we need to write
-                    // the modified clone back to the original parent.
-                    // This recursively handles any depth of nesting.
-                    emit_nested_field_writeback(builder, &object.kind, &obj_operand, span);
-                }
-                HirExprKind::Index { object, index } => {
-                    // For index assignment like `arr[i] = value` or `map[key] = value`
-                    let array_operand = builder.build_expr(object);
-                    let index_operand = builder.build_expr(index);
-
-                    // Determine if this is a Map or Array:
-                    // 1. First check container_kinds cache (most reliable for inferred types)
-                    // 2. Then try HIR type_id or infer from expression
-                    // 3. Then look up from locals
-                    let is_map = if let HirExprKind::Local { name } = &object.kind {
-                        // Check container_kinds cache first
-                        if let Some(kind) = builder.container_kinds.get(name).copied() {
-                            matches!(kind, super::ContainerKind::Map)
-                        } else {
-                            // Fall back to type registry lookup
-                            builder
-                                .get_local_type(name)
-                                .and_then(|t| builder.type_registry.get(t))
-                                .map(|info| matches!(info.kind, TypeKind::Map { .. }))
-                                .unwrap_or(false)
-                        }
-                    } else {
-                        // For non-local objects (e.g., field access like self.Users),
-                        // recursively infer the type
-                        builder
-                            .infer_hir_expr_type(object)
-                            .and_then(|t| builder.type_registry.get(t))
-                            .map(|info| matches!(info.kind, TypeKind::Map { .. }))
-                            .unwrap_or(false)
-                    };
-
-                    // Get container type for extracting key/value types
-                    // Use the recursive infer method for all expression kinds
-                    let container_type = builder.infer_hir_expr_type(object);
-
-                    if is_map {
-                        // Map set: map[key] = value
-                        let (key_type, val_type) = container_type
-                            .and_then(|t| builder.type_registry.get(t))
-                            .and_then(|info| {
-                                if let TypeKind::Map { key, value } = &info.kind {
-                                    Some((*key, *value))
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or((builtin::ANY, builtin::ANY));
-
+                    //
+                    // For SIMPLE field access (local.field = value), emit a
+                    // compound-name Assign ("self.data") — the codegen's
+                    // set_local resolves the struct pointer and writes through
+                    // it, so the mutation reaches the heap-allocated struct.
+                    // For NESTED field access (a.b.c = value), build the
+                    // object expression and use FieldSet + write-back.
+                    if let HirExprKind::Local { name } = &object.kind {
+                        let compound = format!("{}.{}", name, field);
                         builder.emit(
-                            MirInstrKind::MapSet {
-                                map: array_operand.clone(),
-                                key: index_operand,
+                            MirInstrKind::Assign {
+                                dest: sym(&compound),
                                 value: val_operand,
-                                key_type,
-                                val_type,
                             },
                             span,
                         );
-
-                        // CRITICAL: If the map is a field, write back the potentially
-                        // reallocated pointer. MapSet may realloc the map, updating
-                        // the temp, but the original field still points to old memory.
-                        if let HirExprKind::Field {
-                            object: field_obj,
-                            field,
-                        } = &object.kind
-                        {
-                            let obj_operand = builder.build_expr(field_obj);
-                            builder.emit(
-                                MirInstrKind::FieldSet {
-                                    object: obj_operand,
-                                    field: sym(field),
-                                    value: array_operand,
-                                },
-                                span,
-                            );
-                        }
                     } else {
-                        // Array set: arr[index] = value
-                        let elem_type = container_type
-                            .and_then(|t| builder.array_elem_type_from_type_id(t))
-                            .unwrap_or(builtin::ANY);
+                        let obj_operand = builder.build_expr(object);
                         builder.emit(
-                            MirInstrKind::ArraySet {
-                                array: array_operand,
-                                index: index_operand,
-                                value: val_operand,
-                                elem_type,
+                            MirInstrKind::FieldSet {
+                                object: obj_operand.clone(),
+                                field: sym(field),
+                                value: val_operand.clone(),
+                            },
+                            span,
+                        );
+                        emit_nested_field_writeback(builder, &object.kind, &obj_operand, span);
+                    }
+                }
+
+                HirExprKind::Index { object, index } => {
+                    // Index assignment like `arr[i] = value` or `map[key] = value`.
+                    // Both desugar in the monomorphizer to std IndexSet calls.
+                    let array_operand = builder.build_expr(object);
+                    let index_operand = builder.build_expr(index);
+                    {
+                        // Array set: arr[index] = value
+                        let mut call_args = vec![array_operand];
+                        call_args.push(index_operand);
+                        call_args.push(val_operand);
+                        let mangled = doo_core::constants::mangle_method(
+                            doo_core::constants::STD_ARRAY_TYPE,
+                            "set",
+                        );
+                        let dest = builder.new_temp();
+                        builder.emit(
+                            MirInstrKind::Call {
+                                dest: Some(dest),
+                                func: crate::sym::sym(&mangled),
+                                args: call_args,
                             },
                             span,
                         );
@@ -753,16 +751,13 @@ pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
                         .type_registry
                         .get(receiver_type)
                         .and_then(|info| {
-                            if let TypeKind::Interface { methods, .. } = &info.kind {
-                                methods.iter().find(|(mname, _, _, _)| mname == method).map(
-                                    |(_, _, ret, err)| {
-                                        (
-                                            ret.unwrap_or(builtin::ANY),
-                                            err.unwrap_or(builtin::ANY),
-                                            false,
-                                        )
-                                    },
-                                )
+                            if let TypeKind::Interface { def, .. } = &info.kind {
+                                def.methods
+                                    .iter()
+                                    .find(|m| m.name.resolve() == method)
+                                    .map(|m| {
+                                        (m.return_type, m.error_type.unwrap_or(builtin::ANY), false)
+                                    })
                             } else {
                                 None
                             }
@@ -823,6 +818,33 @@ fn emit_nested_field_writeback(
         field: inner_field,
     } = object
     {
+        // Aggregate fields (struct/map/set/array) are HEAP BOXES at
+        // every store path: the FieldGet above yielded the box
+        // pointer and the leaf store mutated the box IN PLACE. A
+        // write-back would store the same pointer again — the
+        // FieldSet ownership rule boxes a copy and releases the
+        // "old" field, freeing buffers the copy still points to
+        // (`other.m.len = 0` double-freed the whole map). Only a
+        // field copied OUT by value (an inline scalar aggregate)
+        // needs the write-back.
+        let modified_ty = builder.infer_operand_type(modified_value);
+        let is_boxed_aggregate = builder
+            .type_registry
+            .get(modified_ty)
+            .map(|info| {
+                matches!(
+                    info.kind,
+                    doo_core::types::TypeKind::Struct { .. }
+                        | doo_core::types::TypeKind::Map { .. }
+                        | doo_core::types::TypeKind::Set { .. }
+                        | doo_core::types::TypeKind::Array { .. }
+                )
+            })
+            .unwrap_or(false);
+        if is_boxed_aggregate {
+            return;
+        }
+
         // Build the parent object to get a handle for write-back
         let parent_operand = builder.build_expr(inner_object);
 
@@ -839,4 +861,38 @@ fn emit_nested_field_writeback(
         // Recursively handle deeper nesting
         emit_nested_field_writeback(builder, &inner_object.kind, &parent_operand, span);
     }
+}
+
+/// Build MIR instructions from a THIR statement.
+pub fn build_thir_stmt(builder: &mut MirBuilder, stmt: &ThirStmt) -> Vec<MirInstruction> {
+    let mut instructions = Vec::new();
+    match &stmt.kind {
+        ThirStmtKind::Let {
+            name,
+            ty,
+            value,
+            mutable,
+        } => {
+            let val = builder.build_thir_expr(value);
+            instructions.push(MirInstruction::StoreLocal(sym(name), val));
+        }
+        ThirStmtKind::Assign { target, value } => {
+            let val = builder.build_thir_expr(value);
+            if let doo_thir::ThirExprKind::Var(name) = &target.kind {
+                instructions.push(MirInstruction::StoreLocal(sym(name), val));
+            }
+        }
+        ThirStmtKind::Return(opt_expr) => {
+            if let Some(e) = opt_expr {
+                let val = builder.build_thir_expr(e);
+                instructions.push(MirInstruction::Return(val));
+            } else {
+                instructions.push(MirInstruction::Return(MirValue::Const(
+                    crate::types::MirConst::Nil,
+                )));
+            }
+        }
+        _ => {}
+    }
+    instructions
 }

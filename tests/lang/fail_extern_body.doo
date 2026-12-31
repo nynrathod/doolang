@@ -1,0 +1,10 @@
+// fail_extern_body.doo — an @extern function is a DECLARATION: the
+// implementation is the foreign function. A body is dead text that
+// used to be silently discarded; now it is a hard error.
+// REJECT: cannot have a default body
+@extern("c", "strlen")
+pub fn broken(ptr: Int) -> Int => 0;
+
+fn main() -> Int {
+    return 0
+}

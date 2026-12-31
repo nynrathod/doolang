@@ -1,0 +1,10 @@
+// ann_non_string.doo — `@lang` takes a string literal.
+// REJECT: must be string literals
+@lang(5)
+fn index_get(a: [Int], i: Int) -> Int {
+    return a[i];
+}
+
+fn main() -> Int {
+    return 0;
+}

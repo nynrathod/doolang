@@ -1,0 +1,125 @@
+// test_own_literals.doo — ownership of construction temporaries,
+// fixed 0.5.x:
+//
+// 1. A nested literal binding (`let grid = [[1, 2], [3, 4]]`, type
+// INFERRED as [[Int]]): the nested for-in's element bindings are
+// typed, the values iterate, and the buffer and elements release
+// with full drop glue. (Array types are spelled `[Int]` / `[[Int]]`
+// or inferred — never a bare `: Array` annotation.)
+// 2. A literal RECEIVER (`["a","b"].join("-")`) must be bound to a
+// temp so its buffer and elements release at the statement's
+// end (the Block-scoped `__arrN` temp inside the statement
+// value was never dropped).
+// 3. A literal's ELEMENT expressions are passed to the
+// construction `push`/`set` calls, which only BORROW them (they
+// deep-clone into the buffer) — each owning element argument is
+// bound to a `$elem` temp released at the statement's end. A
+// nested literal's inner buffers (the 2×32 leak), a struct
+// literal's heap fields, and element destructors all release
+// exactly once per materialization.
+// 4. A discarded statement-position call whose result OWNS storage
+// (`m.map(f)`, `m.remove(k)` with an owning payload) must be
+// bound and dropped (the discarded-map 2×32 leak).
+// 5. A coalesce of a BORROWED VIEW used as a receiver
+// (`(m.get(k) ?? "x").len()`) must stay a VIEW — hoisting it as
+// an owned temp freed the aliased stored value at the statement
+// end and the collection's drop freed it again (double free).
+// 6. A mapped result bound to a binding is typed by the
+// specialization (`[Int]`, not the element-type echo): indexing
+// and summing the mapped values must work.
+//
+// The tracer must see ZERO real leaks and NO double free.
+//
+// EXPECT output (every line, in order):
+//   joined=  a-b-c
+//   D
+//   1
+//   nested len=  1  v0=  1  v1=  101
+//   D
+//   1
+//   grid 2x2 =  10 / 3
+//   view len=  3
+//   mapped sum=  12
+//   removed len=  1
+//   fields ok
+//   LITERAL OWNERSHIP PASSED
+
+struct Track {
+    id: Int,
+}
+
+impl Track {
+    fn drop(mut self) -> Void {
+        print("D")
+        println(self.id)
+    }
+}
+
+fn mkarr() -> [Int] {
+    // a typed array return (`[Int]`): the value keeps its element
+    // type through the ABI and the discarded call's temp drops with
+    // full glue
+    return [1, 2, 3]
+}
+
+fn main() -> Int {
+    // 2. literal receiver of a consuming-by-clone method
+    let joined = ["a", "b", "c"].join("-")
+    println("joined= ", joined)
+
+    // 3. struct-literal elements: the construction temp drops at the
+    // statement's end (D 1), the stored clone at the owner's last
+    // use (D 1 again) — the binding's scope end below.
+    let with_drops = [Track { id: 1 }]
+    println("nested len= ", with_drops.len(), " v0= ", with_drops[0].id, " v1= ", with_drops[0].id + 100)
+
+    // 1. nested literal, type inferred as [[Int]] (no annotation):
+    // both inner buffers and both element destructors release.
+    let grid = [[1, 2], [3, 4]]
+    let mut total = 0
+    for row in grid {
+        for v in row {
+            total = total + v
+        }
+    }
+    println("grid 2x2 = ", total, "/", mkarr().len())
+
+    // 5. view coalesce as a receiver — must stay a view
+    let mut m: {Int, Str} = {}
+    m.set(1, "ten")
+    m.set(2, "twenty")
+    println("view len= ", (m.get(1) ?? "none").len())
+
+    // 6. bound map result typed by the specialization
+    let mut sum = 0
+    let doubled = [1, 2, 3].map((v: Int) -> Int => v * 2)
+    for v in doubled {
+        sum = sum + v
+    }
+    println("mapped sum= ", sum)
+
+    // 4. discarded owning calls: map's result and remove's payload
+    [4, 5].map((v: Int) -> Int => v * 0)
+    let mut ms: {Int, Str} = {}
+    ms.set(1, "one")
+    ms.set(2, "two")
+    ms.remove(1)
+    println("removed len= ", ms.len())
+
+    // 3b. struct-literal elements with heap fields: the argument
+    // temp's field strings release at the statement's end
+    let mut sm: {Int, Str} = {}
+    for i in 0..3 {
+        sm.set(i, "long-value-" + i)
+    }
+    let mut read = 0
+    for i in 0..3 {
+        read = read + (sm.get(i) ?? "x").len()
+    }
+    println("fields ok")
+
+    // the with_drops binding released its stored element at its last
+    // use above (the second D 1) — nothing drops here
+    println("LITERAL OWNERSHIP PASSED")
+    return 0
+}

@@ -1,96 +1,84 @@
-use super::expr::ParserExpr;
-use super::stmt::ParserStmt;
-use super::types::ParserTypes;
 use super::{ParseResult, Parser};
 use crate::ast::*;
 use crate::lexer::TokenKind;
+use doo_core::annotations::AnnotationTarget;
 use doo_core::{CompilerError, ErrorCode};
 use std::collections::HashSet;
 
-/// Trait for parsing top-level items.
-pub trait ParserItems {
-    fn parse_item(&mut self) -> ParseResult<Item>;
-    fn parse_decorators(&mut self) -> ParseResult<Vec<Decorator>>;
-    fn parse_decorator(&mut self) -> ParseResult<Decorator>;
-    fn parse_const(&mut self) -> ParseResult<ConstDecl>;
-    fn parse_static(&mut self) -> ParseResult<StaticDecl>;
-    fn parse_function(&mut self) -> ParseResult<FunctionDecl>;
-    fn parse_function_name(&mut self) -> ParseResult<(String, Option<String>, Option<String>)>;
-    fn parse_type_params(&mut self) -> ParseResult<Vec<TypeParam>>;
-    fn parse_param_list(&mut self) -> ParseResult<Vec<(String, Option<TypeExpr>)>>;
-    fn parse_struct(&mut self) -> ParseResult<StructDecl>;
-    fn parse_field_decl(&mut self) -> ParseResult<FieldDecl>;
-    fn parse_impl(&mut self) -> ParseResult<ImplDecl>;
-    fn parse_enum(&mut self) -> ParseResult<EnumDecl>;
-    fn parse_variant_decl(&mut self) -> ParseResult<VariantDecl>;
-    fn parse_interface(&mut self) -> ParseResult<InterfaceDecl>;
-    fn parse_interface_method(&mut self) -> ParseResult<InterfaceMethodDecl>;
-    fn parse_import(&mut self) -> ParseResult<ImportDecl>;
-    fn parse_policy(&mut self) -> ParseResult<PolicyDecl>;
-    fn parse_policy_rule(&mut self) -> ParseResult<String>;
-    fn parse_policy_term(&mut self) -> ParseResult<String>;
-}
-
-impl ParserItems for Parser {
+impl Parser {
     /// Parse a top-level item.
-    fn parse_item(&mut self) -> ParseResult<Item> {
+    pub fn parse_item(&mut self) -> ParseResult<Item> {
         // Skip decorators and collect them
         let decorators = self.parse_decorators()?;
 
+        // `pub` on everything except functions (parse_function consumes
+        // it itself so that `pub fn` also works inside `impl` blocks).
+        let mut is_public = false;
+        let mut pub_span = self.current_span();
+        if self.check(TokenKind::Pub) {
+            pub_span = self.current_span();
+            if !matches!(self.peek_next().kind, TokenKind::Fn | TokenKind::Async) {
+                self.advance();
+                is_public = true;
+            }
+        }
+
         match self.current().kind {
             TokenKind::Const => {
-                drop(decorators);
-                Ok(Item::Const(self.parse_const()?))
+                self.reject_decorators(&decorators, AnnotationTarget::Const)?;
+                Ok(Item::Const(self.parse_const(is_public)?))
             }
             TokenKind::Static => {
-                drop(decorators);
-                Ok(Item::Static(self.parse_static()?))
+                self.reject_decorators(&decorators, AnnotationTarget::Static)?;
+                Ok(Item::Static(self.parse_static(is_public)?))
             }
-            TokenKind::Fn => {
-                let mut func = self.parse_function()?;
-                func.decorators = decorators;
-                Ok(Item::Function(func))
-            }
-            TokenKind::Async => {
-                // async fn — consume `async`, then parse the function
-                let mut func = self.parse_function()?;
-                func.is_async = true;
-                func.decorators = decorators;
+            TokenKind::Fn | TokenKind::Async | TokenKind::Pub => {
+                let func = self.parse_function(decorators)?;
                 Ok(Item::Function(func))
             }
             TokenKind::Struct => {
-                let mut s = self.parse_struct()?;
+                self.check_decorators(&decorators, AnnotationTarget::Struct)?;
+                let mut s = self.parse_struct(is_public)?;
                 s.decorators = decorators;
                 Ok(Item::Struct(s))
             }
             TokenKind::Enum => {
-                // Decorators not supported on enums yet
-                drop(decorators);
-                Ok(Item::Enum(self.parse_enum()?))
+                self.reject_decorators(&decorators, AnnotationTarget::Enum)?;
+                Ok(Item::Enum(self.parse_enum(is_public)?))
             }
             TokenKind::Interface => {
-                // Decorators not supported on interfaces
-                drop(decorators);
-                Ok(Item::Interface(self.parse_interface()?))
+                self.reject_decorators(&decorators, AnnotationTarget::Interface)?;
+                Ok(Item::Interface(self.parse_interface(is_public)?))
             }
-            TokenKind::Import => {
-                // Decorators not supported on imports
-                drop(decorators);
+            TokenKind::Use | TokenKind::Import => {
+                self.reject_decorators(&decorators, AnnotationTarget::Import)?;
                 Ok(Item::Import(self.parse_import()?))
             }
-            TokenKind::Policy => {
-                // Decorators not supported on policy blocks
-                drop(decorators);
-                Ok(Item::Policy(self.parse_policy()?))
-            }
             TokenKind::Impl => {
+                self.reject_decorators(&decorators, AnnotationTarget::Impl)?;
+                if is_public {
+                    return Err(CompilerError::new(
+                        ErrorCode::UnexpectedToken,
+                        "`pub` is not allowed on an impl block; mark its methods `pub` instead",
+                        pub_span,
+                    )
+                    .with_suggestion("usage: impl Name { pub fn method(self) { ... } }"));
+                }
                 let mut impl_block = self.parse_impl()?;
                 impl_block.decorators = decorators;
                 Ok(Item::Impl(impl_block))
             }
             _ => {
+                if is_public {
+                    return Err(CompilerError::new(
+                        ErrorCode::UnexpectedToken,
+                        "`pub` can only decorate fn, struct, enum, interface, const and static declarations",
+                        pub_span,
+                    )
+                    .with_suggestion("usage: pub fn name(...) / pub struct Name { ... }"));
+                }
                 // Treat as statement - decorators not supported
-                drop(decorators);
+                self.reject_decorators(&decorators, AnnotationTarget::Function)?;
                 let stmt = self.parse_statement()?;
                 Ok(Item::Statement(stmt))
             }
@@ -99,7 +87,7 @@ impl ParserItems for Parser {
 
     // === Decorators ===
 
-    fn parse_decorators(&mut self) -> ParseResult<Vec<Decorator>> {
+    pub(crate) fn parse_decorators(&mut self) -> ParseResult<Vec<Decorator>> {
         let mut decorators = Vec::new();
 
         while self.check(TokenKind::At) {
@@ -153,7 +141,42 @@ impl ParserItems for Parser {
         }
 
         let end = self.prev_span();
-        Ok(Decorator::with_args(name, args, start.merge(&end)))
+        Ok(Decorator::with_args(name, args, start.merge(end)))
+    }
+
+    /// Validate annotations against the central registry
+    /// (`doo_core::annotations`). Unknown names, misplaced annotations
+    /// and malformed argument lists are hard errors — nothing is
+    /// silently dropped.
+    pub(crate) fn check_decorators(
+        &self,
+        decorators: &[Decorator],
+        target: AnnotationTarget,
+    ) -> ParseResult<()> {
+        for d in decorators {
+            let arg_is_string: Vec<bool> = d
+                .args
+                .iter()
+                .map(|a| matches!(a.kind, ExprKind::StrLit(_)))
+                .collect();
+            if let Err(e) = doo_core::annotations::validate(&d.name, &arg_is_string, target) {
+                let mut err = CompilerError::new(ErrorCode::InvalidDecoratorSyntax, e.message(), d.span);
+                if !e.suggestion().is_empty() {
+                    err = err.with_suggestion(e.suggestion());
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Declarations that support no annotation at all.
+    pub(crate) fn reject_decorators(
+        &self,
+        decorators: &[Decorator],
+        target: AnnotationTarget,
+    ) -> ParseResult<()> {
+        self.check_decorators(decorators, target)
     }
 
     // === Declarations ===
@@ -164,7 +187,7 @@ impl ParserItems for Parser {
     ///   const MaxItems = 10
     ///   const FreePlan = "free"
     ///   const Regions = { "us": "us-west1" }
-    fn parse_const(&mut self) -> ParseResult<ConstDecl> {
+    pub(crate) fn parse_const(&mut self, is_public: bool) -> ParseResult<ConstDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Const)?;
 
@@ -201,7 +224,7 @@ impl ParserItems for Parser {
         })?;
 
         let end = self.prev_span();
-        Ok(ConstDecl::new(name, value, start.merge(&end)))
+        Ok(ConstDecl::with_visibility(name, value, start.merge(end), is_public))
     }
 
     /// Parse `static Name: Type` — runtime global variable declaration.
@@ -214,8 +237,8 @@ impl ParserItems for Parser {
     ///   - Declared at top-level only
     ///   - Type annotation is required
     ///   - Set exactly once in main(), immutable after
-    ///   - PascalCase = public, camelCase = private
-    fn parse_static(&mut self) -> ParseResult<StaticDecl> {
+    ///   - `pub` exposes it; otherwise it is private to its module
+    pub(crate) fn parse_static(&mut self, is_public: bool) -> ParseResult<StaticDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Static)?;
 
@@ -240,11 +263,22 @@ impl ParserItems for Parser {
         let type_expr = self.parse_type_expr()?;
 
         let end = self.prev_span();
-        Ok(StaticDecl::new(name, type_expr, start.merge(&end)))
+        Ok(StaticDecl::with_visibility(name, type_expr, start.merge(end), is_public))
     }
 
-    fn parse_function(&mut self) -> ParseResult<FunctionDecl> {
+    pub(crate) fn parse_function(
+        &mut self,
+        decorators: Vec<Decorator>,
+    ) -> ParseResult<FunctionDecl> {
         let start = self.current_span();
+
+        // `pub fn` — the single source of visibility (no name-casing rules).
+        let is_public = if self.check(TokenKind::Pub) {
+            self.advance();
+            true
+        } else {
+            false
+        };
 
         // Handle `async fn` — consume `async` if present
         let is_async = if self.check(TokenKind::Async) {
@@ -264,7 +298,7 @@ impl ParserItems for Parser {
 
         // Parameters
         self.expect(TokenKind::LParen)?;
-        let params = self.parse_param_list()?;
+        let (params, param_muts) = self.parse_param_list_with_muts()?;
         self.expect(TokenKind::RParen)?;
 
         // Return type and error type
@@ -296,7 +330,7 @@ impl ParserItems for Parser {
                     Some(types.remove(0))
                 } else {
                     let end = self.prev_span();
-                    Some(TypeExpr::new(TypeExprKind::Tuple(types), start.merge(&end)))
+                    Some(TypeExpr::new(TypeExprKind::Tuple(types), start.merge(end)))
                 };
 
                 // Check for error type after return type
@@ -318,11 +352,49 @@ impl ParserItems for Parser {
             (None, None)
         };
 
+        // Bodyless declarations: @extern (FFI) and @intrinsic
+        // (compiler-lowered, like Rust's #[rustc_intrinsic]).
+        let is_extern = decorators
+            .iter()
+            .any(|d| d.name == "extern" || d.name == "intrinsic");
+
         // Body - either block or expression function
         self.fn_depth += 1;
-        let (body, is_expr_fn) = if self.check(TokenKind::FatArrow) {
+        let (body, is_expr_fn) = if is_extern {
+            // @extern (and @intrinsic) functions are DECLARATIONS: the
+            // implementation is the foreign function (or the compiler).
+            // A body here would be silently dead text — it is a hard
+            // error, never discarded.
+            if self.check(TokenKind::FatArrow) {
+                return Err(CompilerError::new(
+                    ErrorCode::InvalidDecorator,
+                    format!(
+                        "function '{}' is `@extern`/`@intrinsic`: it is a declaration and cannot have a default body",
+                        name
+                    ),
+                    self.current_span(),
+                )
+                .with_suggestion(format!("declare it with `;`: `pub fn {}(…) -> …;`", name)));
+            } else if self.check(TokenKind::LBrace) {
+                return Err(CompilerError::new(
+                    ErrorCode::InvalidDecorator,
+                    format!(
+                        "function '{}' is `@extern`/`@intrinsic`: it is a declaration and cannot have a body",
+                        name
+                    ),
+                    self.current_span(),
+                )
+                .with_suggestion(format!("declare it with `;`: `pub fn {}(…) -> …;`", name)));
+            } else {
+                if self.check(TokenKind::Semi) {
+                    self.advance();
+                }
+                (Vec::new(), false)
+            }
+        } else if self.check(TokenKind::FatArrow) {
+            // ... rest of the function remains exactly as it is
+            // ... rest of the function remains the same
             self.advance();
-            // Parse comma-separated expressions for tuple returns (same as parse_return)
             let mut values = Vec::new();
             values.push(self.parse_expression()?);
             while self.check(TokenKind::Comma) {
@@ -345,33 +417,35 @@ impl ParserItems for Parser {
         self.fn_depth -= 1;
 
         let end = self.prev_span();
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
+        self.check_decorators(&decorators, if associated_type.is_some() {
+            AnnotationTarget::Method
+        } else {
+            AnnotationTarget::Function
+        })?;
 
         Ok(FunctionDecl {
             name,
             is_public,
             type_params,
             params,
+            param_muts,
             return_type,
             error_type,
             body,
-            decorators: Vec::new(),
+            decorators, // Use the decorators passed into the function
             receiver,
             associated_type,
             is_expr_fn,
             is_async,
-            span: start.merge(&end),
+            span: start.merge(end),
         })
     }
 
     fn parse_function_name(&mut self) -> ParseResult<(String, Option<String>, Option<String>)> {
         let first = self.expect_ident()?;
 
-        if self.check(TokenKind::Dot) {
+        // Support both `.` and `::` for method definitions
+        if self.check(TokenKind::Dot) || self.check(TokenKind::ColonColon) {
             self.advance();
             let method_name = self.expect_ident()?;
 
@@ -440,7 +514,7 @@ impl ParserItems for Parser {
             params.push(TypeParam {
                 name,
                 constraint,
-                span: param_span.merge(&end),
+                span: param_span.merge(end),
             });
 
             if !self.check(TokenKind::Gt) {
@@ -461,11 +535,28 @@ impl ParserItems for Parser {
     }
 
     fn parse_param_list(&mut self) -> ParseResult<Vec<(String, Option<TypeExpr>)>> {
+        let (params, _muts) = self.parse_param_list_with_muts()?;
+        Ok(params)
+    }
+
+    /// Parse a parameter list, also reporting each parameter's
+    /// declared mutability (`mut self` / `mut x: T`).
+    fn parse_param_list_with_muts(
+        &mut self,
+    ) -> ParseResult<(Vec<(String, Option<TypeExpr>)>, Vec<bool>)> {
         let mut params = Vec::new();
+        let mut muts: Vec<bool> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
 
         while !self.check(TokenKind::RParen) && !self.is_at_end() {
             let param_span = self.current_span();
+
+            // Handle `mut` keyword for mutable parameters (e.g., `mut self`, `mut x: Int`)
+            let is_mut = self.check(TokenKind::Mut);
+            if is_mut {
+                self.advance();
+            }
+
             let name = self.expect_ident()?;
 
             // Check for duplicate parameter names
@@ -486,16 +577,17 @@ impl ParserItems for Parser {
             };
 
             params.push((name, type_ann));
+            muts.push(is_mut);
 
             if !self.check(TokenKind::RParen) {
                 self.expect(TokenKind::Comma)?;
             }
         }
 
-        Ok(params)
+        Ok((params, muts))
     }
 
-    fn parse_struct(&mut self) -> ParseResult<StructDecl> {
+    pub(crate) fn parse_struct(&mut self, is_public: bool) -> ParseResult<StructDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Struct)?;
 
@@ -529,11 +621,12 @@ impl ParserItems for Parser {
         self.expect(TokenKind::RBrace)?;
         let end = self.prev_span();
 
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
+        // Field visibility (language spec §Visibility): a `pub struct`
+        // exposes its fields unless a field is marked `#name`; a private
+        // struct keeps every field private to its module.
+        for field in &mut fields {
+            field.is_public = is_public && field.is_public;
+        }
 
         Ok(StructDecl {
             name,
@@ -541,12 +634,21 @@ impl ParserItems for Parser {
             type_params,
             fields,
             decorators: Vec::new(),
-            span: start.merge(&end),
+            span: start.merge(end),
         })
     }
 
     fn parse_field_decl(&mut self) -> ParseResult<FieldDecl> {
         let start = self.current_span();
+
+        // `#name: T` marks a field private (the only `#` form here: a
+        // struct body holds field declarations only, never a set literal).
+        let is_private = if self.check(TokenKind::Hash) {
+            self.advance();
+            true
+        } else {
+            false
+        };
 
         let name = self.expect_ident()?;
 
@@ -563,6 +665,7 @@ impl ParserItems for Parser {
 
         // Parse decorators AFTER type expression (e.g., `Email: Str @email`)
         let decorators = self.parse_decorators()?;
+        self.check_decorators(&decorators, AnnotationTarget::Field)?;
 
         // Default value
         let default = if self.check(TokenKind::Eq) {
@@ -573,28 +676,23 @@ impl ParserItems for Parser {
         };
 
         let end = self.prev_span();
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
 
         Ok(FieldDecl {
             name,
             type_expr,
-            is_public,
+            is_public: !is_private,
             is_optional,
             default,
             decorators,
-            span: start.merge(&end),
+            span: start.merge(end),
         })
     }
 
-    fn parse_impl(&mut self) -> ParseResult<ImplDecl> {
+    pub(crate) fn parse_impl(&mut self) -> ParseResult<ImplDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Impl)?;
 
-        let struct_name = self.expect_ident().map_err(|_| {
+        let mut struct_name = self.expect_ident().map_err(|_| {
             CompilerError::new(
                 ErrorCode::ExpectedIdentifier,
                 "expected struct name after `impl`",
@@ -602,6 +700,20 @@ impl ParserItems for Parser {
             )
             .with_suggestion("usage: impl StructName { fn method(self) -> ... }")
         })?;
+
+        // Support module paths: impl Module::Struct { ... }
+        while self.check(TokenKind::ColonColon) {
+            self.advance();
+            let next = self.expect_ident()?;
+            struct_name = format!("{}::{}", struct_name, next);
+        }
+
+        // Generic impl: impl Array<T> { ... }
+        // The impl's type parameters are in scope for EVERY method —
+        // exactly like Rust (impl<T> Vec<T>: methods see T without
+        // redeclaring it). They are merged into each method's
+        // type_params after parsing, deduplicated by name.
+        let impl_type_params = self.parse_type_params()?;
 
         self.expect(TokenKind::LBrace).map_err(|_| {
             CompilerError::new(
@@ -615,8 +727,10 @@ impl ParserItems for Parser {
         let mut seen_methods: HashSet<String> = HashSet::new();
 
         while !self.check(TokenKind::RBrace) && !self.is_at_end() {
-            // Each method must start with `fn`
-            let mut func = self.parse_function().map_err(|e| {
+            // Parse decorators before method (supports @extern inside impl blocks)
+            let method_decorators = self.parse_decorators()?;
+
+            let mut func = self.parse_function(method_decorators).map_err(|e| {
                 CompilerError::new(
                     ErrorCode::UnexpectedToken,
                     format!("invalid method in impl {}: {}", struct_name, e.message),
@@ -627,18 +741,24 @@ impl ParserItems for Parser {
             // Set the associated type for the method
             func.associated_type = Some(struct_name.clone());
 
-            // Verify method has 'self' as first parameter
-            if func.params.is_empty() || func.params[0].0 != "self" {
-                return Err(CompilerError::new(
-                    ErrorCode::MissingFunctionBody,
-                    format!(
-                        "method '{}' in impl {} must have 'self' as its first parameter",
-                        func.name, struct_name
-                    ),
-                    func.span,
-                )
-                .with_suggestion(format!("add `self` parameter: fn {}(self, ...)", func.name)));
+            // Merge impl-level type parameters into the method's scope.
+            // Method-declared params (fn map<U>) come after, dedup by name.
+            if !impl_type_params.is_empty() {
+                let mut merged = impl_type_params.clone();
+                for tp in func.type_params.drain(..) {
+                    if !merged.iter().any(|m| m.name == tp.name) {
+                        merged.push(tp);
+                    }
+                }
+                func.type_params = merged;
             }
+
+            // Methods MAY take `self` (instance method, called on a value)
+            // or omit it (associated function, called on the type — like
+            // Rust's Vec::new). The distinction is resolved at call sites
+            // by the receiver: lowercase value = instance, PascalCase
+            // type name = associated (Core Decision §1 makes this
+            // deterministic, never a heuristic).
 
             // Check for duplicate method names
             if !seen_methods.insert(func.name.clone()) {
@@ -662,19 +782,48 @@ impl ParserItems for Parser {
         })?;
 
         let end = self.prev_span();
+
+        let mut impl_type_params: Vec<TypeParam> = Vec::new();
+        if self.check(TokenKind::Lt) {
+            self.advance();
+            loop {
+                let tok = self.current().clone();
+                let tp_span = tok.span;
+                let tp_name = tok.text.clone();
+                impl_type_params.push(TypeParam {
+                    name: tp_name,
+                    constraint: None,
+                    span: tp_span,
+                });
+                self.advance();
+                if self.check(TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if self.check(TokenKind::Gt) {
+                self.advance();
+            }
+        }
+
         Ok(ImplDecl {
             struct_name,
+            type_params: impl_type_params,
             methods,
             decorators: Vec::new(),
-            span: start.merge(&end),
+            span: start.merge(end),
         })
     }
 
-    fn parse_enum(&mut self) -> ParseResult<EnumDecl> {
+    pub(crate) fn parse_enum(&mut self, is_public: bool) -> ParseResult<EnumDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Enum)?;
 
         let name = self.expect_ident()?;
+
+        // Support generic enums: enum Option<T> { ... }
+        let _ = self.parse_type_params()?;
 
         let mut seen_variants: HashSet<String> = HashSet::new();
 
@@ -692,7 +841,6 @@ impl ParserItems for Parser {
                     .with_suggestion(format!("rename one of the '{}' variants", variant.name)));
                 }
                 v.push(variant);
-                // Accept both comma `,` and pipe `|` as variant separators for inline enums
                 while self.check(TokenKind::Comma) || self.check(TokenKind::Or) {
                     self.advance();
                     let variant = self.parse_variant_decl()?;
@@ -710,7 +858,6 @@ impl ParserItems for Parser {
                     v.push(variant);
                 }
             }
-            // Optional semicolon at end of inline decl
             if self.check(TokenKind::Semi) {
                 self.advance();
             }
@@ -729,7 +876,6 @@ impl ParserItems for Parser {
                     .with_suggestion(format!("rename one of the '{}' variants", variant.name)));
                 }
                 v.push(variant);
-                // Allow optional commas in block too
                 if self.check(TokenKind::Comma) {
                     self.advance();
                 }
@@ -739,17 +885,12 @@ impl ParserItems for Parser {
         };
 
         let end = self.prev_span();
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
 
         Ok(EnumDecl {
             name,
             is_public,
             variants,
-            span: start.merge(&end),
+            span: start.merge(end),
         })
     }
 
@@ -772,29 +913,44 @@ impl ParserItems for Parser {
                 Some(types.remove(0))
             } else {
                 let end = self.prev_span();
-                Some(TypeExpr::new(TypeExprKind::Tuple(types), start.merge(&end)))
+                Some(TypeExpr::new(TypeExprKind::Tuple(types), start.merge(end)))
             }
         } else {
             None
         };
 
-        // Parse decorators on variants (e.g. @inherits(User))
+        // Parse decorators on variants — none is registered for variants
+        // yet, so the registry rejects every one of them.
         let decorators = self.parse_decorators()?;
+        self.check_decorators(&decorators, AnnotationTarget::Variant)?;
 
         let end = self.prev_span();
         Ok(VariantDecl {
             name,
             payload,
             decorators,
-            span: start.merge(&end),
+            span: start.merge(end),
         })
     }
 
-    fn parse_interface(&mut self) -> ParseResult<InterfaceDecl> {
+    pub(crate) fn parse_interface(&mut self, is_public: bool) -> ParseResult<InterfaceDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Interface)?;
 
         let name = self.expect_ident()?;
+
+        // Interfaces are not generic yet (`interface Box<T>`).
+        if self.check(TokenKind::Lt) {
+            return Err(CompilerError::new(
+                ErrorCode::InvalidDecorator,
+                format!(
+                    "generic interfaces are not supported yet: `interface {}<T>` — \
+                     write one interface per instantiation or use concrete types",
+                    name
+                ),
+                self.current_span(),
+            ));
+        }
         self.expect(TokenKind::LBrace)?;
 
         let mut methods = Vec::new();
@@ -815,17 +971,11 @@ impl ParserItems for Parser {
         self.expect(TokenKind::RBrace)?;
         let end = self.prev_span();
 
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
-
         Ok(InterfaceDecl {
             name,
             is_public,
             methods,
-            span: start.merge(&end),
+            span: start.merge(end),
         })
     }
 
@@ -835,9 +985,23 @@ impl ParserItems for Parser {
 
         let name = self.expect_ident()?;
 
+        // Generic interface methods are not part of the language yet.
+        // Point at the construct instead of failing on the next token.
+        if self.check(TokenKind::Lt) {
+            return Err(CompilerError::new(
+                ErrorCode::InvalidDecorator,
+                format!(
+                    "generic interface methods are not supported yet: `fn {}<T>(...)` — \
+                     write the interface per instantiation or use concrete types",
+                    name
+                ),
+                self.current_span(),
+            ));
+        }
+
         // Parameters
         self.expect(TokenKind::LParen)?;
-        let params = self.parse_param_list()?;
+        let (params, _param_muts) = self.parse_param_list_with_muts()?;
         self.expect(TokenKind::RParen)?;
 
         // Return type and error type (same as function parsing)
@@ -858,7 +1022,7 @@ impl ParserItems for Parser {
                     Some(types.remove(0))
                 } else {
                     let end = self.prev_span();
-                    Some(TypeExpr::new(TypeExprKind::Tuple(types), start.merge(&end)))
+                    Some(TypeExpr::new(TypeExprKind::Tuple(types), start.merge(end)))
                 };
                 let err_type = if self.check(TokenKind::Bang) {
                     self.advance();
@@ -887,13 +1051,22 @@ impl ParserItems for Parser {
             params,
             return_type,
             error_type,
-            span: start.merge(&end),
+            span: start.merge(end),
         })
     }
 
-    fn parse_import(&mut self) -> ParseResult<ImportDecl> {
+    /// Parse `use path` (the authoritative keyword) and the legacy
+    /// spelling `import path` — one grammar, two keywords.
+    pub(crate) fn parse_import(&mut self) -> ParseResult<ImportDecl> {
         let start = self.current_span();
-        self.expect(TokenKind::Import)?;
+        if !self.check(TokenKind::Use) && !self.check(TokenKind::Import) {
+            return Err(CompilerError::new(
+                ErrorCode::UnexpectedToken,
+                "expected `use`",
+                start,
+            ));
+        }
+        self.advance();
 
         // Parse path: std::io::File or std::Math::{Abs, Pow}
         let mut path = vec![self.expect_ident()?];
@@ -908,7 +1081,7 @@ impl ParserItems for Parser {
                     items: Vec::new(),
                     alias: None,
                     wildcard: true,
-                    span: start.merge(&end),
+                    span: start.merge(end),
                 });
             }
 
@@ -933,7 +1106,7 @@ impl ParserItems for Parser {
                 items: Vec::new(),
                 alias,
                 wildcard: false,
-                span: start.merge(&end),
+                span: start.merge(end),
             });
         }
 
@@ -971,88 +1144,7 @@ impl ParserItems for Parser {
             items,
             alias: None,
             wildcard: false,
-            span: start.merge(&end),
+            span: start.merge(end),
         })
-    }
-
-    // === RBAC Policy ===
-
-    /// Parse a `policy PolicyName for StructName { action: rule, ... }` block.
-    ///
-    /// Rules are parsed as free-form expressions and serialised to a canonical
-    /// string understood by the FFI runtime:
-    ///   - `public`           → "public"
-    ///   - `authenticated`    → "authenticated"
-    ///   - `own`              → "own"
-    ///   - `Role::Admin`      → "Admin"
-    ///   - `a | b`            → "a|b"
-    ///   - `a & b`            → "a&b"
-    fn parse_policy(&mut self) -> ParseResult<PolicyDecl> {
-        let start = self.current_span();
-        self.expect(TokenKind::Policy)?;
-
-        let name = self.expect_ident()?;
-        self.expect(TokenKind::For)?;
-        let for_struct = self.expect_ident()?;
-        self.expect(TokenKind::LBrace)?;
-
-        let mut rules: Vec<(String, String)> = Vec::new();
-        while !self.check(TokenKind::RBrace) && !self.is_at_end() {
-            let action = self.expect_ident()?;
-            self.expect(TokenKind::Colon)?;
-            let rule_str = self.parse_policy_rule()?;
-            rules.push((action, rule_str));
-            // Optional trailing comma
-            if self.check(TokenKind::Comma) {
-                self.advance();
-            }
-        }
-
-        self.expect(TokenKind::RBrace)?;
-        let end = self.prev_span();
-
-        let mut decl = PolicyDecl::new(name, for_struct, start.merge(&end));
-        decl.rules = rules;
-        Ok(decl)
-    }
-
-    /// Parse a policy rule expression and serialise it to a canonical string.
-    ///
-    /// Grammar (simple recursive descent):
-    ///   rule  = term (('|' | '&') term)*
-    ///   term  = ident ('::' ident)?   -- e.g. Role::Admin, public, own, authenticated
-    fn parse_policy_rule(&mut self) -> ParseResult<String> {
-        // Canonical serialization (single source of truth):
-        // - no whitespace
-        // - Role::Variant lowered to "Variant" by parse_policy_term
-        // - operators preserved in source order
-        let mut result = self.parse_policy_term()?;
-
-        while self.check(TokenKind::Or) || self.check(TokenKind::And) {
-            if self.check(TokenKind::Or) {
-                self.advance();
-                result.push('|');
-            } else {
-                self.advance();
-                result.push('&');
-            }
-            result.push_str(&self.parse_policy_term()?);
-        }
-
-        Ok(result)
-    }
-
-    /// Parse a single policy term: an identifier, optionally qualified with `::`.
-    /// Examples: `public`, `authenticated`, `own`, `Role::Admin`, `Role::User`
-    fn parse_policy_term(&mut self) -> ParseResult<String> {
-        let first = self.expect_ident()?;
-        if self.check(TokenKind::ColonColon) {
-            self.advance();
-            let variant = self.expect_ident()?;
-            // Discard the enum name prefix — the FFI matches on variant name only
-            Ok(variant)
-        } else {
-            Ok(first)
-        }
     }
 }

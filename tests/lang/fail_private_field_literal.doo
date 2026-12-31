@@ -1,0 +1,9 @@
+// vis_private_field_literal.doo — a struct literal may initialise only
+// public fields.
+// REJECT: PRIVATE ITEM ACCESS
+use helpers::PubPoint
+
+fn main() -> Int {
+    let p = PubPoint { x: 1, secret: 2 };
+    return 0;
+}

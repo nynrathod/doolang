@@ -1,16 +1,11 @@
-//! # Type Registry - Single Source of Truth
+//! # Type Registry
 //!
-//! All types in the Doo compiler flow through this registry.
-//! This is the ONLY place where types are defined.
-//!
-//! ## Design Philosophy
-//!
-//! - **Centralized**: One registry, all types
-//! - **TypeId-based**: Fast lookup, cheap copies
-//! - **Interned**: Types are stored once, referenced by ID
-//! - **Extensible**: Easy to add new primitive or composite types
+//! The central registry for all types in the Doo compiler.
+//! Types are identified by a 4-byte `TypeId`.
 
-use crate::doo_debug;
+use crate::symbol::Symbol;
+use crate::types::composite::{EnumDef, FunctionSig, InterfaceDef, StructDef};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -19,21 +14,15 @@ use std::collections::HashMap;
 // ============================================================================
 
 /// Platform-specific type sizes and alignment info.
-/// Used for correct ABI computation across different targets.
 #[derive(Debug, Clone, Copy)]
 pub struct TargetDataLayout {
-    /// Pointer size in bytes (4 for 32-bit, 8 for 64-bit)
     pub pointer_size: usize,
-    /// i64 size in bytes (always 8)
     pub i64_size: usize,
-    /// f64 size in bytes (always 8)
     pub f64_size: usize,
-    /// Natural alignment in bytes
     pub alignment: usize,
 }
 
 impl TargetDataLayout {
-    /// Create layout for 64-bit targets (x86_64, aarch64)
     pub fn x86_64() -> Self {
         Self {
             pointer_size: 8,
@@ -43,7 +32,6 @@ impl TargetDataLayout {
         }
     }
 
-    /// Create layout for 32-bit targets (wasm32, arm32)
     pub fn wasm32() -> Self {
         Self {
             pointer_size: 4,
@@ -52,91 +40,23 @@ impl TargetDataLayout {
             alignment: 4,
         }
     }
-
-    /// Detect layout for the current compilation target.
-    pub fn for_current_target() -> Self {
-        // Check if a cross-compilation target is set
-        if let Ok(target) = std::env::var("DOO_TARGET") {
-            if target.contains("wasm32") || target.contains("arm32") || target.contains("i686") {
-                return Self::wasm32();
-            }
-        }
-        // Default to host architecture
-        if cfg!(target_pointer_width = "32") {
-            Self::wasm32()
-        } else {
-            Self::x86_64()
-        }
-    }
-}
-
-impl Default for TargetDataLayout {
-    fn default() -> Self {
-        Self::for_current_target()
-    }
 }
 
 // ============================================================================
 // Type IDs
 // ============================================================================
 
-/// Unique identifier for a type.
-/// This is the ONLY way to reference types throughout the compiler.
-/// Using a newtype for type safety instead of bare u32.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+/// Unique identifier for a type (4 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TypeId(pub u32);
 
 impl TypeId {
-    /// Create a new TypeId from a u32
     pub const fn new(id: u32) -> Self {
         Self(id)
     }
-
-    /// Get the raw u32 value
-    pub const fn raw(&self) -> u32 {
+    pub const fn raw(self) -> u32 {
         self.0
     }
-}
-
-impl From<u32> for TypeId {
-    fn from(id: u32) -> Self {
-        Self(id)
-    }
-}
-
-impl From<TypeId> for u32 {
-    fn from(id: TypeId) -> Self {
-        id.0
-    }
-}
-
-impl std::ops::AddAssign<u32> for TypeId {
-    fn add_assign(&mut self, rhs: u32) {
-        self.0 += rhs;
-    }
-}
-
-impl std::ops::Add<u32> for TypeId {
-    type Output = Self;
-    fn add(self, rhs: u32) -> Self {
-        Self(self.0 + rhs)
-    }
-}
-
-/// Reserved TypeIds for built-in types
-pub mod builtin {
-    use super::TypeId;
-
-    pub const VOID: TypeId = TypeId(0);
-    pub const BOOL: TypeId = TypeId(1);
-    pub const INT: TypeId = TypeId(2);
-    pub const FLOAT: TypeId = TypeId(3);
-    pub const STR: TypeId = TypeId(4);
-    pub const ANY: TypeId = TypeId(5);
-    pub const ERROR: TypeId = TypeId(6);
-
-    // Reserved range for primitives: 0-99
-    pub const PRIMITIVE_END: u32 = 99;
 }
 
 // ============================================================================
@@ -144,61 +64,48 @@ pub mod builtin {
 // ============================================================================
 
 /// The kind of a type - what category it belongs to.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TypeKind {
-    /// Void (no value)
-    Void,
-    /// Boolean
+    // Primitives
     Bool,
-    /// 64-bit signed integer
+    Char,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
     Int,
-    /// 64-bit float
-    Float,
-    /// UTF-8 string
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    UInt,
+    Float32,
+    Float64,
     Str,
-    /// Array of elements
+    Void,
+    Never,
+
+    // Collections
     Array { element: TypeId },
-    /// Map from keys to values
     Map { key: TypeId, value: TypeId },
-    /// Optional value (T?)
-    Optional { inner: TypeId },
-    /// Result type (T ! E)
-    Result { ok: TypeId, err: TypeId },
-    /// Tuple of types
+    Set { element: TypeId },
     Tuple { elements: Vec<TypeId> },
-    /// Struct with named fields
-    /// Fields are (name, type_id, is_public)
-    /// field_json_names: Doo field name → JSON key name (from @json("key") annotation)
-    Struct {
-        name: String,
-        fields: Vec<(String, TypeId, bool)>,
-        /// Maps Doo field name → JSON key name override (only populated when @json is used)
-        field_json_names: std::collections::HashMap<String, String>,
-    },
-    /// Enum with variants
-    Enum {
-        name: String,
-        variants: Vec<(String, Option<TypeId>)>,
-    },
-    /// Interface type (like Go interface / Rust trait)
-    /// Methods: (name, param_types, return_type, error_type)
-    Interface {
-        name: String,
-        methods: Vec<(String, Vec<TypeId>, Option<TypeId>, Option<TypeId>)>,
-    },
-    /// Function type
-    Function {
-        params: Vec<TypeId>,
-        returns: TypeId,
-    },
-    /// Reference to a named type (before resolution)
-    TypeRef { name: String },
-    /// Any type (for JSON.parse, etc.)
-    Any,
-    /// Error type
-    Error,
-    /// Generic type parameter placeholder (substituted during monomorphization)
-    TypeParam { name: String },
+
+    // Composites
+    Struct { def: StructDef },
+    Enum { def: EnumDef },
+    Interface { def: InterfaceDef },
+    Function { sig: FunctionSig },
+    Optional { inner: TypeId },
+    Result { ok: TypeId, err: TypeId },
+    Box { inner: TypeId },
+
+    // Compiler Internal
+    TypeRef { name: Symbol },   // Unresolved named type
+    TypeParam { name: Symbol }, // Generic placeholder <T>
+    SelfType,                   // Self in impl blocks
+    Any,                        // Dynamic type
+    Error,                      // Error recovery type
 }
 
 // ============================================================================
@@ -206,85 +113,50 @@ pub enum TypeKind {
 // ============================================================================
 
 /// Complete information about a type.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct TypeInfo {
-    /// The type's unique ID
     pub id: TypeId,
-    /// The kind of type
     pub kind: TypeKind,
-    /// Display name (for error messages)
     pub name: String,
 }
 
 impl TypeInfo {
-    /// Check if this type is Copy (can be copied without cloning)
+    /// Check if this type is Copy (bitwise copyable).
     pub fn is_copy(&self) -> bool {
-        matches!(
-            self.kind,
-            TypeKind::Void
-                | TypeKind::Bool
-                | TypeKind::Int
-                | TypeKind::Float
-                | TypeKind::Interface { .. }
-                | TypeKind::TypeParam { .. } // Type params are opaque; treat as copy-safe placeholder
-        )
+        match &self.kind {
+            TypeKind::Str | TypeKind::Void | TypeKind::Never => false,
+            TypeKind::Array { .. } | TypeKind::Map { .. } | TypeKind::Set { .. } => false,
+            TypeKind::Struct { .. } | TypeKind::Enum { .. } | TypeKind::Box { .. } => false,
+            TypeKind::Function { .. } | TypeKind::Interface { .. } => false,
+            _ => true,
+        }
     }
 
-    /// Check if this type needs Drop cleanup
+    /// Check if this type needs Drop cleanup.
     pub fn needs_drop(&self) -> bool {
         !self.is_copy()
     }
 
-    /// Get size in bytes (for ABI) — assumes 64-bit target.
-    pub fn size_bytes(&self) -> usize {
-        self.size_bytes_for_target(&TargetDataLayout::x86_64())
-    }
-
-    /// Get size in bytes for a specific target architecture.
-    pub fn size_bytes_for_target(&self, target: &TargetDataLayout) -> usize {
+    /// Names under which inherent `impl` methods are registered.
+    ///
+    /// Collection types use the std type name (`Array`, `Map`, …) rather than
+    /// the display name (`[Int]`), matching `library/std/*.doo` impl blocks.
+    pub fn inherent_impl_names(&self) -> Vec<String> {
         match &self.kind {
-            TypeKind::Void => 0,
-            TypeKind::Bool => 1,
-            TypeKind::Int => target.i64_size,
-            TypeKind::Float => target.f64_size,
-            TypeKind::Str => target.pointer_size * 2, // ptr + len
-            TypeKind::Array { .. } => target.pointer_size * 2 + target.i64_size, // ptr + len + cap
-            TypeKind::Map { .. } => target.pointer_size, // ptr to hashmap
-            TypeKind::Optional { .. } => target.alignment + target.pointer_size, // tag + value
-            TypeKind::Result { .. } => target.alignment + target.pointer_size * 2, // tag + ok + err
-            TypeKind::Tuple { elements } => elements.len() * target.alignment,
-            TypeKind::Struct { fields, .. } => fields.len() * target.alignment,
-            TypeKind::Enum { .. } => target.alignment + target.pointer_size, // tag + max payload
-            TypeKind::Interface { .. } => target.pointer_size * 2, // data ptr + vtable ptr (fat pointer)
-            TypeKind::Function { .. } => target.pointer_size,      // function pointer
-            TypeKind::TypeRef { .. } => target.pointer_size,       // Will be resolved
-            TypeKind::Any => target.alignment + target.pointer_size, // tag + ptr
-            TypeKind::Error => target.pointer_size * 2,            // ptr + len
-            TypeKind::TypeParam { .. } => target.pointer_size,     // Placeholder
-        }
-    }
-
-    /// Get LLVM type name
-    pub fn llvm_type(&self) -> &'static str {
-        match &self.kind {
-            TypeKind::Void => "void",
-            TypeKind::Bool => "i1",
-            TypeKind::Int => "i64",
-            TypeKind::Float => "double",
-            TypeKind::Str => "ptr",
-            TypeKind::Array { .. } => "ptr",
-            TypeKind::Map { .. } => "ptr",
-            TypeKind::Optional { .. } => "ptr",
-            TypeKind::Result { .. } => "ptr",
-            TypeKind::Tuple { .. } => "ptr",
-            TypeKind::Struct { .. } => "ptr",
-            TypeKind::Enum { .. } => "ptr",
-            TypeKind::Interface { .. } => "ptr",
-            TypeKind::Function { .. } => "ptr", // function pointer
-            TypeKind::TypeRef { .. } => "ptr",  // Will be resolved
-            TypeKind::Any => "ptr",
-            TypeKind::Error => "ptr",
-            TypeKind::TypeParam { .. } => "ptr", // Resolved before codegen
+            TypeKind::Array { .. } => vec!["Array".to_string()],
+            TypeKind::Map { .. } => vec!["Map".to_string()],
+            TypeKind::Set { .. } => vec!["Set".to_string()],
+            TypeKind::Optional { .. } => vec!["Option".to_string(), "Optional".to_string()],
+            TypeKind::Result { .. } => vec!["Result".to_string()],
+            TypeKind::Struct { def } => vec![def.name.resolve().to_string()],
+            TypeKind::Enum { def } => vec![def.name.resolve().to_string()],
+            _ => {
+                if self.name.is_empty() {
+                    vec![self.kind.kind_name().to_string()]
+                } else {
+                    vec![self.name.clone()]
+                }
+            }
         }
     }
 }
@@ -294,401 +166,523 @@ impl TypeInfo {
 // ============================================================================
 
 /// The central type registry - SINGLE SOURCE OF TRUTH for all types.
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct TypeRegistry {
-    /// All registered types
-    types: HashMap<TypeId, TypeInfo>,
-    /// Name to ID lookup for named types
+    types: FxHashMap<TypeId, TypeInfo>,
     name_to_id: HashMap<String, TypeId>,
-    /// Next available type ID
     next_id: TypeId,
+    /// Specialized struct → (generic struct name, type args in declaration
+    /// order). The SINGLE SOURCE OF TRUTH for generic instantiation —
+    /// written by both annotation-driven specialization
+    /// (lookup_or_specialize) and literal-driven specialization
+    /// (monomorphization), read by method resolution and unification.
+    struct_type_args: FxHashMap<TypeId, (String, Vec<TypeId>)>,
+    /// Generic struct → declared type-parameter names in order. Needed to
+    /// map positional type arguments (`Array<Int>`) to parameter names.
+    generic_struct_params: FxHashMap<TypeId, Vec<String>>,
+    /// Structs that declare a `drop` method (see `mark_has_drop_method`).
+    drop_method_structs: FxHashSet<String>,
 }
 
 impl TypeRegistry {
-    /// Create a new registry with built-in types
     pub fn new() -> Self {
         let mut registry = Self {
-            types: HashMap::new(),
+            types: FxHashMap::default(),
             name_to_id: HashMap::new(),
-            next_id: TypeId(builtin::PRIMITIVE_END + 1),
+            next_id: TypeId(100), // 0-99 reserved for builtins
+            struct_type_args: FxHashMap::default(),
+            generic_struct_params: FxHashMap::default(),
+            drop_method_structs: FxHashSet::default(),
         };
 
-        // Register built-in primitives
-        registry.register_builtin(builtin::VOID, "Void", TypeKind::Void);
-        registry.register_builtin(builtin::BOOL, "Bool", TypeKind::Bool);
-        registry.register_builtin(builtin::INT, "Int", TypeKind::Int);
-        registry.register_builtin(builtin::FLOAT, "Float", TypeKind::Float);
-        registry.register_builtin(builtin::STR, "Str", TypeKind::Str);
-        registry.register_builtin(builtin::ANY, "Any", TypeKind::Any);
-        registry.register_builtin(builtin::ERROR, "Error", TypeKind::Error);
-
+        registry.register_builtins();
         registry
     }
 
-    /// Register a built-in type with a specific ID
-    fn register_builtin(&mut self, id: TypeId, name: &str, kind: TypeKind) {
-        let info = TypeInfo {
-            id,
-            kind,
-            name: name.to_string(),
-        };
-        self.types.insert(id, info);
-        self.name_to_id.insert(name.to_string(), id);
+    fn register_builtins(&mut self) {
+        let builtins = [
+            (TypeId(1), "Bool", TypeKind::Bool),
+            (TypeId(2), "Char", TypeKind::Char),
+            (TypeId(3), "Int8", TypeKind::Int8),
+            (TypeId(4), "Int16", TypeKind::Int16),
+            (TypeId(5), "Int32", TypeKind::Int32),
+            (TypeId(6), "Int64", TypeKind::Int64),
+            (TypeId(7), "Int", TypeKind::Int),
+            (TypeId(8), "UInt8", TypeKind::UInt8),
+            (TypeId(9), "UInt16", TypeKind::UInt16),
+            (TypeId(10), "UInt32", TypeKind::UInt32),
+            (TypeId(11), "UInt64", TypeKind::UInt64),
+            (TypeId(12), "UInt", TypeKind::UInt),
+            (TypeId(13), "Float32", TypeKind::Float32),
+            (TypeId(14), "Float64", TypeKind::Float64),
+            (TypeId(15), "Str", TypeKind::Str),
+            (TypeId(16), "Void", TypeKind::Void),
+            (TypeId(17), "Never", TypeKind::Never),
+            (TypeId(18), "Any", TypeKind::Any),
+            (TypeId(19), "Error", TypeKind::Error),
+        ];
+
+        for (id, name, kind) in builtins {
+            let info = TypeInfo {
+                id,
+                kind,
+                name: name.to_string(),
+            };
+            self.types.insert(id, info);
+            self.name_to_id.insert(name.to_string(), id);
+        }
+
+        // Add type aliases so the registry returns the correct TypeId
+        self.name_to_id
+            .insert("Float".to_string(), builtin::FLOAT64);
+        self.name_to_id.insert("String".to_string(), builtin::STR);
     }
 
-    /// Register a new type and return its ID
+    /// Register a new type and return its ID.
     pub fn register(&mut self, name: &str, kind: TypeKind) -> TypeId {
-        // Check if already registered
         if let Some(&id) = self.name_to_id.get(name) {
             return id;
         }
-
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id.0 += 1;
 
         let info = TypeInfo {
             id,
             kind,
             name: name.to_string(),
         };
-
         self.types.insert(id, info);
         self.name_to_id.insert(name.to_string(), id);
-
         id
     }
 
+    /// Declare a named type placeholder (for recursive types).
     pub fn declare_named(&mut self, name: &str) -> TypeId {
-        if let Some(&id) = self.name_to_id.get(name) {
-            return id;
-        }
         self.register(
             name,
             TypeKind::TypeRef {
-                name: name.to_string(),
+                name: Symbol::intern(name),
             },
         )
     }
 
-    pub fn define_struct(
-        &mut self,
-        name: &str,
-        fields: Vec<(String, TypeId, bool)>,
-        field_json_names: std::collections::HashMap<String, String>,
-    ) -> TypeId {
-        let id = self.declare_named(name);
-        if std::env::var(crate::constants::env_vars::DOO_DEBUG_TYPES).is_ok() {}
+    /// Define a struct type.
+    ///
+    /// If `name` already identifies a language primitive (e.g. `Str`), keep
+    /// that type. Methods attach through `impl Str` — same as Rust's `impl str`.
+    pub fn define_struct(&mut self, def: StructDef) -> TypeId {
+        let name = def.name.resolve().to_string();
+        if let Some(id) = self.existing_language_type(&name) {
+            return id;
+        }
+        let id = self.declare_named(&name);
         if let Some(info) = self.types.get_mut(&id) {
-            info.kind = TypeKind::Struct {
-                name: name.to_string(),
-                fields,
-                field_json_names,
-            };
-            info.name = name.to_string();
+            info.kind = TypeKind::Struct { def };
         }
         id
     }
 
-    pub fn define_enum(&mut self, name: &str, variants: Vec<(String, Option<TypeId>)>) -> TypeId {
-        let id = self.declare_named(name);
-        if std::env::var(crate::constants::env_vars::DOO_DEBUG_TYPES).is_ok() {
-            doo_debug!(
-                "TYPES",
-                "define_enum '{}' with id={:?}, variants={:?}",
-                name,
-                id,
-                variants.iter().map(|(n, _)| n).collect::<Vec<_>>()
-            );
+    /// Define an enum type.
+    pub fn define_enum(&mut self, def: EnumDef) -> TypeId {
+        let name = def.name.resolve().to_string();
+        if let Some(id) = self.existing_language_type(&name) {
+            return id;
         }
+        let id = self.declare_named(&name);
         if let Some(info) = self.types.get_mut(&id) {
-            info.kind = TypeKind::Enum {
-                name: name.to_string(),
-                variants,
-            };
-            info.name = name.to_string();
+            info.kind = TypeKind::Enum { def };
         }
         id
     }
 
-    /// Register an array type
+    /// True when `name` already maps to a primitive / collection kind that
+    /// std must not replace with a user struct or enum.
+    fn existing_language_type(&self, name: &str) -> Option<TypeId> {
+        let id = self.lookup(name)?;
+        let info = self.types.get(&id)?;
+        match &info.kind {
+            TypeKind::TypeRef { .. } | TypeKind::Struct { .. } | TypeKind::Enum { .. } => None,
+            _ => Some(id),
+        }
+    }
+
+    /// Define an interface type.
+    pub fn define_interface(&mut self, def: InterfaceDef) -> TypeId {
+        let name = def.name.resolve().to_string();
+        let id = self.declare_named(&name);
+        if let Some(info) = self.types.get_mut(&id) {
+            info.kind = TypeKind::Interface { def };
+        }
+        id
+    }
+
+    /// Register an array type `[T]`.
     pub fn register_array(&mut self, element: TypeId) -> TypeId {
-        let name = format!(
-            "[{}]",
-            self.get(element)
-                .map(|t| &t.name)
-                .unwrap_or(&"?".to_string())
-        );
+        let name = format!("[{}]", self.display_name(element));
         self.register(&name, TypeKind::Array { element })
     }
 
-    /// Register a map type
+    /// Register a map type `{K: V}`.
     pub fn register_map(&mut self, key: TypeId, value: TypeId) -> TypeId {
-        let key_name = self
-            .get(key)
-            .map(|t| &t.name)
-            .unwrap_or(&"?".to_string())
-            .clone();
-        let val_name = self
-            .get(value)
-            .map(|t| &t.name)
-            .unwrap_or(&"?".to_string())
-            .clone();
-        let name = format!("Map<{}, {}>", key_name, val_name);
+        let name = format!(
+            "Map<{}, {}>",
+            self.display_name(key),
+            self.display_name(value)
+        );
         self.register(&name, TypeKind::Map { key, value })
     }
 
+    /// Register a set type `{T}`.
+    pub fn register_set(&mut self, element: TypeId) -> TypeId {
+        let name = format!("Set<{}>", self.display_name(element));
+        self.register(&name, TypeKind::Set { element })
+    }
+
+    /// Register a tuple type `(T1, T2, ...)`.
     pub fn register_tuple(&mut self, elements: Vec<TypeId>) -> TypeId {
-        let parts: Vec<String> = elements
-            .iter()
-            .map(|id| {
-                self.get(*id)
-                    .map(|t| t.name.clone())
-                    .unwrap_or_else(|| "?".to_string())
-            })
-            .collect();
+        let parts: Vec<String> = elements.iter().map(|e| self.display_name(*e)).collect();
         let name = format!("({})", parts.join(", "));
         self.register(&name, TypeKind::Tuple { elements })
     }
 
-    pub fn register_function(&mut self, params: Vec<TypeId>, returns: TypeId) -> TypeId {
-        let params_s: Vec<String> = params
-            .iter()
-            .map(|id| {
-                self.get(*id)
-                    .map(|t| t.name.clone())
-                    .unwrap_or_else(|| "?".to_string())
-            })
-            .collect();
-        let returns_s = self
-            .get(returns)
-            .map(|t| t.name.clone())
-            .unwrap_or_else(|| "?".to_string());
-        let name = format!("({}) -> {}", params_s.join(", "), returns_s);
-        self.register(&name, TypeKind::Function { params, returns })
+    /// Register a function type `(Params) -> Ret`.
+    pub fn register_function(&mut self, sig: FunctionSig) -> TypeId {
+        let params: Vec<String> = sig.params.iter().map(|p| self.display_name(*p)).collect();
+        let name = format!(
+            "fn({}) -> {}",
+            params.join(", "),
+            self.display_name(sig.return_type)
+        );
+        self.register(&name, TypeKind::Function { sig })
     }
 
-    /// Register an optional type
+    /// Find the TypeId of Optional<inner> WITHOUT registering one.
+    /// Returns None when no such optional exists yet.
+    pub fn lookup_optional(&self, inner: TypeId) -> Option<TypeId> {
+        let name = format!("{}?", self.display_name(inner));
+        self.lookup(&name)
+    }
+
+
     pub fn register_optional(&mut self, inner: TypeId) -> TypeId {
-        let name = format!(
-            "{}?",
-            self.get(inner).map(|t| &t.name).unwrap_or(&"?".to_string())
-        );
+        let name = format!("{}?", self.display_name(inner));
         self.register(&name, TypeKind::Optional { inner })
     }
 
-    /// Register a result type
+    /// Register a result type `T ! E`.
     pub fn register_result(&mut self, ok: TypeId, err: TypeId) -> TypeId {
-        let ok_name = self
-            .get(ok)
-            .map(|t| &t.name)
-            .unwrap_or(&"?".to_string())
-            .clone();
-        let err_name = self
-            .get(err)
-            .map(|t| &t.name)
-            .unwrap_or(&"?".to_string())
-            .clone();
-        let name = format!("{} ! {}", ok_name, err_name);
+        let name = format!("{} ! {}", self.display_name(ok), self.display_name(err));
         self.register(&name, TypeKind::Result { ok, err })
     }
 
-    /// Register a type parameter placeholder.
-    /// Returns a unique TypeId for this type param within the current generic scope.
+    /// Register a box type `Box<T>`.
+    pub fn register_box(&mut self, inner: TypeId) -> TypeId {
+        let name = format!("Box<{}>", self.display_name(inner));
+        self.register(&name, TypeKind::Box { inner })
+    }
+
+    /// Register a generic type parameter `<T>`.
+    ///
+    /// The TypeId is indexed under BOTH the plain name and the
+    /// monomorphizer's lookup key — one TypeId, two keys. This is the
+    /// single source of truth that keeps generic substitution maps and
+    /// direct lookups resolving to the same parameter identity.
     pub fn register_type_param(&mut self, name: &str) -> TypeId {
-        let tp_name = format!("__typeparam_{}", name);
-        if let Some(&id) = self.name_to_id.get(&tp_name) {
-            return id;
-        }
-        self.register(
-            &tp_name,
-            TypeKind::TypeParam {
-                name: name.to_string(),
-            },
-        )
-    }
-
-    /// Check if a TypeId refers to a type parameter.
-    pub fn is_type_param(&self, id: TypeId) -> bool {
-        self.get(id)
-            .map(|info| matches!(info.kind, TypeKind::TypeParam { .. }))
-            .unwrap_or(false)
-    }
-
-    /// Get the type parameter name if this TypeId is a TypeParam.
-    pub fn type_param_name(&self, id: TypeId) -> Option<&str> {
-        self.get(id).and_then(|info| match &info.kind {
-            TypeKind::TypeParam { name } => Some(name.as_str()),
-            _ => None,
-        })
-    }
-
-    /// Register a struct type
-    pub fn register_struct(
-        &mut self,
-        name: &str,
-        fields: Vec<(String, TypeId, bool)>,
-        field_json_names: std::collections::HashMap<String, String>,
-    ) -> TypeId {
-        self.register(
-            name,
-            TypeKind::Struct {
-                name: name.to_string(),
-                fields,
-                field_json_names,
-            },
-        )
-    }
-
-    /// Register an enum type
-    pub fn register_enum(&mut self, name: &str, variants: Vec<(String, Option<TypeId>)>) -> TypeId {
-        self.register(
-            name,
-            TypeKind::Enum {
-                name: name.to_string(),
-                variants,
-            },
-        )
-    }
-
-    /// Define (or re-define) an interface type by name.
-    /// Methods: (name, param_types, return_type, error_type)
-    pub fn define_interface(
-        &mut self,
-        name: &str,
-        methods: Vec<(String, Vec<TypeId>, Option<TypeId>, Option<TypeId>)>,
-    ) -> TypeId {
-        let id = self.declare_named(name);
-        if std::env::var(crate::constants::env_vars::DOO_DEBUG_TYPES).is_ok() {}
-        if let Some(info) = self.types.get_mut(&id) {
-            info.kind = TypeKind::Interface {
-                name: name.to_string(),
-                methods,
-            };
-            info.name = name.to_string();
-        }
+        let sym = Symbol::intern(name);
+        let id = self.register(name, TypeKind::TypeParam { name: sym });
+        let mangled_key = format!("__typeparam_{}", name);
+        self.name_to_id.insert(mangled_key, id);
         id
     }
 
-    /// Register an interface type (without re-defining)
-    pub fn register_interface(
-        &mut self,
-        name: &str,
-        methods: Vec<(String, Vec<TypeId>, Option<TypeId>, Option<TypeId>)>,
-    ) -> TypeId {
-        self.register(
-            name,
-            TypeKind::Interface {
-                name: name.to_string(),
-                methods,
-            },
-        )
+    /// Define a generic struct and record its type-parameter declaration
+    /// order, so positional type arguments (`Array<Int>`) can be mapped to
+    /// parameter names during specialization.
+    pub fn define_generic_struct(&mut self, def: StructDef, type_params: Vec<String>) -> TypeId {
+        let id = self.define_struct(def);
+        self.generic_struct_params.insert(id, type_params);
+        id
     }
 
-    /// Get type info by ID
+    /// Record the generic origin and type arguments of a specialized
+    /// struct. Every specialization created anywhere registers here —
+    /// this map is the single source of truth for generic instantiation.
+    pub fn set_struct_type_args(&mut self, id: TypeId, generic_name: &str, args: Vec<TypeId>) {
+        self.struct_type_args
+            .insert(id, (generic_name.to_string(), args));
+    }
+
+    /// The generic origin and type arguments of a specialized struct:
+    /// `Some(("Array", [Int]))` for `Array__Int`. Returns a clone so
+    /// callers never hold a borrow of the registry.
+    pub fn struct_type_args(&self, id: TypeId) -> Option<(String, Vec<TypeId>)> {
+        self.struct_type_args.get(&id).cloned()
+    }
+
+    /// Declared type-parameter names of a generic struct, in order.
+    pub fn generic_struct_params(&self, id: TypeId) -> Option<Vec<String>> {
+        self.generic_struct_params.get(&id).cloned()
+    }
+
+    /// Find or create the concrete specialization of a generic struct for
+    /// the given type arguments: `Array<Int>` → `Array__Int`.
+    ///
+    /// Substitution matches type parameters BY NAME (a parameter's TypeId
+    /// may be registered under more than one key) and recurses through
+    /// composite field types. Reuses an existing specialization registered
+    /// under the same mangled name.
+    pub fn lookup_or_specialize(
+        &mut self,
+        generic_name: &str,
+        arg_tids: &[TypeId],
+    ) -> Option<TypeId> {
+        let generic_id = self.lookup(generic_name)?;
+        let params: Vec<String> = self.generic_struct_params.get(&generic_id)?.clone();
+        if params.len() != arg_tids.len() {
+            // Arity mismatch — the caller reports a precise diagnostic;
+            // here it means no specialization is possible.
+            return None;
+        }
+
+        // Inside generic code the arguments may themselves be type
+        // parameters (e.g. `Array<T>` in array.doo's own methods, or
+        // `Array<U>` for a method's U-param result). Collapsing to the
+        // generic loses WHICH param the instantiation names — and with
+        // it, return-type substitution (map<U>'s Array<U> result would
+        // re-specialize against the wrong ambient param). Instead the
+        // instantiation is registered as a DEFERRED specialization
+        // whose recorded args still name the type params, so a later
+        // substitute with {U → Int} resolves it to Array__Int.
+        if arg_tids.iter().any(|&a| {
+            matches!(
+                self.types.get(&a).map(|i| &i.kind),
+                Some(TypeKind::TypeParam { .. })
+            )
+        }) {
+            let deferred_name = format!(
+                "{}__{}",
+                generic_name,
+                arg_tids
+                    .iter()
+                    .map(|&t| self.display_name(t))
+                    .collect::<Vec<_>>()
+                    .join("_")
+            );
+            if let Some(existing) = self.lookup(&deferred_name) {
+                return Some(existing);
+            }
+            let generic_info = match self.types.get(&generic_id) {
+                Some(i) => i,
+                None => return Some(generic_id),
+            };
+            let mut new_def = match &generic_info.kind {
+                TypeKind::Struct { def } => def.clone(),
+                _ => return Some(generic_id),
+            };
+            new_def.name = Symbol::intern(&deferred_name);
+            // Fields substitute by param name — a TypeParam arg maps to
+            // itself, so the fields keep the generic shape.
+            let mut subst: FxHashMap<String, TypeId> = FxHashMap::default();
+            for (p, &a) in params.iter().zip(arg_tids.iter()) {
+                subst.insert(p.clone(), a);
+            }
+            for field in &mut new_def.fields {
+                field.type_id = self.substitute_params_by_name(field.type_id, &subst);
+            }
+            let spec_id = self.define_struct(new_def);
+            self.struct_type_args
+                .insert(spec_id, (generic_name.to_string(), arg_tids.to_vec()));
+            return Some(spec_id);
+        }
+
+        let mut subst: FxHashMap<String, TypeId> = FxHashMap::default();
+        for (p, &a) in params.iter().zip(arg_tids.iter()) {
+            subst.insert(p.clone(), a);
+        }
+
+        // Same mangled-name convention as literal-driven specialization —
+        // one convention, both paths meet in the registry.
+        let type_names: Vec<String> = arg_tids.iter().map(|&t| self.display_name(t)).collect();
+        let mangled = format!("{}__{}", generic_name, type_names.join("_"));
+        if let Some(existing) = self.lookup(&mangled) {
+            return Some(existing);
+        }
+
+        // Build the specialized struct: clone the generic definition and
+        // substitute TypeParam-typed fields.
+        let generic_info = self.types.get(&generic_id)?;
+        let mut new_def = match &generic_info.kind {
+            TypeKind::Struct { def } => def.clone(),
+            _ => return None,
+        };
+        new_def.name = Symbol::intern(&mangled);
+        for field in &mut new_def.fields {
+            field.type_id = self.substitute_params_by_name(field.type_id, &subst);
+        }
+
+        let spec_id = self.define_struct(new_def);
+        self.struct_type_args
+            .insert(spec_id, (generic_name.to_string(), arg_tids.to_vec()));
+        Some(spec_id)
+    }
+
+    /// Substitute TypeParam-typed (and composite-nested) type ids by
+    /// parameter NAME. Private helper of lookup_or_specialize.
+    fn substitute_params_by_name(
+        &mut self,
+        tid: TypeId,
+        subst: &FxHashMap<String, TypeId>,
+    ) -> TypeId {
+        let kind = match self.types.get(&tid) {
+            Some(info) => info.kind.clone(),
+            None => return tid,
+        };
+        match kind {
+            TypeKind::TypeParam { name } => match subst.get(name.resolve()) {
+                Some(&replacement) => replacement,
+                None => tid,
+            },
+            TypeKind::Array { element } => {
+                let ne = self.substitute_params_by_name(element, subst);
+                if ne == element {
+                    tid
+                } else {
+                    self.register_array(ne)
+                }
+            }
+            TypeKind::Map { key, value } => {
+                let nk = self.substitute_params_by_name(key, subst);
+                let nv = self.substitute_params_by_name(value, subst);
+                if nk == key && nv == value {
+                    tid
+                } else {
+                    self.register_map(nk, nv)
+                }
+            }
+            TypeKind::Set { element } => {
+                let ne = self.substitute_params_by_name(element, subst);
+                if ne == element {
+                    tid
+                } else {
+                    self.register_set(ne)
+                }
+            }
+            TypeKind::Tuple { elements } => {
+                let new_elems: Vec<TypeId> = elements
+                    .iter()
+                    .map(|&e| self.substitute_params_by_name(e, subst))
+                    .collect();
+                if new_elems == elements {
+                    tid
+                } else {
+                    self.register_tuple(new_elems)
+                }
+            }
+            TypeKind::Optional { inner } => {
+                let ni = self.substitute_params_by_name(inner, subst);
+                if ni == inner {
+                    tid
+                } else {
+                    self.register_optional(ni)
+                }
+            }
+            TypeKind::Result { ok, err } => {
+                let no = self.substitute_params_by_name(ok, subst);
+                let ne = self.substitute_params_by_name(err, subst);
+                if no == ok && ne == err {
+                    tid
+                } else {
+                    self.register_result(no, ne)
+                }
+            }
+            TypeKind::Box { inner } => {
+                let ni = self.substitute_params_by_name(inner, subst);
+                if ni == inner {
+                    tid
+                } else {
+                    self.register_box(ni)
+                }
+            }
+            // Structs and enums own their own type parameters — not
+            // substituted from this scope.
+            _ => tid,
+        }
+    }
+
+    /// Structs that declare a `drop` method. A destructor opts a type
+    /// out of Copy (Rust: `Drop` and `Copy` are mutually exclusive) —
+    /// the ownership analysis reads this set through `has_drop_method`.
+    pub fn mark_has_drop_method(&mut self, struct_name: &str) {
+        self.drop_method_structs.insert(struct_name.to_string());
+    }
+
+    pub fn has_drop_method(&self, struct_name: &str) -> bool {
+        self.drop_method_structs.contains(struct_name)
+    }
+
+    /// Get type info by ID.
     pub fn get(&self, id: TypeId) -> Option<&TypeInfo> {
         self.types.get(&id)
     }
 
-    /// Lookup type by name
+    /// Lookup type by name.
     pub fn lookup(&self, name: &str) -> Option<TypeId> {
         self.name_to_id.get(name).copied()
     }
 
-    /// Get all registered type IDs
+    /// Get a human-readable display name for a TypeId.
+    pub fn display_name(&self, id: TypeId) -> String {
+        self.types
+            .get(&id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("T{}", id.0))
+    }
+
+    /// Check if a type is Copy.
+    pub fn is_copy(&self, id: TypeId) -> bool {
+        self.types.get(&id).map(|t| t.is_copy()).unwrap_or(false)
+    }
+
+    /// Check if a type needs Drop.
+    pub fn needs_drop(&self, id: TypeId) -> bool {
+        self.types.get(&id).map(|t| t.needs_drop()).unwrap_or(true)
+    }
+
+    /// Iterate over all registered type IDs.
     pub fn all_type_ids(&self) -> impl Iterator<Item = TypeId> + '_ {
         self.types.keys().copied()
     }
 
-    /// Get a human-readable display name for a TypeId.
-    /// Returns the registered name (e.g., "Int", "Str", "MyStruct") or
-    /// falls back to "T{id}" if the TypeId is unregistered.
-    pub fn display_name(&self, id: TypeId) -> String {
-        self.get(id)
-            .map(|info| info.name.clone())
-            .unwrap_or_else(|| format!("T{}", id.0))
-    }
-
-    /// Check if a type is Copy (bitwise copyable)
-    pub fn is_copy(&self, id: TypeId) -> bool {
-        self.get(id).map(|t| t.is_copy()).unwrap_or(false)
-    }
-
-    /// Check if a type needs Drop
-    pub fn needs_drop(&self, id: TypeId) -> bool {
-        self.get(id).map(|t| t.needs_drop()).unwrap_or(true)
-    }
-
-    /// Check type compatibility
+    /// Check type compatibility (structural).
     pub fn is_compatible(&self, actual: TypeId, expected: TypeId) -> bool {
         if actual == expected {
             return true;
         }
 
-        // Any is compatible with everything
-        if actual == builtin::ANY || expected == builtin::ANY {
+        // Any accepts everything
+        if actual == TypeId(18) || expected == TypeId(18) {
             return true;
         }
 
-        // nil (VOID) is compatible with any Optional type
-        if actual == builtin::VOID {
-            if let Some(e) = self.get(expected) {
-                if matches!(e.kind, TypeKind::Optional { .. }) {
-                    return true;
+        // TypeRef resolution
+        if let Some(info) = self.get(actual) {
+            if let TypeKind::TypeRef { name } = &info.kind {
+                if let Some(&resolved_id) = self.name_to_id.get(name.resolve()) {
+                    if resolved_id != actual {
+                        return self.is_compatible(resolved_id, expected);
+                    }
                 }
             }
         }
 
-        // Check structural compatibility
-        match (self.get(actual), self.get(expected)) {
-            (Some(a), Some(e)) => {
-                match (&a.kind, &e.kind) {
-                    // Array covariance
-                    (TypeKind::Array { element: a_elem }, TypeKind::Array { element: e_elem }) => {
-                        self.is_compatible(*a_elem, *e_elem)
-                    }
-                    // Map covariance
-                    (
-                        TypeKind::Map {
-                            key: a_key,
-                            value: a_val,
-                        },
-                        TypeKind::Map {
-                            key: e_key,
-                            value: e_val,
-                        },
-                    ) => self.is_compatible(*a_key, *e_key) && self.is_compatible(*a_val, *e_val),
-                    // Optional covariance
-                    (
-                        TypeKind::Optional { inner: a_inner },
-                        TypeKind::Optional { inner: e_inner },
-                    ) => self.is_compatible(*a_inner, *e_inner),
-                    // T is assignable to Optional<T>
-                    (_, TypeKind::Optional { inner: e_inner }) => {
-                        self.is_compatible(actual, *e_inner)
-                    }
-                    // A concrete type is compatible with an interface if it satisfies it.
-                    // Full satisfaction checking is done in type_check.rs.
-                    // For the registry, any type is tentatively compatible with an interface;
-                    // the type checker validates actual method satisfaction.
-                    (_, TypeKind::Interface { .. }) => true,
-                    // An interface is compatible with itself
-                    (TypeKind::Interface { .. }, TypeKind::Interface { .. }) => actual == expected,
-                    // TypeRef resolves to actual type (guard against self-referential TypeRefs)
-                    (TypeKind::TypeRef { name }, _) => self
-                        .lookup(name)
-                        .filter(|&id| id != actual)
-                        .map(|id| self.is_compatible(id, expected))
-                        .unwrap_or(false),
-                    (_, TypeKind::TypeRef { name }) => self
-                        .lookup(name)
-                        .filter(|&id| id != expected)
-                        .map(|id| self.is_compatible(actual, id))
-                        .unwrap_or(false),
-                    _ => false,
-                }
+        // Optional compatibility: T is assignable to T?
+        if let Some(info) = self.get(expected) {
+            if let TypeKind::Optional { inner } = &info.kind {
+                return self.is_compatible(actual, *inner);
             }
-            _ => false,
         }
+
+        false
     }
 }
 
@@ -698,70 +692,28 @@ impl Default for TypeRegistry {
     }
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
+/// Reserved TypeIds for built-in types
+pub mod builtin {
+    use super::TypeId;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_builtin_types() {
-        let reg = TypeRegistry::new();
-
-        assert!(reg.get(builtin::INT).is_some());
-        assert!(reg.get(builtin::STR).is_some());
-        assert!(reg.get(builtin::BOOL).is_some());
-
-        assert_eq!(reg.lookup("Int"), Some(builtin::INT));
-        assert_eq!(reg.lookup("Str"), Some(builtin::STR));
-    }
-
-    #[test]
-    fn test_is_copy() {
-        let reg = TypeRegistry::new();
-
-        assert!(reg.is_copy(builtin::INT));
-        assert!(reg.is_copy(builtin::FLOAT));
-        assert!(reg.is_copy(builtin::BOOL));
-        assert!(!reg.is_copy(builtin::STR)); // Strings are not Copy
-    }
-
-    #[test]
-    fn test_register_array() {
-        let mut reg = TypeRegistry::new();
-
-        let int_array = reg.register_array(builtin::INT);
-        assert!(reg.get(int_array).is_some());
-
-        let info = reg.get(int_array).unwrap();
-        assert!(matches!(info.kind, TypeKind::Array { element } if element == builtin::INT));
-    }
-
-    #[test]
-    fn test_register_struct() {
-        let mut reg = TypeRegistry::new();
-
-        let user_id = reg.register_struct(
-            "User",
-            vec![
-                ("id".to_string(), builtin::INT, false),
-                ("name".to_string(), builtin::STR, false),
-            ],
-            std::collections::HashMap::new(),
-        );
-
-        assert!(reg.get(user_id).is_some());
-        assert_eq!(reg.lookup("User"), Some(user_id));
-    }
-
-    #[test]
-    fn test_type_compatibility() {
-        let reg = TypeRegistry::new();
-
-        assert!(reg.is_compatible(builtin::INT, builtin::INT));
-        assert!(!reg.is_compatible(builtin::INT, builtin::STR));
-        assert!(reg.is_compatible(builtin::INT, builtin::ANY)); // Any accepts all
-    }
+    pub const VOID: TypeId = TypeId(16);
+    pub const BOOL: TypeId = TypeId(1);
+    pub const CHAR: TypeId = TypeId(2);
+    pub const INT8: TypeId = TypeId(3);
+    pub const INT16: TypeId = TypeId(4);
+    pub const INT32: TypeId = TypeId(5);
+    pub const INT64: TypeId = TypeId(6);
+    pub const INT: TypeId = TypeId(7);
+    pub const UINT8: TypeId = TypeId(8);
+    pub const UINT16: TypeId = TypeId(9);
+    pub const UINT32: TypeId = TypeId(10);
+    pub const UINT64: TypeId = TypeId(11);
+    pub const UINT: TypeId = TypeId(12);
+    pub const FLOAT32: TypeId = TypeId(13);
+    pub const FLOAT64: TypeId = TypeId(14);
+    pub const FLOAT: TypeId = TypeId(14);
+    pub const STR: TypeId = TypeId(15);
+    pub const ANY: TypeId = TypeId(18);
+    pub const ERROR: TypeId = TypeId(19);
+    pub const PRIMITIVE_END: TypeId = TypeId(19);
 }

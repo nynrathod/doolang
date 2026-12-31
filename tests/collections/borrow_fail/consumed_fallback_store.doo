@@ -1,0 +1,11 @@
+// COMPILE-FAIL: a consumed `??` fallback cannot be stored or returned
+// while the view it backs is live (that would create a second owner).
+struct Holder { item: [Int] }
+fn main() -> Int {
+    let mut m: {Int, [Int]} = {};
+    let mut fb: [Int] = [1];
+    let v = m.get(1) ?? fb;
+    let h = Holder { item: fb };
+    println(v.len(), h.item.len());
+    return 0;
+}

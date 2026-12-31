@@ -1,0 +1,24 @@
+// namespace_ok.doo — `::` is the namespace separator: associated
+// functions (`Type::method`) and module functions
+// (`module::function`). `.` is for instance members only.
+//
+// EXPECT output:
+//   size  8
+//   capacity  100
+//   map capacity  50
+//   read  5
+//   mem grow/free ok
+
+fn main() -> Int {
+    let a = Array::with_capacity(100);
+    print("size ", ptr::size_of(Int));
+    print("capacity ", a.capacity());
+    let m = Map::with_capacity(50);
+    print("map capacity ", m.capacity());
+    let p = mem::grow(0, 0, 8, 8);
+    ptr::write(Int, p, 0, 5);
+    print("read ", ptr::read(Int, p, 0));
+    mem::free(p, 8);
+    print("mem grow/free ok");
+    return 0;
+}

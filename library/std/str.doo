@@ -1,0 +1,80 @@
+// Str — one string type. At runtime a Str value IS its null-terminated
+// C-string pointer (the compiler's ABI for the builtin Str kind), so
+// every method is a thin `@extern` declaration with the matching C
+// signature: a Str argument is the data pointer, a Str result is a
+// freshly allocated C string the caller owns, Int is i64, Bool is
+// i32 (0/1).
+//
+// The `len`/`is_empty` fallbacks in codegen (method_call.rs) serve
+// programs that do not `use std::str`; with this module loaded, the
+// declarations below take over through the ordinary FFI call path.
+
+impl Str {
+    @extern("c", "strlen")
+    pub fn len(self) -> Int;
+
+    @extern("doo_core", "doo_string_is_empty")
+    pub fn is_empty(self) -> Bool;
+
+    @extern("doo_core", "doo_string_concat")
+    pub fn concat(self, other: Str) -> Str;
+
+    @extern("doo_core", "doo_string_equals")
+    pub fn equals(self, other: Str) -> Bool;
+
+    @extern("doo_core", "doo_string_clone")
+    pub fn clone(self) -> Str;
+
+    @extern("doo_core", "doo_string_substring")
+    pub fn substring(self, start: Int, end: Int) -> Str;
+
+    @extern("doo_core", "doo_string_index_of")
+    pub fn index_of(self, needle: Str) -> Int;
+
+    @extern("doo_core", "doo_string_to_upper")
+    pub fn to_upper(self) -> Str;
+
+    @extern("doo_core", "doo_string_to_lower")
+    pub fn to_lower(self) -> Str;
+
+    @extern("doo_core", "doo_string_trim")
+    pub fn trim(self) -> Str;
+
+    @extern("doo_core", "doo_string_replace_all")
+    pub fn replace(self, old: Str, new: Str) -> Str;
+
+    @extern("doo_core", "doo_string_contains")
+    pub fn contains(self, needle: Str) -> Bool;
+
+    @extern("doo_core", "doo_string_starts_with")
+    pub fn starts_with(self, prefix: Str) -> Bool;
+
+    @extern("doo_core", "doo_string_ends_with")
+    pub fn ends_with(self, suffix: Str) -> Bool;
+
+    // Built in Doo on the externs above: an Array value cannot cross
+    // the FFI boundary (it is a { data, len, cap } struct), so split
+    // assembles its result through the Array API, like Map::keys does.
+    pub fn split(self, delimiter: Str) -> Array<Str> {
+        let mut parts: Array<Str> = Array::new();
+        if self.len() == 0 {
+            parts.push("");
+            return parts;
+        }
+        if delimiter.len() == 0 {
+            parts.push(self);
+            return parts;
+        }
+        let mut rest = self;
+        for {
+            let idx = rest.index_of(delimiter);
+            if idx < 0 {
+                break;
+            }
+            parts.push(rest.substring(0, idx));
+            rest = rest.substring(idx + delimiter.len(), rest.len());
+        }
+        parts.push(rest);
+        return parts;
+    }
+}

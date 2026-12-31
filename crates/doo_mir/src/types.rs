@@ -22,7 +22,6 @@
 //! **NO IncRef/DecRef** - the compiler decides ownership at analysis time.
 
 use crate::sym::{resolve, Sym};
-use doo_core::doo_debug;
 use doo_core::types::TypeId;
 use std::collections::HashMap;
 
@@ -228,6 +227,11 @@ pub struct MirFunction {
     /// Escape analysis results (populated by optimization pass).
     /// Codegen uses this to decide heap vs stack allocation.
     pub escape_info: Option<crate::optimize::EscapeAnalysisResult>,
+    /// @inline on the source declaration: codegen marks the function
+    /// alwaysinline so every call site inlines it (the general
+    /// capability std table methods use to match hashbrown's
+    /// #[inline] probe loops).
+    pub is_inline: bool,
 }
 
 /// Parameter definition
@@ -283,6 +287,7 @@ impl MirFunction {
             is_async: false,
             captures: Vec::new(),
             escape_info: None,
+            is_inline: false,
         }
     }
 
@@ -467,6 +472,19 @@ pub enum MirInstrKind {
     /// Assign constant or operand to local
     Assign { dest: Sym, value: MirOperand },
 
+    /// Whole-value reassignment of an owned struct-like binding,
+    /// IN PLACE: the value bytes are stored through the binding's
+    /// existing value-slot pointer (`x = __reassign_N` after the
+    /// reassignment-drop transform). Unlike `Assign`, the binding
+    /// keeps its own slot — nothing else aliases the RHS temp's slot
+    /// across loop iterations (the reassignment aliasing defect).
+    /// `ty` is the struct-like TypeId (the store width).
+    AssignInPlace {
+        dest: Sym,
+        src: Sym,
+        ty: doo_core::types::TypeId,
+    },
+
     // ========================================================================
     // Arithmetic & Logic
     // ========================================================================
@@ -486,97 +504,21 @@ pub enum MirInstrKind {
     },
 
     // ========================================================================
-    // Collections
+    // Option (tagged {tag: i64, payload: T})
     // ========================================================================
-    /// Create array
-    ArrayCreate {
+    /// Wrap a value as Some — the tagged Option payload constructor.
+    /// Lowered from the reserved `Some(x)` call.
+    WrapSome {
         dest: Sym,
-        elements: Vec<MirOperand>,
-        elem_type: TypeId,
-    },
-
-    /// Get array element
-    ArrayGet {
-        dest: Sym,
-        array: MirOperand,
-        index: MirOperand,
-        elem_type: TypeId,
-    },
-
-    /// Set array element
-    ArraySet {
-        array: MirOperand,
-        index: MirOperand,
         value: MirOperand,
-        elem_type: TypeId,
+        inner_type: Option<TypeId>,
     },
 
-    /// Get array length
-    ArrayLen { dest: Sym, array: MirOperand },
-
-    /// Check if array contains value
-    ArrayContains {
+    /// The None constant — tag 0, zeroed payload of the inner type.
+    /// Lowered from the reserved `None` expression.
+    WrapNone {
         dest: Sym,
-        array: MirOperand,
-        value: MirOperand,
-        elem_type: TypeId,
-    },
-
-    /// Append value to array (for spread/mutation)
-    ArrayPush {
-        array: MirOperand,
-        value: MirOperand,
-    },
-
-    /// Extend array with another array (for spread)
-    ArrayExtend {
-        array: MirOperand,
-        other: MirOperand,
-        elem_type: TypeId,
-    },
-
-    /// Slice array
-    ArraySlice {
-        dest: Sym,
-        array: MirOperand,
-        start: MirOperand,
-        end: MirOperand,
-        elem_type: TypeId,
-    },
-
-    /// Create map
-    MapCreate {
-        dest: Sym,
-        entries: Vec<(MirOperand, MirOperand)>,
-        key_type: TypeId,
-        val_type: TypeId,
-    },
-
-    /// Get map value
-    MapGet {
-        dest: Sym,
-        map: MirOperand,
-        key: MirOperand,
-        key_type: TypeId,
-        val_type: TypeId,
-    },
-
-    /// Set map value
-    MapSet {
-        map: MirOperand,
-        key: MirOperand,
-        value: MirOperand,
-        key_type: TypeId,
-        val_type: TypeId,
-    },
-
-    /// Check if map contains key
-    MapHas {
-        dest: Sym,
-        map: MirOperand,
-        key: MirOperand,
-        key_type: TypeId,
-        val_type: TypeId,
+        inner_type: Option<TypeId>,
     },
 
     // ========================================================================
@@ -765,6 +707,8 @@ pub enum MirInstrKind {
         value_types: Vec<TypeId>,
         /// When false, no space separator between values (used for string interpolation)
         separator: bool,
+        /// println: emit a trailing newline after the values.
+        newline: bool,
     },
 
     // ========================================================================
@@ -840,6 +784,7 @@ pub enum BinaryOp {
     // Logical
     And,
     Or,
+    BitXor,
     // String
     Concat,
     // Nil coalescing
@@ -881,30 +826,9 @@ impl MirInstr {
             MirInstrKind::Assign { value, .. } => vec![value],
             MirInstrKind::BinaryOp { lhs, rhs, .. } => vec![lhs, rhs],
             MirInstrKind::UnaryOp { operand, .. } => vec![operand],
-            MirInstrKind::ArrayCreate { elements, .. } => elements.iter().collect(),
-            MirInstrKind::ArrayGet { array, index, .. } => vec![array, index],
-            MirInstrKind::ArraySet {
-                array,
-                index,
-                value,
-                ..
-            } => vec![array, index, value],
-            MirInstrKind::ArrayLen { array, .. } => vec![array],
-            MirInstrKind::ArrayContains { array, value, .. } => vec![array, value],
-            MirInstrKind::ArrayPush { array, value } => vec![array, value],
-            MirInstrKind::ArrayExtend { array, other, .. } => vec![array, other],
-            MirInstrKind::ArraySlice {
-                array, start, end, ..
-            } => vec![array, start, end],
 
-            MirInstrKind::MapCreate { entries, .. } => {
-                entries.iter().flat_map(|(k, v)| vec![k, v]).collect()
-            }
-            MirInstrKind::MapGet { map, key, .. } => vec![map, key],
-            MirInstrKind::MapSet {
-                map, key, value, ..
-            } => vec![map, key, value],
-            MirInstrKind::MapHas { map, key, .. } => vec![map, key],
+            MirInstrKind::WrapSome { value, .. } => vec![value],
+            MirInstrKind::WrapNone { .. } => vec![],
             MirInstrKind::StructCreate { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
             MirInstrKind::FieldGet { object, .. } => vec![object],
             MirInstrKind::FieldSet { object, value, .. } => vec![object, value],
@@ -934,11 +858,7 @@ impl MirInstr {
             MirInstrKind::UnwrapOk { value, .. } => vec![value],
             MirInstrKind::UnwrapErr { value, .. } => vec![value],
             MirInstrKind::Cast { value, .. } => vec![value],
-            MirInstrKind::Print {
-                values,
-                value_types: _,
-                separator: _,
-            } => values.iter().collect(),
+            MirInstrKind::Print { values, .. } => values.iter().collect(),
             MirInstrKind::TypeOf { value, .. } => vec![value],
             MirInstrKind::InterfaceConstruct { value, .. } => vec![value],
             MirInstrKind::Panic { message } => vec![message],
@@ -958,6 +878,55 @@ impl MirInstr {
     }
 
     /// Get destination (defined value) if any
+    pub fn kind_name(&self) -> &'static str {
+        match &self.kind {
+            MirInstrKind::Move { .. } => "Move",
+            MirInstrKind::Copy { .. } => "Copy",
+            MirInstrKind::Clone { .. } => "Clone",
+            MirInstrKind::Drop { .. } => "Drop",
+            MirInstrKind::Borrow { .. } => "Borrow",
+            MirInstrKind::Assign { .. } => "Assign",
+            MirInstrKind::AssignInPlace { .. } => "AssignInPlace",
+            MirInstrKind::BinaryOp { .. } => "BinaryOp",
+            MirInstrKind::UnaryOp { .. } => "UnaryOp",
+            MirInstrKind::WrapSome { .. } => "WrapSome",
+            MirInstrKind::WrapNone { .. } => "WrapNone",
+            MirInstrKind::StructCreate { .. } => "StructCreate",
+            MirInstrKind::FieldGet { .. } => "FieldGet",
+            MirInstrKind::FieldSet { .. } => "FieldSet",
+            MirInstrKind::EnumCreate { .. } => "EnumCreate",
+            MirInstrKind::EnumTag { .. } => "EnumTag",
+            MirInstrKind::EnumGetTag { .. } => "EnumGetTag",
+            MirInstrKind::EnumTagEquals { .. } => "EnumTagEquals",
+            MirInstrKind::EnumPayload { .. } => "EnumPayload",
+            MirInstrKind::EnumGetPayload { .. } => "EnumGetPayload",
+            MirInstrKind::TupleCreate { .. } => "TupleCreate",
+            MirInstrKind::TupleGet { .. } => "TupleGet",
+            MirInstrKind::Call { .. } => "Call",
+            MirInstrKind::MethodCall { .. } => "MethodCall",
+            MirInstrKind::FfiCall { .. } => "FfiCall",
+            MirInstrKind::ClosureCreate { .. } => "ClosureCreate",
+            MirInstrKind::ClosureCall { .. } => "ClosureCall",
+            MirInstrKind::WrapOk { .. } => "WrapOk",
+            MirInstrKind::WrapErr { .. } => "WrapErr",
+            MirInstrKind::IsOk { .. } => "IsOk",
+            MirInstrKind::UnwrapOk { .. } => "UnwrapOk",
+            MirInstrKind::UnwrapErr { .. } => "UnwrapErr",
+            MirInstrKind::ManualErrorExtract { .. } => "ManualErrorExtract",
+            MirInstrKind::Cast { .. } => "Cast",
+            MirInstrKind::Print { .. } => "Print",
+            MirInstrKind::TypeOf { .. } => "TypeOf",
+            MirInstrKind::InterfaceConstruct { .. } => "InterfaceConstruct",
+            MirInstrKind::Panic { .. } => "Panic",
+            MirInstrKind::Sleep { .. } => "Sleep",
+            MirInstrKind::Await { .. } => "Await",
+            MirInstrKind::Spawn { .. } => "Spawn",
+            MirInstrKind::ScopeCreate { .. } => "ScopeCreate",
+            MirInstrKind::ScopeSpawn { .. } => "ScopeSpawn",
+            MirInstrKind::ScopeWait { .. } => "ScopeWait",
+        }
+    }
+
     pub fn destination(&self) -> Option<&Sym> {
         match &self.kind {
             MirInstrKind::Move { dest, .. }
@@ -967,14 +936,8 @@ impl MirInstr {
             | MirInstrKind::Assign { dest, .. }
             | MirInstrKind::BinaryOp { dest, .. }
             | MirInstrKind::UnaryOp { dest, .. }
-            | MirInstrKind::ArrayCreate { dest, .. }
-            | MirInstrKind::ArrayGet { dest, .. }
-            | MirInstrKind::ArrayLen { dest, .. }
-            | MirInstrKind::ArrayContains { dest, .. }
-            | MirInstrKind::ArraySlice { dest, .. }
-            | MirInstrKind::MapCreate { dest, .. }
-            | MirInstrKind::MapGet { dest, .. }
-            | MirInstrKind::MapHas { dest, .. }
+            | MirInstrKind::WrapSome { dest, .. }
+            | MirInstrKind::WrapNone { dest, .. }
             | MirInstrKind::StructCreate { dest, .. }
             | MirInstrKind::FieldGet { dest, .. }
             | MirInstrKind::EnumCreate { dest, .. }
@@ -1040,6 +1003,151 @@ impl std::fmt::Display for MirError {
 impl std::error::Error for MirError {}
 
 // ============================================================================
+// Phase 29-31: Monomorphized MIR Types and Instructions
+// ============================================================================
+
+/// Identifier for a basic block in the CFG.
+pub type BlockId = u32;
+
+/// MIR Type System (Phase 29.1)
+/// Monomorphized, concrete types for LLVM codegen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirType {
+    Int,
+    Float,
+    Bool,
+    Str,
+    Void,
+    Never,
+    Char,
+    Ptr(Box<MirType>),
+    Struct {
+        name: Sym,
+        fields: Vec<(Sym, MirType)>,
+    },
+    Enum {
+        name: Sym,
+        variants: Vec<(Sym, Vec<MirType>)>,
+        tag_size: usize,
+    },
+    Array(Box<MirType>),
+    Map {
+        key: Box<MirType>,
+        val: Box<MirType>,
+    },
+    Optional(Box<MirType>),
+    Result {
+        ok: Box<MirType>,
+        err: Box<MirType>,
+    },
+    Tuple(Vec<MirType>),
+    Function {
+        params: Vec<MirType>,
+        ret: Box<MirType>,
+    },
+    Closure {
+        captures: Vec<(Sym, MirType)>,
+        env_ty: Box<MirType>,
+    },
+}
+
+/// MIR Value (Phase 31.1)
+/// Represents an operand in MIR instructions.
+#[derive(Debug, Clone)]
+pub enum MirValue {
+    Local(Sym),
+    Global(Sym),
+    Const(MirConst),
+    Temp(u32),
+}
+
+/// MIR Instruction (Phase 31.1)
+/// Explicit instructions for LLVM codegen.
+#[derive(Debug, Clone)]
+pub enum MirInstruction {
+    // Values
+    LoadLocal(Sym, MirType),
+    StoreLocal(Sym, MirValue),
+    LoadGlobal(Sym, MirType),
+    LoadConst(MirConst),
+
+    // Arithmetic
+    Add(MirValue, MirValue, MirType),
+    Sub(MirValue, MirValue, MirType),
+    Mul(MirValue, MirValue, MirType),
+    Div(MirValue, MirValue, MirType),
+    Mod(MirValue, MirValue, MirType),
+    Neg(MirValue, MirType),
+
+    // Comparison
+    Eq(MirValue, MirValue, MirType),
+    Ne(MirValue, MirValue, MirType),
+    Lt(MirValue, MirValue, MirType),
+    Gt(MirValue, MirValue, MirType),
+    Le(MirValue, MirValue, MirType),
+    Ge(MirValue, MirValue, MirType),
+
+    // Logic
+    And(MirValue, MirValue),
+    Or(MirValue, MirValue),
+    Not(MirValue),
+
+    // Memory
+    Alloc(MirType),
+    HeapAlloc(MirType),
+    HeapFree(MirValue),
+    GetField(MirValue, usize, MirType),
+    SetField(MirValue, usize, MirValue),
+    GetIndex(MirValue, MirValue, MirType),
+    SetIndex(MirValue, MirValue, MirValue),
+
+    // Calls
+    Call {
+        func: MirValue,
+        args: Vec<MirValue>,
+        ret_ty: MirType,
+    },
+    CallExtern {
+        name: Sym,
+        args: Vec<MirValue>,
+        ret_ty: MirType,
+    },
+
+    // Control
+    Jump(BlockId),
+    Branch {
+        cond: MirValue,
+        then_block: BlockId,
+        else_block: BlockId,
+    },
+    Switch {
+        value: MirValue,
+        cases: Vec<(MirConst, BlockId)>,
+        default: BlockId,
+    },
+    Return(MirValue),
+    Unreachable,
+
+    // Drop
+    Drop(MirValue, MirType),
+
+    // Closures
+    MakeClosure {
+        func: Sym,
+        env: Vec<(Sym, MirValue)>,
+    },
+
+    // Async
+    MakeAsync {
+        body: BlockId,
+    },
+    Await(MirValue),
+
+    // Concurrency
+    Spawn(MirValue),
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
@@ -1083,15 +1191,8 @@ mod tests {
             "Assign",
             "BinaryOp",
             "UnaryOp",
-            "ArrayCreate",
-            "ArrayGet",
-            "ArraySet",
-            "ArrayLen",
-            "ArrayContains",
-            "MapCreate",
-            "MapGet",
-            "MapSet",
-            "MapHas",
+            "WrapSome",
+            "WrapNone",
             "StructCreate",
             "FieldGet",
             "FieldSet",

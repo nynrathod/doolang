@@ -1,0 +1,7 @@
+// ns_dot_on_type.doo — `.` never separates a type from its associated
+// function: the separator is `::`.
+// REJECT: is not valid: `.` is for instance members
+fn main() -> Int {
+    let m = Map.new();
+    return 0;
+}

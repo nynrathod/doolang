@@ -1,0 +1,10 @@
+struct Point { x: Int, y: Int, }
+fn main() -> Int {
+    let mut pts: [Point] = [];
+    pts.push(Point { x: 1, y: 10 });
+    let mut c = pts.clone();
+    c[0] = Point { x: 9, y: 90 };
+    println(pts[0].x);
+    println(c[0].x);
+    return 0;
+}

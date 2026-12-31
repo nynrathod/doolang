@@ -1,0 +1,7 @@
+// fail_semi_same_line.doo — semicolons are not required at the end of a
+// line, but several statements on ONE line must be separated by `;`.
+// REJECT: MISSING SEMICOLON
+fn main() -> Int {
+    let x = 1 let y = 2
+    return 0
+}

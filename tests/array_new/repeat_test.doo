@@ -1,0 +1,24 @@
+// [value; count] repeat construction — std Array.repeat path.
+
+fn main() -> Int {
+    let a = [0; 10];
+    print("len:"); println(a.len());
+    print("cap:"); println(a.capacity());
+    print("v0:"); println(a[0]);
+    print("v9:"); println(a[9]);
+    let mut b = [7; 3];
+    b.push(8);
+    print("blen:"); println(b.len());
+    print("b3:"); println(b[3]);
+    let empty = [1; 0];
+    print("elen:"); println(empty.len());
+    let f = [1.5; 2];
+    print("flen:"); println(f.len());
+    print("f1:"); println(f[1]);
+    let flags = [true; 3];
+    print("flags1:"); println(flags[1]);
+    let big = [0; 1000];
+    print("biglen:"); println(big.len());
+    print("biglast:"); println(big[999]);
+    return 0;
+}

@@ -1,0 +1,403 @@
+// Array std test suite — construction, indexing, methods, ownership,
+// nesting, and stress coverage. Exits with the number of failed
+// checks (0 = all passed).
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn check(cond: Bool, name: Str) -> Int {
+    if !cond {
+        print("FAIL: ");
+        println(name);
+        return 1;
+    };
+    return 0;
+}
+
+fn test_construction() -> Int {
+    let mut failed = 0;
+    let empty: [Int] = [];
+    failed = failed + check(empty.len() == 0, "empty literal length");
+    failed = failed + check(empty.is_empty(), "empty literal isEmpty");
+    let one = [42];
+    failed = failed + check(one.len() == 1, "single literal length");
+    let nums = [1, 2, 3];
+    failed = failed + check(nums.len() == 3, "literal length 3");
+    failed = failed + check(nums.capacity() >= 3, "literal preallocates");
+    return failed;
+}
+
+fn test_index_read_write() -> Int {
+    let mut failed = 0;
+    let mut a = [10, 20, 30];
+    failed = failed + check(a[0] == 10, "index read 0");
+    failed = failed + check(a[2] == 30, "index read 2");
+    a[1] = 25;
+    failed = failed + check(a[1] == 25, "index write a[i] = v");
+    a.set(0, 11);
+    failed = failed + check(a[0] == 11, "set method");
+    let mut sum = 0;
+    for idx in 0..a.len() {
+        sum = sum + a[idx];
+    };
+    failed = failed + check(sum == 66, "index iteration sum");
+    let mut total = 0;
+    for n in [1, 2, 3] {
+        total = total + n;
+    };
+    failed = failed + check(total == 6, "for-in sum");
+    return failed;
+}
+
+fn test_get_first_last() -> Int {
+    let mut failed = 0;
+    let a = [5, 6, 7];
+    failed = failed + check(a.get(1) ?? -1 == 6, "get inside");
+    failed = failed + check(a.get(3) ?? -1 == -1, "get out of bounds is None");
+    failed = failed + check(a.first() ?? -1 == 5, "first");
+    failed = failed + check(a.last() ?? -1 == 7, "last");
+    let empty: [Int] = [];
+    failed = failed + check(empty.first() ?? -1 == -1, "first of empty");
+    failed = failed + check(empty.last() ?? -1 == -1, "last of empty");
+    return failed;
+}
+
+fn test_push_pop() -> Int {
+    let mut failed = 0;
+    let mut a: [Int] = [];
+    a.push(1);
+    a.push(2);
+    a.push(3);
+    failed = failed + check(a.len() == 3, "push grows length");
+    let last = a.pop() ?? -1;
+    failed = failed + check(last == 3, "pop returns last");
+    failed = failed + check(a.len() == 2, "pop shrinks length");
+    a.push(30);
+    failed = failed + check(a[2] == 30, "push after pop");
+    let mut drained = 0;
+    for _ in 0..3 {
+        a.pop();
+        drained = drained + 1;
+    };
+    failed = failed + check(drained == 3, "drain by pop");
+    failed = failed + check(a.pop() ?? -1 == -1, "pop empty is None");
+    return failed;
+}
+
+fn test_insert_remove() -> Int {
+    let mut failed = 0;
+    let mut a = [1, 3];
+    a.insert(1, 2);
+    failed = failed + check(a.len() == 3, "insert length");
+    failed = failed + check(a[1] == 2, "insert middle order");
+    a.insert(0, 0);
+    failed = failed + check(a[0] == 0, "insert front");
+    a.insert(a.len(), 4);
+    failed = failed + check(a[4] == 4, "insert at len appends");
+    let removed = a.remove_at(1);
+    failed = failed + check(removed == 1, "removeAt returns element");
+    failed = failed + check(a.len() == 4, "removeAt length");
+    failed = failed + check(a[0] == 0 && a[1] == 2 && a[2] == 3, "removeAt shifts left");
+    let swapped = a.swap_remove(0);
+    failed = failed + check(swapped == 0, "swapRemove returns element");
+    failed = failed + check(a[0] == 4, "swapRemove moves last into hole");
+    failed = failed + check(a.len() == 3, "swapRemove length");
+    return failed;
+}
+
+fn test_search() -> Int {
+    let mut failed = 0;
+    let a = [4, 5, 6, 5];
+    failed = failed + check(a.contains(5), "contains true");
+    failed = failed + check(!a.contains(9), "contains false");
+    failed = failed + check(a.index_of(6) ?? -1 == 2, "indexOf found");
+    failed = failed + check(a.index_of(9) ?? -1 == -1, "indexOf missing");
+    failed = failed + check(a.count(5) == 2, "count");
+    return failed;
+}
+
+fn test_slice_concat_extend() -> Int {
+    let mut failed = 0;
+    let s = [1, 2, 3, 4].slice(1, 3);
+    failed = failed + check(s.len() == 2, "slice length");
+    failed = failed + check(s[0] == 2 && s[1] == 3, "slice contents");
+    let empty = [1, 2].slice(2, 2);
+    failed = failed + check(empty.len() == 0, "slice empty range");
+    let c = [1, 2].concat([3, 4]);
+    failed = failed + check(c.len() == 4, "concat length");
+    failed = failed + check(c[0] == 1 && c[3] == 4, "concat contents");
+    let mut e = [1];
+    e.extend([2, 3]);
+    failed = failed + check(e.len() == 3, "extend length");
+    failed = failed + check(e[2] == 3, "extend contents");
+    return failed;
+}
+
+fn test_clone_independence() -> Int {
+    let mut failed = 0;
+    let a = [1, 2, 3];
+    let mut b = a.clone();
+    b.push(4);
+    b[0] = 100;
+    failed = failed + check(a.len() == 3, "clone keeps original length");
+    failed = failed + check(a[0] == 1, "clone write does not alias");
+    failed = failed + check(b.len() == 4, "clone grows independently");
+    return failed;
+}
+
+fn test_swap_reverse_fill() -> Int {
+    let mut failed = 0;
+    let mut a = [1, 2, 3];
+    a.swap(0, 2);
+    failed = failed + check(a[0] == 3 && a[2] == 1, "swap");
+    a.reverse();
+    failed = failed + check(a[0] == 1 && a[2] == 3, "reverse restores");
+    a.fill(9);
+    failed = failed + check(a[0] == 9 && a[1] == 9 && a[2] == 9, "fill");
+    return failed;
+}
+
+fn test_sort() -> Int {
+    let mut failed = 0;
+    let mut a = [5, 3, 1, 4, 2];
+    a.sort_with((x: Int, y: Int) -> Bool => x < y);
+    failed = failed + check(a.len() == 5, "sort length");
+    let mut ok = true;
+    for i in 0..a.len() {
+        if a[i] != i + 1 {
+            ok = false;
+        };
+    };
+    failed = failed + check(ok, "sort ascending order");
+    let mut d = [1, 2, 3];
+    d.sort_with((x: Int, y: Int) -> Bool => x > y);
+    failed = failed + check(d[0] == 3 && d[2] == 1, "sort descending");
+    return failed;
+}
+
+fn test_sort_stability() -> Int {
+    let mut failed = 0;
+    let mut pts = [
+        Point { x: 2, y: 1 },
+        Point { x: 1, y: 1 },
+        Point { x: 2, y: 2 },
+        Point { x: 1, y: 2 },
+    ];
+    pts.sort_with((p: Point, q: Point) -> Bool => p.x < q.x);
+    failed = failed + check(pts[0].x == 1 && pts[0].y == 1, "stable order 0");
+    failed = failed + check(pts[1].x == 1 && pts[1].y == 2, "stable order 1");
+    failed = failed + check(pts[2].x == 2 && pts[2].y == 1, "stable order 2");
+    failed = failed + check(pts[3].x == 2 && pts[3].y == 2, "stable order 3");
+    return failed;
+}
+
+fn test_functional() -> Int {
+    let mut failed = 0;
+    let doubled = [1, 2, 3].map((n: Int) -> Int => n * 2);
+    failed = failed + check(doubled.len() == 3, "map length");
+    failed = failed + check(doubled[0] == 2 && doubled[2] == 6, "map values");
+    let mid = [1, 2, 3, 4, 5].filter((n: Int) -> Bool => n > 2 && n < 5);
+    failed = failed + check(mid.len() == 2, "filter length");
+    failed = failed + check(mid[0] == 3 && mid[1] == 4, "filter values");
+    let sum = [1, 2, 3].reduce((acc: Int, n: Int) -> Int => acc + n, 0);
+    failed = failed + check(sum == 6, "reduce sum");
+    let found = [1, 2, 3].find((n: Int) -> Bool => n == 2) ?? -1;
+    failed = failed + check(found == 2, "find");
+    let missing = [1, 2, 3].find((n: Int) -> Bool => n == 9) ?? -1;
+    failed = failed + check(missing == -1, "find missing");
+    failed = failed + check([2, 4, 6].every((n: Int) -> Bool => n / 2 * 2 == n), "every true");
+    failed = failed + check(![2, 5, 6].every((n: Int) -> Bool => n / 2 * 2 == n), "every false");
+    failed = failed + check([1, 3, 6].some((n: Int) -> Bool => n / 2 * 2 == n), "some true");
+    failed = failed + check(![1, 3, 5].some((n: Int) -> Bool => n / 2 * 2 == n), "some false");
+    [1, 2, 3].for_each((n: Int) => n);
+    println("");
+    return failed;
+}
+
+fn test_retain_truncate_clear() -> Int {
+    let mut failed = 0;
+    let mut a = [1, 2, 3, 4, 5];
+    a.retain((n: Int) -> Bool => n > 2);
+    failed = failed + check(a.len() == 3, "retain length");
+    failed = failed + check(a[0] == 3 && a[2] == 5, "retain compacts");
+    a.truncate(2);
+    failed = failed + check(a.len() == 2, "truncate length");
+    a.clear();
+    failed = failed + check(a.len() == 0, "clear length");
+    a.push(9);
+    failed = failed + check(a[0] == 9, "push after clear reuses");
+    return failed;
+}
+
+fn test_capacity() -> Int {
+    let mut failed = 0;
+    let mut a = Array::with_capacity(10);
+    failed = failed + check(a.capacity() == 10, "withCapacity capacity");
+    failed = failed + check(a.len() == 0, "withCapacity empty");
+    a.push(1);
+    failed = failed + check(a.capacity() == 10, "push within capacity does not grow");
+    a.reserve(20);
+    failed = failed + check(a.capacity() >= 21, "reserve grows");
+    a.shrink();
+    failed = failed + check(a.capacity() == 1, "shrink to len");
+    return failed;
+}
+
+fn test_nested_arrays() -> Int {
+    let mut failed = 0;
+    let mut grid = [[1, 2], [3, 4, 5]];
+    failed = failed + check(grid.len() == 2, "nested length");
+    failed = failed + check(grid[0].len() == 2, "inner length");
+    failed = failed + check(grid[1].len() == 3, "inner length 2");
+    grid.push([6, 7]);
+    failed = failed + check(grid.len() == 3, "nested push");
+    failed = failed + check(grid[2][1] == 7, "nested index index");
+    let flat_total = grid[1][0] + grid[1][1] + grid[1][2];
+    failed = failed + check(flat_total == 12, "nested element reads");
+    return failed;
+}
+
+fn test_struct_arrays() -> Int {
+    let mut failed = 0;
+    let mut pts: [Point] = [];
+    pts.push(Point { x: 1, y: 10 });
+    pts.push(Point { x: 2, y: 20 });
+    failed = failed + check(pts.len() == 2, "struct push");
+    failed = failed + check(pts[0].x == 1 && pts[0].y == 10, "struct element field read");
+    failed = failed + check(pts[1].x == 2, "struct second element");
+    pts[0] = Point { x: 9, y: 90 };
+    failed = failed + check(pts[0].x == 9, "struct element write");
+    return failed;
+}
+
+fn test_str_arrays() -> Int {
+    let mut failed = 0;
+    let names = ["alpha", "beta", "gamma"];
+    failed = failed + check(names.len() == 3, "str array length");
+    failed = failed + check(names.contains("beta"), "str contains");
+    failed = failed + check(!names.contains("delta"), "str contains missing");
+    failed = failed + check(names[1] == "beta", "str index read");
+    let joined = ["a", "b", "c"].join("-");
+    failed = failed + check(joined == "a-b-c", "join");
+    return failed;
+}
+
+fn test_new_methods() -> Int {
+    let mut failed = 0;
+    // Default sort by the element's own <.
+    let mut s = [4, 2, 5, 1, 3];
+    s.sort();
+    let mut sorted = true;
+    for i in 0..s.len() {
+        if s[i] != i + 1 {
+            sorted = false;
+        };
+    };
+    failed = failed + check(sorted, "sort default ascending");
+    // binarySearch over a sorted array. NOTE: Option<T> uses the raw
+    // word encoding (0/null = None), so a found index of 0 reads as
+    // None through `??` — the checks below avoid asserting on a
+    // found-at-0 payload; see the report's limitations section.
+    let mut t = [3, 1, 4, 1, 5, 9, 2, 6];
+    t.sort();
+    failed = failed + check(t.binary_search(3) ?? -1 == 3, "binarySearch found");
+    failed = failed + check(t.binary_search(9) ?? -1 == 7, "binarySearch last");
+    failed = failed + check(t.binary_search(0) ?? -1 == -1, "binarySearch below range");
+    failed = failed + check(t.binary_search(7) ?? -1 == -1, "binarySearch gap value");
+    let big = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+    failed = failed + check(big.binary_search(17) ?? -1 == 8, "binarySearch 10 elems");
+    // dedup removes consecutive duplicates only.
+    let mut d = [1, 1, 2, 3, 3, 3, 1];
+    d.dedup();
+    failed = failed + check(d.len() == 4, "dedup length");
+    failed = failed + check(d[0] == 1 && d[1] == 2 && d[2] == 3 && d[3] == 1, "dedup keeps first occurrence");
+    // append moves every element of other to the end.
+    let mut h = [1];
+    h.append([2, 3]);
+    failed = failed + check(h.len() == 3 && h[2] == 3, "append");
+    return failed;
+}
+
+fn test_drain_split_splice() -> Int {
+    let mut failed = 0;
+    // drain removes [start, end) and returns it.
+    let mut a = [1, 2, 3, 4, 5];
+    let mid = a.drain(1, 4);
+    failed = failed + check(mid.len() == 3, "drain result length");
+    failed = failed + check(mid[0] == 2 && mid[1] == 3 && mid[2] == 4, "drain result contents");
+    failed = failed + check(a.len() == 2, "drain source length");
+    failed = failed + check(a[0] == 1 && a[1] == 5, "drain tail moves down");
+    let none = a.drain(1, 1);
+    failed = failed + check(none.len() == 0, "drain empty range");
+    // splitOff: self keeps [0, at), result owns [at, len).
+    let mut b = [1, 2, 3, 4];
+    let tail = b.split_off(2);
+    failed = failed + check(b.len() == 2, "splitOff head length");
+    failed = failed + check(b[0] == 1 && b[1] == 2, "splitOff head contents");
+    failed = failed + check(tail.len() == 2, "splitOff tail length");
+    failed = failed + check(tail[0] == 3 && tail[1] == 4, "splitOff tail contents");
+    // splice replaces [start, end) with other and returns the removed.
+    let mut c = [1, 2, 5, 6];
+    let gone = c.splice(2, 4, [3, 4, 7]);
+    failed = failed + check(gone.len() == 2, "splice removed length");
+    failed = failed + check(gone[0] == 5 && gone[1] == 6, "splice removed contents");
+    failed = failed + check(c.len() == 5, "splice result length");
+    failed = failed + check(c[0] == 1 && c[1] == 2 && c[2] == 3 && c[3] == 4 && c[4] == 7, "splice final contents");
+    // splice at the front inserts without removing.
+    let mut e = [3, 4];
+    let empty = e.splice(0, 0, [1, 2]);
+    failed = failed + check(empty.len() == 0, "splice insert-only removed empty");
+    failed = failed + check(e.len() == 4 && e[0] == 1 && e[3] == 4, "splice insert-only contents");
+    return failed;
+}
+
+fn test_stress() -> Int {
+    let mut failed = 0;
+    let mut a: [Int] = [];
+    for i in 0..10000 {
+        a.push(i);
+    };
+    failed = failed + check(a.len() == 10000, "stress length");
+    failed = failed + check(a[9999] == 9999, "stress last element");
+    a.truncate(5000);
+    failed = failed + check(a.len() == 5000, "stress truncate");
+    failed = failed + check(a[4999] == 4999, "stress after truncate");
+    a.clear();
+    failed = failed + check(a.len() == 0, "stress clear");
+    a.push(7);
+    failed = failed + check(a[0] == 7, "stress reuse after clear");
+    return failed;
+}
+
+fn main() -> Int {
+    let mut failed = 0;
+    failed = failed + test_construction();
+    failed = failed + test_index_read_write();
+    failed = failed + test_get_first_last();
+    failed = failed + test_push_pop();
+    failed = failed + test_insert_remove();
+    failed = failed + test_search();
+    failed = failed + test_slice_concat_extend();
+    failed = failed + test_clone_independence();
+    failed = failed + test_swap_reverse_fill();
+    failed = failed + test_sort();
+    failed = failed + test_sort_stability();
+    failed = failed + test_functional();
+    failed = failed + test_retain_truncate_clear();
+    failed = failed + test_capacity();
+    failed = failed + test_nested_arrays();
+    failed = failed + test_struct_arrays();
+    failed = failed + test_str_arrays();
+    failed = failed + test_new_methods();
+    failed = failed + test_drain_split_splice();
+    failed = failed + test_stress();
+    if failed == 0 {
+        println("ALL ARRAY TESTS PASSED");
+        return 0;
+    };
+    print("FAILED CHECKS: ");
+    println(failed);
+    return failed;
+}

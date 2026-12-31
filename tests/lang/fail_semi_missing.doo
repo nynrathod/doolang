@@ -1,0 +1,10 @@
+// Semicolons are NOT required at a line end: newlines and `}` separate
+// statements (spec §7). A separator IS required between two statements
+// on the SAME line — this file omits it and must be rejected.
+// REJECT: MISSING SEMICOLON
+
+fn main() -> Int {
+    let a = 1 let b = 2
+    println(a + b)
+    return 0
+}

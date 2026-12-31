@@ -3,26 +3,30 @@
 //! Compiler driver - Phase 10: Clean compilation orchestration.
 //! Single source of truth for all compilation commands.
 
-pub mod analytics;
 pub mod cli;
 pub mod commands;
 pub mod compile;
 pub mod incremental;
 pub mod loader;
-pub mod templates;
+pub mod lockfile;
+pub mod macro_expand;
+pub mod manifest;
+pub mod migrate;
+pub mod naming_check;
+pub mod resolver;
 
-use console::Term;
-use dialoguer::{theme::ColorfulTheme, Select};
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 pub use cli::{Cli, Commands};
-pub use commands::{run_deploy, run_init, run_upgrade};
+pub use commands::{build, check, clean, explain, run};
 pub use compile::{compile_project, discover_main_doo_candidates, CompileOptions, CompileResult};
+pub use doo_codegen::OptLevel;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -60,55 +64,31 @@ pub fn run_command_with_compiler(
         if candidates.len() == 1 {
             path = candidates[0].clone();
         } else if candidates.len() > 1 {
-            let is_interactive = Term::stdout().is_term();
-            if is_interactive {
-                let display_items: Vec<String> = candidates
-                    .iter()
-                    .map(|p: &PathBuf| p.display().to_string())
-                    .collect();
-
-                let idx = match Select::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Multiple projects found. Select one to run")
-                    .items(&display_items)
-                    .default(0)
-                    .interact()
-                {
-                    Ok(i) => i,
-                    Err(_) => {
-                        eprintln!("{} Failed to select project", ERROR);
-                        return 1;
-                    }
-                };
-
-                if let Some(selected) = candidates.get(idx) {
-                    path = selected.clone();
-                }
-            } else {
-                // Non-interactive: pick deterministic default
-                let search_root = path.clone();
-                let mut best: Option<(usize, String, PathBuf)> = None;
-                for c in &candidates {
-                    let rel_depth = c
-                        .strip_prefix(&search_root)
-                        .ok()
-                        .map(|p: &Path| p.components().count())
-                        .unwrap_or_else(|| c.components().count());
-                    let key_str = c.display().to_string();
-                    match &best {
-                        None => best = Some((rel_depth, key_str, c.clone())),
-                        Some((best_depth, best_str, _)) => {
-                            if rel_depth < *best_depth
-                                || (rel_depth == *best_depth && key_str < *best_str)
-                            {
-                                best = Some((rel_depth, key_str, c.clone()));
-                            }
+            // Non-interactive: pick deterministic default
+            // (shallowest path, alphabetical tiebreaker)
+            let search_root = path.clone();
+            let mut best: Option<(usize, String, PathBuf)> = None;
+            for c in &candidates {
+                let rel_depth = c
+                    .strip_prefix(&search_root)
+                    .ok()
+                    .map(|p: &Path| p.components().count())
+                    .unwrap_or_else(|| c.components().count());
+                let key_str = c.display().to_string();
+                match &best {
+                    None => best = Some((rel_depth, key_str, c.clone())),
+                    Some((best_depth, best_str, _)) => {
+                        if rel_depth < *best_depth
+                            || (rel_depth == *best_depth && key_str < *best_str)
+                        {
+                            best = Some((rel_depth, key_str, c.clone()));
                         }
                     }
                 }
+            }
 
-                if let Some((_, _, chosen)) = best {
-                    path = chosen;
-                }
+            if let Some((_, _, chosen)) = best {
+                path = chosen;
             }
         }
     }
@@ -235,12 +215,37 @@ pub fn run_command_with_compiler(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
+    // The cached exe name carries the COMPILER BUILD hash: the cache
+    // manifest holds one global compiler hash, but the exe is
+    // per-program — without this, one program's recompile refreshes
+    // the manifest hash and every OTHER program's stale binary
+    // (built by the previous compiler) would look fresh. Tying the
+    // exe name to the build makes a compiler change miss the cache
+    // for every program in the directory.
+    let compiler_build = incremental::CompilationCache::current_compiler_hash();
     let cached_exe_name = if cfg!(windows) {
-        format!("cached_{}.exe", input_stem)
+        format!("cached_{}_{:016x}.exe", input_stem, compiler_build)
     } else {
-        format!("cached_{}", input_stem)
+        format!("cached_{}_{:016x}", input_stem, compiler_build)
     };
     let cached_exe_path = cache_dir.join(&cached_exe_name);
+    // Sweep stale exes from previous compiler builds (different hash
+    // suffix) so the cache directory doesn't grow one binary per
+    // rebuild.
+    if let Ok(entries) = fs::read_dir(&cache_dir) {
+        let stale_prefix = if cfg!(windows) {
+            format!("cached_{}_", input_stem)
+        } else {
+            format!("cached_{}_", input_stem)
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(&stale_prefix) && name != cached_exe_name {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 
     // Discover all .doo files in the project directory
     let doo_files = discover_doo_sources(&run_root);
@@ -251,43 +256,38 @@ pub fn run_command_with_compiler(
         c
     });
 
-    // Hash all source files and check for changes
+    // Hash all source files and check for changes. The std library
+    // sources are inputs too — a std change must invalidate a cached
+    // binary exactly like a project change (the cache is only a
+    // "nothing the program depends on moved" shortcut).
     for f in &doo_files {
         let _ = cache.needs_rebuild(f);
+    }
+    for f in discover_doo_sources(&stdlib_root(&run_root)) {
+        let _ = cache.needs_rebuild(&f);
     }
 
     let mut used_cache = false;
 
-    // If nothing changed and a cached executable exists, skip compilation
-    // Also check if any FFI static libraries (.lib/.a) are newer than the cached exe
-    // — since FFI libs are statically linked, a rebuilt FFI lib requires re-linking.
-    let ffi_libs_stale = cached_exe_path.exists()
-        && cached_exe_path
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .map(|exe_mtime| {
-                // Check all .lib/.a files in the target directory
-                fs::read_dir(&target_dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .any(|entry| {
-                        let p = entry.path();
-                        let is_lib = p
-                            .extension()
-                            .map(|e| e == "lib" || e == "a")
-                            .unwrap_or(false);
-                        is_lib
-                            && p.metadata()
-                                .and_then(|m| m.modified())
-                                .map(|lib_mtime| lib_mtime > exe_mtime)
-                                .unwrap_or(false)
-                    })
-            })
-            .unwrap_or(false);
+    // If nothing changed and a cached executable exists, skip compilation.
+    // FFI static libraries are statically linked into every program;
+    // their identity (mtime-nanos + size) is recorded in the manifest,
+    // so a rebuilt FFI lib invalidates the cache deterministically
+    // (the old mtime scan missed same-second rebuilds).
+    record_ffi_libs(&mut cache, &doo_compiler_root);
+    // The std library sources are compiled INTO every program: their
+    // identity (mtime-nanos + size) must invalidate the cache too —
+    // a std edit otherwise kept serving the stale cached executable
+    // (observed: keyAt fix invisible until the manual rebuild).
+    record_std_sources(&mut cache, &stdlib_root(&run_root));
+    // The compiler itself is an input: a rebuilt compiler must
+    // invalidate cached executables exactly like a source change,
+    // otherwise a codegen fix stays invisible behind a stale cache.
+    if let Ok(exe) = std::env::current_exe() {
+        cache.note_ffi_lib(&exe); // same identity scheme (nanos, size)
+    }
 
-    if !cache.has_changes() && !ffi_libs_stale && cached_exe_path.exists() && !doo_files.is_empty()
+    if !cache.has_changes() && cached_exe_path.exists() && !doo_files.is_empty()
     {
         let t = std::time::Instant::now();
         if let Ok(()) = fs::copy(&cached_exe_path, &exe_full_path).map(|_| ()) {
@@ -314,14 +314,20 @@ pub fn run_command_with_compiler(
             check_only: false,
             show_warnings: std::env::var(doo_core::constants::env_vars::DOO_SHOW_WARNINGS).is_ok(),
             timings: false,
+            opt_level: doo_codegen::OptLevel::O3,
         };
 
         let compile_start = std::time::Instant::now();
 
-        // Smooth spinner — cycles braille frames without flicker
+        // Smooth spinner — cycles braille frames without flicker.
+        // TTY only: redirected stderr must stay clean for pipes and logs.
         let spinner_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let spinner_done_clone = spinner_done.clone();
+        let is_tty = std::io::stderr().is_terminal();
         let spinner_handle = std::thread::spawn(move || {
+            if !is_tty {
+                return;
+            }
             let frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
             let mut i = 0;
             // Hide cursor to prevent blink
@@ -428,7 +434,6 @@ pub fn run_command_with_compiler(
 
     // Linux/macOS shared library path management
     // Same as Windows DLL path above — allows dlopen() from within loaded libraries
-    // (e.g., doo_ffi_auth using libloading to find doo_ffi_http symbols)
     #[cfg(not(windows))]
     {
         let mut lib_dirs: Vec<PathBuf> = Vec::new();
@@ -498,38 +503,15 @@ pub fn run_command_with_compiler(
         cmd.env(doo_core::constants::env_vars::DOO_VERBOSE, "1");
     }
 
-    let child = cmd.spawn();
-
-    let code = match child {
-        Ok(child) => {
-            // Ctrl+C handler
-            let child_process = Arc::new(Mutex::new(Some(child)));
-            let child_process_clone = child_process.clone();
-
-            let _ = ctrlc::set_handler(move || {
-                if let Ok(mut guard) = child_process_clone.lock() {
-                    if let Some(child) = guard.as_mut() {
-                        let _ = child.kill();
-                    }
-                }
-                std::process::exit(130);
-            });
-
-            // Poll-based wait to allow Ctrl+C handler to work
-            let result = loop {
-                {
-                    let mut guard = child_process.lock().unwrap();
-                    if let Some(c) = guard.as_mut() {
-                        if let Ok(Some(status)) = c.try_wait() {
-                            break status.code().unwrap_or(1);
-                        }
-                    } else {
-                        break 1;
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+    let code = match cmd.spawn() {
+        Ok(mut child) => {
+            // Blocking wait: the kernel queues a child that exits before
+            // the wait, and Ctrl+C reaches the whole foreground process
+            // group — no poll loop or signal handler needed.
+            let result = match child.wait() {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(_) => 1,
             };
-
             let _ = fs::remove_file(&exe_full_path);
             result
         }
@@ -558,6 +540,7 @@ pub fn check_command(path: PathBuf) -> i32 {
         check_only: true,
         show_warnings: std::env::var(doo_core::constants::env_vars::DOO_SHOW_WARNINGS).is_ok(),
         timings: false,
+        opt_level: doo_codegen::OptLevel::O3,
     };
 
     match compile_project(opts) {
@@ -572,36 +555,6 @@ pub fn check_command(path: PathBuf) -> i32 {
         }
         Err(e) => {
             eprintln!("{} Check failed: {}", ERROR, e);
-            1
-        }
-    }
-}
-
-pub fn migrate_command(
-    path: PathBuf,
-    dry_run: bool,
-    status: bool,
-    rollback: Option<u32>,
-    force: bool,
-    diff: bool,
-    json: bool,
-    database_url: Option<String>,
-) -> i32 {
-    let opts = doo_migrate::MigrateOptions {
-        path,
-        dry_run,
-        status,
-        rollback,
-        force,
-        diff_only: diff,
-        json_output: json,
-        database_url,
-    };
-
-    match doo_migrate::run_migrate(opts) {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("{} Migration failed: {}", ERROR, e);
             1
         }
     }
@@ -808,6 +761,67 @@ fn cleanup_temp(output_name: &str) {
 }
 
 /// Recursively discover all .doo source files in a project directory.
+/// Resolve the std library directory for cache hashing: the
+/// explicit `DOO_STDLIB_PATH` override, else walk up from the project
+/// root for `library/std` (the repository layout). Toolchain-layout
+/// resolution (next to the compiler binary) is handled by the module
+/// loader at compile time — a std that the loader finds but this
+/// walk misses can only happen with a relocated binary, and the
+/// compiler-hash check still catches binary/std mismatches.
+/// Record the identity (mtime nanos + size) of every FFI static
+/// library the build links, so a rebuilt lib invalidates cached
+/// executables deterministically.
+fn record_ffi_libs(cache: &mut incremental::CompilationCache, compiler_root: &Path) {
+    let release = compiler_root.join("release");
+    let Ok(entries) = fs::read_dir(&release) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let is_lib = p
+            .extension()
+            .map(|e| e == "a" || e == "lib")
+            .unwrap_or(false);
+        if is_lib {
+            cache.note_ffi_lib(&p);
+        }
+    }
+}
+
+/// Record the identity of every std-library source file (they are
+/// inlined into each compilation, not separately linked).
+fn record_std_sources(cache: &mut incremental::CompilationCache, std_root: &Path) {
+    let Ok(entries) = fs::read_dir(std_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().map(|e| e == "doo").unwrap_or(false) {
+            cache.note_ffi_lib(&p); // same identity scheme (nanos, size)
+        }
+    }
+}
+
+fn stdlib_root(project_root: &Path) -> PathBuf {
+    if let Ok(p) = env::var("DOO_STDLIB_PATH") {
+        let p = PathBuf::from(p);
+        if p.join("array.doo").exists() {
+            return p;
+        }
+    }
+    let mut current = project_root.to_path_buf();
+    for _ in 0..10 {
+        let lib_std = current.join("library").join("std");
+        if lib_std.join("array.doo").exists() {
+            return lib_std;
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    PathBuf::new()
+}
+
 fn discover_doo_sources(root: &Path) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let mut queue = std::collections::VecDeque::new();

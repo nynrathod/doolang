@@ -1,0 +1,13 @@
+@extern("c", "getenv")
+pub fn get_env(name: Str) -> Str;
+
+@extern("c", "setenv")
+pub fn set_env(name: Str, val: Str, overwrite: Int) -> Int;
+
+pub fn get(name: Str) -> Str {
+    return get_env(name);
+}
+
+pub fn set(name: Str, val: Str) -> Void {
+    set_env(name, val, 1);
+}

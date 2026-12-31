@@ -1,0 +1,27 @@
+// test_math.doo — the math module (libc's libm through @extern("c", …)).
+// Irrational results are checked with tight bounds (exact float
+// printing is a formatting question, not a math question).
+//
+// EXPECT output:
+//   sqrt 2  true
+//   floor  2.0  ceil  3.0  round  3.0
+//   abs  3.5   true
+//   pow  1024.0   true
+//   sin  true  cos  true
+//   log  true
+
+use std::math
+
+fn near(x: Float, want: Float, eps: Float) -> Bool {
+    return (x - want) < eps && (want - x) < eps
+}
+
+fn main() -> Int {
+    println("sqrt 2 ", near(sqrt(2.0), 1.4142135623730951, 0.000000001))
+    println("floor ", floor(2.7), " ceil ", ceil(2.3), " round ", round(2.5))
+    println("abs ", abs(-3.5), " ", abs(-3.5) == 3.5)
+    println("pow ", pow(2.0, 10.0), " ", pow(2.0, 10.0) == 1024.0)
+    println("sin ", near(sin(1.0), 0.8414709848078965, 0.000000001), " cos ", near(cos(1.0), 0.5403023058681398, 0.000000001))
+    println("log ", near(log(2.718281828459045), 1.0, 0.000000001))
+    return 0
+}

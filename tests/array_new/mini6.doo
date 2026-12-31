@@ -1,0 +1,7 @@
+fn main() -> Int {
+    let s = "abc";
+    let arr = [s, "de"];
+    println(arr.contains("de"));
+    let m = {1: "one", 2: "two"};
+    return 0;
+}

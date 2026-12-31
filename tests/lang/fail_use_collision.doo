@@ -1,0 +1,11 @@
+// fail_use_collision.doo — two imported modules declaring the same
+// public name: a hard IMPORT COLLISION (it used to silently keep
+// whichever module was imported first — resolution by import order).
+// REJECT: IMPORT COLLISION
+use helpers_a
+use helpers_b
+
+fn main() -> Int {
+    println(shared_name())
+    return 0
+}

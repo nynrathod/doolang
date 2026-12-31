@@ -1,0 +1,11 @@
+fn main() -> Int {
+    let mut a: [Int] = [];
+    for i in 0..1000000 {
+        a.push(i);
+    }
+    let mut total = 0;
+    for v in a {
+        total = total + v;
+    }
+    return total;
+}

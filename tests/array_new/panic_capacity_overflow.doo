@@ -1,0 +1,7 @@
+// Runtime panic: a capacity whose byte product would overflow the
+// 64-bit word aborts before the allocator is called.
+
+fn main() -> Int {
+    let a = Array::with_capacity(2000000000000000000);
+    return a.capacity();
+}

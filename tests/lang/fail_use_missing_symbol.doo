@@ -1,0 +1,8 @@
+// use_missing_symbol.doo — a symbol the module does not declare is an
+// error (also for prelude modules such as std::ptr).
+// REJECT: IMPORT NOT FOUND
+use std::ptr::nothere
+
+fn main() -> Int {
+    return 0;
+}

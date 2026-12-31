@@ -1,0 +1,8 @@
+// Compile-fail: using an array after it was moved must be rejected
+// (arrays are not Copy; ownership transfers on let).
+
+fn main() -> Int {
+    let a = [1, 2, 3];
+    let b = a;
+    return b.len() + a.len();
+}

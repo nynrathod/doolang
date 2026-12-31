@@ -1,0 +1,5 @@
+// Core — Tier A runtime entry points. The compiler knows ONLY the
+// symbol name (Contract 4), like rustc knows __rust_alloc.
+
+@extern("doo_core", "doo_panic")
+pub fn panic(message: Str) -> Void
