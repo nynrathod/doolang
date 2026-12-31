@@ -27,8 +27,21 @@ if ! cargo build --release; then
     echo "COMPILER BUILD FAILED — fix the errors above, then re-run."
     exit 1
 fi
-DOO="$ROOT/target/release/doo"
-[ -x "$DOO" ] || { echo "compiler binary not found: $DOO"; exit 1; }
+# The binary is wherever CARGO puts it — the target directory can be
+# customized (CARGO_TARGET_DIR env var or .cargo/config.toml, e.g. a
+# separate build directory on the fast Linux filesystem while the
+# repo sits on /mnt/…), and a configured build triple nests one level
+# deeper (<target>/<triple>/release). Ask cargo itself where output
+# goes; never assume ./target/release.
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])' 2>/dev/null || true)"
+[ -n "$TARGET_DIR" ] || TARGET_DIR="$ROOT/target"
+DOO="$TARGET_DIR/release/doo"
+if [ ! -x "$DOO" ]; then
+    for cand in "$TARGET_DIR"/*/release/doo; do
+        [ -x "$cand" ] && DOO="$cand" && break
+    done
+fi
+[ -x "$DOO" ] || { echo "compiler binary not found under $TARGET_DIR (release/doo, */release/doo)"; exit 1; }
 echo "compiler: $DOO"
 
 say "2/5 build the FFI static libraries"
@@ -42,9 +55,9 @@ say "3/5 Doo test suite (tests/run_all.sh)"
 export DOO="$DOO"
 export DOO_STDLIB_PATH="$ROOT/library/std"
 export DOO_TRACE="$ROOT/tests/tools/doo_trace.sh"
-# The tracer shells out to plain `doo` — make it resolve to this
-# checkout's binary, not a stale install.
-export PATH="$ROOT/target/release:$PATH"
+# The tracer shells out to plain `doo` — make it resolve to the binary
+# built above (wherever cargo put it), not a stale install.
+export PATH="${DOO%/*}:$PATH"
 bash tests/run_all.sh
 DOO_RC=$?
 
