@@ -1,4 +1,10 @@
-// Array drop-glue test — every element destructor runs exactly once.
+// Array drop-glue test — every element destructor runs exactly once,
+// per materialization: the construction literals' argument temps
+// drop at the construction statement's end (Rust's expression-end
+// temporary lifetime), and the stored clones drop at the owner
+// binding's last use. `push` deep-clones into the buffer and only
+// borrows its argument, so every element prints D twice — once for
+// the source temp, once for the stored copy.
 //
 // The harness (tests/run_tests.sh) asserts the exact expected
 // sequence of D<id> lines. Struct T's drop prints its id; anything
@@ -62,11 +68,10 @@ fn main() -> Int {
     let grid = [[Track { id: 19 }], [Track { id: 20 }]];
     expect_drop(grid.len());
 
-    // 8. map consumes the source: source elements drop inside map
-    //    (D21 D22). The [Int] result of a T != U map is discarded
-    //    here — result-type specialization for method-level type
-    //    params is a tracked monomorphizer gap (see the report), so
-    //    binding it would type it [Track] and crash its drop.
+    // 8. map consumes the source: source elements drop inside map.
+    //    The discarded [Int] result also releases — the discarded
+    //    statement-position call is bound to a compiler temp whose
+    //    drop runs at the statement's end (the discarded-map leak).
     let src = [Track { id: 21 }, Track { id: 22 }];
     expect_drop(src.len());
     src.map((t: Track) -> Int => t.id);

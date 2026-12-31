@@ -218,6 +218,27 @@ impl ModuleLoader {
                         return Ok(self.stdlib_path.as_ref().unwrap());
                     }
                 }
+                // 2b. Repository build: the binary lives at
+                // `<repo>/target/{debug,release}/doo`; its std is at
+                // `<repo>/library/std`. Walk the executable's ancestors
+                // so a repo-built compiler resolves its own checkout
+                // from ANY working directory (a build in /tmp, a test
+                // harness temp dir, an editor scratch buffer) — the
+                // same "the binary locates its own std" contract as
+                // the toolchain layout above. Without this, only the
+                // project-root walk (3) could find it, and that walk
+                // is anchored at the ENTRY FILE, not the binary.
+                let mut current = exe_dir.to_path_buf();
+                for _ in 0..10 {
+                    let lib_std = current.join("library").join("std");
+                    if lib_std.exists() && is_valid_stdlib(&lib_std) {
+                        self.stdlib_path = Some(lib_std);
+                        return Ok(self.stdlib_path.as_ref().unwrap());
+                    }
+                    if !current.pop() {
+                        break;
+                    }
+                }
             }
         }
 

@@ -64,10 +64,11 @@ pub struct Map<K, V> {
     #seed2: Int,
 }
 
-// One OS-entropy word for the map's hash key (salt distinguishes the
-// two words of one map's key so they are drawn independently).
-@extern("doo_core", "doo_random_u64")
-pub fn random_word(salt: Int) -> Int;
+// The OS-entropy word for the map's hash key lives in std::hash
+// (`random_word`) — one declaration of it, used by every collection
+// seeded with fresh entropy. This module gets it through `use
+// std::hash` below (it is also in the compiler prelude).
+use std::hash
 
 // Index lang items: the desugar targets for m[key] and m[key] = v.
 // Bounds/missing-key panics live HERE, in std — never in codegen.

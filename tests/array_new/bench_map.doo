@@ -2,7 +2,7 @@
 // one line, matching the Rust binary's values. Run with --bench for
 // the per-workload timing comparison.
 fn main() -> Int {
-    let mut m: Map<Int, Int> = Map.new();
+    let mut m: Map<Int, Int> = Map::new();
     for i in 0..1000000 {
         m.set(i, i * 3);
     };
@@ -28,7 +28,7 @@ fn main() -> Int {
         m.remove(i);
     };
     print(m.len() + m[999999]);
-    let mut s: Map<Str, Int> = Map.new();
+    let mut s: Map<Str, Int> = Map::new();
     for i in 0..100000 {
         s.set("k" + i, i);
     };

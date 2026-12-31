@@ -1,4 +1,4 @@
-﻿//! Call Utilities — shared helpers for call instruction codegen.
+//! Call Utilities — shared helpers for call instruction codegen.
 //!
 //! Contains operand conversion, type coercion, and result struct loading.
 

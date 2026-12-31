@@ -460,6 +460,20 @@ impl Lower {
                     // name gets a unique HIR name (MIR locals are
                     // function-wide by name).
                     let ast_name = self.pattern_to_name(pattern);
+                    // An ever-reassigned Str binding must be uniformly
+                    // heap: a static literal initializer gets one owned
+                    // clone, so every later release of the binding is a
+                    // heap free (reassignment releases, the scope-end
+                    // free) — never a rodata free.
+                    let heapified_init;
+                    let value = if self.reassigned_str_bindings.contains(&ast_name)
+                        && matches!(&value.kind, ast::ExprKind::StrLit(_))
+                    {
+                        heapified_init = Self::heapify_static_str(value.clone());
+                        &heapified_init
+                    } else {
+                        value
+                    };
                     let name = self.define_binding(&ast_name);
                     // Binding mutability drives the mutating-method
                     // rule (audit §10).
@@ -468,7 +482,61 @@ impl Lower {
                     let annotated_type_id = type_ann
                         .as_ref()
                         .map(|t| self.resolve_type_expr(t, registry));
-                    let inferred_type_id = annotated_type_id.or(value_hir.type_id);
+                    // A bare generic annotation (`let a: Array = [1,2]`)
+                    // is satisfied by the value's SPECIALIZATION — but
+                    // the binding must carry the concrete type, not the
+                    // unspecialized template. The drop glue resolves
+                    // through the binding's type: a template-typed
+                    // binding looks up the un-suffixed `_method_Array_drop`
+                    // (which never exists — only `__Int`/`__Any`
+                    // specializations are emitted) and silently lowers
+                    // to a no-op drop, leaking the buffer and elements.
+                    // The value's concrete form is either the matching
+                    // generic-struct SPECIALIZATION (`Array__Int`) or
+                    // the value-kind collection itself
+                    // (`TypeKind::Array { Int }` — the literal's kind).
+                    let inferred_type_id = match (annotated_type_id, value_hir.type_id) {
+                        (Some(ann), Some(val_tid)) => {
+                            let ann_is_template = registry.struct_type_args(ann).is_none()
+                                && registry
+                                    .generic_struct_params(ann)
+                                    .is_some_and(|ps| !ps.is_empty());
+                            let adopt_specialization = ann_is_template
+                                && (registry
+                                    .struct_type_args(val_tid)
+                                    .is_some_and(|(origin, _)| {
+                                        registry.display_name(ann) == origin
+                                    })
+                                    || {
+                                        let val_kind =
+                                            registry.get(val_tid).map(|i| i.kind.clone());
+                                        matches!(
+                                            (val_kind, registry.display_name(ann).as_str()),
+                                            (Some(TypeKind::Array { .. }), "Array")
+                                                | (Some(TypeKind::Map { .. }), "Map")
+                                                | (Some(TypeKind::Set { .. }), "Set")
+                                        )
+                                    });
+                            if adopt_specialization {
+                                Some(val_tid)
+                            } else {
+                                Some(ann)
+                            }
+                        }
+                        (Some(ann), None) => Some(ann),
+                        (None, v) => v,
+                    };
+                    // Str provenance registry: record heap-initialized
+                    // Str bindings so `return s`/`??`/`Some(s)` sites can
+                    // pass the buffer through instead of cloning (the
+                    // clone's original has no other owner and leaks).
+                    // Must mirror the ownership analysis's
+                    // heap_str_bindings — both read the same initializer.
+                    if inferred_type_id == Some(builtin::STR)
+                        && self.hir_str_is_heap(&value_hir, registry)
+                    {
+                        self.str_binding_heap.insert(name.clone(), true);
+                    }
                     // NOTE: Do NOT overwrite value_hir.type_id with annotated type.
                     // The value expression must keep its original type so the type checker
                     // can compare it against the annotation and detect mismatches.
@@ -543,9 +611,56 @@ impl Lower {
                     }
                 }
                 let target_expr = self.pattern_to_expr(target);
+                let mut value_hir = self.lower_expr_typed(value, registry);
+                // Uniform heap provenance for Str assignments: a
+                // heap-classified Str binding (heap initializer, or
+                // ever-reassigned and thus uniformly heapified) must
+                // never be handed a value it does not OWN:
+                //   - a static literal / static binding (rodata) —
+                //     the binding's later heap free would free rodata;
+                //   - an unknown mixed form — unclassifiable.
+                // Those become one owned clone on store. A FRESH
+                // heap rhs (concat, a Str-returning call, a runtime
+                // primitive→Str cast) and a heap binding rhs pass
+                // through: the fresh buffer has no other owner, and a
+                // moved binding's drop is suppressed by the ownership
+                // analysis (assign-value consumes).
+                if let PatternKind::Ident(tname) = &target.kind {
+                    let hir_target = self.resolve_name(tname);
+                    let target_is_str = self
+                        .var_types
+                        .get(&hir_target)
+                        .map(|t| *t == builtin::STR)
+                        .unwrap_or(false);
+                    let target_heap = self
+                        .str_binding_heap
+                        .get(&hir_target)
+                        .copied()
+                        .unwrap_or(false)
+                        || self.reassigned_str_bindings.contains(tname);
+                    if target_is_str
+                        && target_heap
+                        && !self.hir_str_assign_is_owned(&value_hir, registry)
+                    {
+                        let span = value_hir.span;
+                        value_hir = HirExpr::with_type(
+                            HirExprKind::BinOp {
+                                op: HirBinOp::Add,
+                                lhs: Box::new(value_hir),
+                                rhs: Box::new(HirExpr::with_type(
+                                    HirExprKind::Const(ConstValue::Str(String::new())),
+                                    builtin::STR,
+                                    span,
+                                )),
+                            },
+                            builtin::STR,
+                            span,
+                        );
+                    }
+                }
                 HirStmtKind::Assign {
                     target: target_expr,
-                    value: self.lower_expr_typed(value, registry),
+                    value: value_hir,
                 }
             }
 
@@ -659,37 +774,40 @@ impl Lower {
                 // functions: callers assume every returned string is
                 // heap-owned. A static/unknown-provenance return is
                 // heap-ified by concat with "" (a fresh clone); heap
-                // returns (concat results, owned-returning calls,
-                // heap bindings) pass through untouched.
-                let values: Vec<ast::Expr> = if self.current_fn_returns_str {
-                    values
-                        .iter()
-                        .map(|e| {
-                            if self.str_expr_is_heap(e) {
-                                e.clone()
-                            } else {
-                                let span = e.span;
-                                ast::Expr::new(
-                                    ast::ExprKind::Binary {
-                                        left: Box::new(e.clone()),
-                                        op: ast::BinaryOp::Add,
-                                        right: Box::new(ast::Expr::new(
-                                            ast::ExprKind::StrLit(String::new()),
-                                            span,
-                                        )),
-                                    },
-                                    span,
-                                )
-                            }
-                        })
-                        .collect()
-                } else {
-                    values.clone()
-                };
+                // returns pass through untouched. The decision is made
+                // on the LOWERED value — the AST-level provenance
+                // probe cannot see through calls (every call was
+                // "static"), so `return f()` / `return local` cloned
+                // and leaked the original buffer.
+                let lowered: Vec<HirExpr> = values
+                    .iter()
+                    .map(|e| self.lower_expr_typed(e, registry))
+                    .collect();
                 HirStmtKind::Return(
-                    values
-                        .iter()
-                        .map(|e| self.lower_expr_typed(e, registry))
+                    lowered
+                        .into_iter()
+                        .map(|l| {
+                            if !self.current_fn_returns_str
+                                || l.type_id != Some(builtin::STR)
+                                || self.hir_str_is_heap(&l, registry)
+                            {
+                                return l;
+                            }
+                            let span = l.span;
+                            HirExpr::with_type(
+                                HirExprKind::BinOp {
+                                    op: HirBinOp::Add,
+                                    lhs: Box::new(l),
+                                    rhs: Box::new(HirExpr::with_type(
+                                        HirExprKind::Const(ConstValue::Str(String::new())),
+                                        builtin::STR,
+                                        span,
+                                    )),
+                                },
+                                builtin::STR,
+                                span,
+                            )
+                        })
                         .collect(),
                 )
             }

@@ -120,6 +120,31 @@ pub const DOO_STR_FREE: &str = "doo_str_free";
 /// they are never owned local values, so the ownership analyzer
 /// must never move-track them. One list, one truth — add new Tier A
 /// symbols here and nowhere else.
+/// Tier A runtime symbols that only READ their arguments (the
+/// print family): they never free or take ownership of a passed
+/// pointer. Distinct from `doo_str_free`/`doo_free`, which DO take
+/// ownership. A binding passed here is a borrow, not a move — the
+/// binding's own drop still runs.
+pub fn is_read_only_runtime_symbol(name: &str) -> bool {
+    matches!(
+        name,
+        DOO_PRINT_STR
+            | DOO_PRINTLN
+            | DOO_FLUSH
+            | DOO_INT_TO_STR
+            | DOO_FLOAT_TO_STR
+            | DOO_BOOL_TO_STR
+            | DOO_NULL_TO_STR
+    )
+}
+
+/// Compiler-known print entry points (the MIR builder expands calls
+/// to these names into the print runtime calls). They READ their
+/// arguments and never free them.
+pub fn is_print_intrinsic(name: &str) -> bool {
+    matches!(name, "print" | "println" | "__print_interp")
+}
+
 pub fn is_tier_a_runtime_symbol(name: &str) -> bool {
     matches!(
         name,

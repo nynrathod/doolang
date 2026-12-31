@@ -40,6 +40,22 @@ check_trace test_drop_last_use_in_loop.doo
 check_expect test_reassign_leaks.doo
 check_trace test_reassign_leaks.doo
 
+# Str ownership regressions: the owned-return contract (return
+# <local>/<call> passes the buffer through), uniform heap
+# provenance on assignment (no wild free of rodata), move-on-store
+# for heap bindings (no aliasing double free), let-copy moves.
+check_expect test_own_str_return.doo
+check_trace test_own_str_return.doo
+
+# Construction-temporary ownership: bare-generic annotations drop
+# (no no-op drop shell), literal receivers release, literal element
+# temps release (nested buffers, heap fields, element destructors
+# exactly once per materialization), discarded owning calls drop,
+# view coalesces stay views (no aliased double free), map results
+# are specialization-typed.
+check_expect test_own_literals.doo
+check_trace test_own_literals.doo
+
 say "== zero-sized element types; randomized reference model (Map/Set/Array) =="
 check_expect test_zst.doo
 check_expect test_model_collections.doo

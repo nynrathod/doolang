@@ -77,6 +77,12 @@ pub struct Lower {
     /// Such bindings are freed exactly once (the DropInserter's
     /// provenance-aware path); static literal bindings never free.
     pub(crate) str_binding_heap: FxHashMap<String, bool>,
+    /// Str `let` bindings that this function ever reassigns. Their
+    /// provenance must be uniformly heap (see heapify_static_str):
+    /// a binding that starts on a static rodata literal but is later
+    /// reassigned would otherwise mix static and heap pointers, and
+    /// any release of the overwritten value risks freeing rodata.
+    pub(crate) reassigned_str_bindings: FxHashSet<String>,
     /// Hoist counter for owned expression temporaries.
     pub(crate) hoist_counter: u64,
     /// Methods whose RESULT is a borrowed view of their receiver,
@@ -112,6 +118,17 @@ pub struct Lower {
     pub(crate) set_literal_counter: u64,
 
     pub(crate) array_literal_counter: usize,
+
+    /// Counter for literal-ELEMENT owning temporaries (`$elem1`, …):
+    /// a collection literal's element expressions are passed to the
+    /// construction `push`/`set` calls, which only BORROW them (the
+    /// call ABI) after deep-cloning into the buffer — the argument
+    /// temp itself must be released at the statement's end or its
+    /// own storage leaks (nested literals' buffers, struct literals'
+    /// heap fields). `$elem`, NOT `$own`: the hoist-block pass
+    /// double-releases `$own` names, and these release through the
+    /// ordinary last-use schedule.
+    pub(crate) elem_temp_counter: u64,
 
     // --- Namespace and visibility (lowering/namespaces.rs) ---
     /// Module of every top-level item, parallel to `program.items`
@@ -258,6 +275,7 @@ impl Lower {
             binding_muts: FxHashMap::default(),
             iterated_bindings: Vec::new(),
             str_binding_heap: FxHashMap::default(),
+            reassigned_str_bindings: FxHashSet::default(),
             hoist_counter: 0,
             borrowing_methods: FxHashMap::default(),
             consuming_methods: FxHashMap::default(),
@@ -280,6 +298,7 @@ impl Lower {
             map_literal_counter: 0,
             object_literal_counter: 0,
             set_literal_counter: 0,
+            elem_temp_counter: 0,
         }
     }
 
@@ -314,6 +333,176 @@ impl Lower {
                 .copied()
                 .unwrap_or(false),
             _ => false,
+        }
+    }
+
+    /// HIR-level Str provenance (post-lowering): does this expression
+    /// materialize an owned HEAP string? Mirrors the ownership
+    /// analysis's `hir_str_expr_is_heap` — the two MUST agree, or a
+    /// binding one side classifies static gets a heap free (freeing
+    /// rodata) or a heap binding never frees (leak). Used where the
+    /// decision needs the lowered form (Return, ??, Some payloads) —
+    /// the AST-level `str_expr_is_heap` cannot see through calls.
+    pub(crate) fn hir_str_is_heap(&self, expr: &HirExpr, registry: &TypeRegistry) -> bool {
+        use doo_core::types::{builtin, TypeKind};
+        if let HirExprKind::MethodCall { .. } = &expr.kind {
+            // A declared `@borrow` method returns a VIEW of its
+            // receiver's storage — not an owned heap buffer. Treating
+            // it as owned passed the aliased pointer through (the
+            // map.get double free: the Optional payload aliased the
+            // table's stored string and the temp's drop freed it
+            // under the table).
+            if self.method_result_is_view(expr, registry) {
+                return false;
+            }
+        }
+        match &expr.kind {
+            HirExprKind::Const(ConstValue::Str(_)) => false,
+            // Str + Str (or Str + primitive interpolation) is the
+            // concat path — a fresh heap buffer.
+            HirExprKind::BinOp { op, .. }
+                if matches!(op, HirBinOp::Add) =>
+            {
+                true
+            }
+            // `a ?? b`: both arms were heap-ified at lowering when
+            // Str-typed, so the result is uniformly heap exactly when
+            // the fallback is.
+            HirExprKind::BinOp { op, rhs, .. }
+                if matches!(op, HirBinOp::NullCoalesce) =>
+            {
+                self.hir_str_is_heap(rhs, registry)
+            }
+            // Calls own their results (the owned-return contract: a
+            // Str-returning function returns an owned heap buffer).
+            HirExprKind::Call { .. } | HirExprKind::MethodCall { .. } => true,
+            // A cast TO Str from a word-like primitive runs a runtime
+            // conversion (doo_int_to_str & friends) — a fresh heap
+            // buffer. Pointer-represented sources format as a rodata
+            // type-name constant — static.
+            HirExprKind::Cast { value, to_type } => {
+                if *to_type != builtin::STR {
+                    return false;
+                }
+                matches!(
+                    value
+                        .type_id
+                        .and_then(|t| registry.get(t).map(|i| i.kind.clone())),
+                    Some(TypeKind::Int)
+                        | Some(TypeKind::Int8)
+                        | Some(TypeKind::Int16)
+                        | Some(TypeKind::Int32)
+                        | Some(TypeKind::Int64)
+                        | Some(TypeKind::UInt8)
+                        | Some(TypeKind::UInt16)
+                        | Some(TypeKind::UInt32)
+                        | Some(TypeKind::UInt64)
+                        | Some(TypeKind::UInt)
+                        | Some(TypeKind::Float32)
+                        | Some(TypeKind::Float64)
+                        | Some(TypeKind::Bool)
+                        | Some(TypeKind::Char)
+                )
+            }
+            HirExprKind::Local { name } => self
+                .str_binding_heap
+                .get(name)
+                .copied()
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// A Str value an assignment target can take OVER without a
+    /// clone: a freshly materialized heap buffer (a concat, a
+    /// Str-returning call, a runtime primitive→Str cast) or a
+    /// heap-provenance binding (assign-value consumes — the analysis
+    /// suppresses the source's drop). Everything else — rodata
+    /// literals, static bindings, unknown mixed forms — must be
+    /// cloned on store (two owners, or a rodata free).
+    pub(crate) fn hir_str_assign_is_owned(
+        &self,
+        expr: &HirExpr,
+        registry: &TypeRegistry,
+    ) -> bool {
+        use doo_core::types::{builtin, TypeKind};
+        if let HirExprKind::MethodCall { .. } = &expr.kind {
+            // A `@borrow` view result must be cloned on store — two
+            // owners would otherwise free the receiver's storage.
+            if self.method_result_is_view(expr, registry) {
+                return false;
+            }
+        }
+        match &expr.kind {
+            // Str + Str (or Str + primitive interpolation): a fresh
+            // heap buffer per evaluation.
+            HirExprKind::BinOp { op, .. } if matches!(op, HirBinOp::Add) => true,
+            // A call owns its result (the owned-return contract).
+            HirExprKind::Call { .. } | HirExprKind::MethodCall { .. } => true,
+            // A cast TO Str from a word-like primitive runs a runtime
+            // conversion — a fresh heap buffer.
+            HirExprKind::Cast { value, to_type } => {
+                *to_type == builtin::STR
+                    && matches!(
+                        value.type_id.and_then(|t| registry.get(t).map(|i| i.kind.clone())),
+                        Some(TypeKind::Int)
+                            | Some(TypeKind::Int8)
+                            | Some(TypeKind::Int16)
+                            | Some(TypeKind::Int32)
+                            | Some(TypeKind::Int64)
+                            | Some(TypeKind::UInt8)
+                            | Some(TypeKind::UInt16)
+                            | Some(TypeKind::UInt32)
+                            | Some(TypeKind::UInt64)
+                            | Some(TypeKind::UInt)
+                            | Some(TypeKind::Float32)
+                            | Some(TypeKind::Float64)
+                            | Some(TypeKind::Bool)
+                            | Some(TypeKind::Char)
+                    )
+            }
+            // A heap-provenance binding: the store moves it (the
+            // analysis suppresses the source's drop at its last use).
+            HirExprKind::Local { name } => self
+                .str_binding_heap
+                .get(name)
+                .copied()
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// A method-call expression whose result is a declared BORROWED
+    /// VIEW (`@borrow`): the returned bytes alias the receiver's
+    /// storage — never an owned heap buffer. Ownership rules must
+    /// clone such a value before taking it over.
+    fn method_result_is_view(&self, expr: &HirExpr, registry: &TypeRegistry) -> bool {
+        let HirExprKind::MethodCall {
+            receiver, method, ..
+        } = &expr.kind
+        else {
+            return false;
+        };
+        // Resolve the receiver's type name — its own type annotation,
+        // or the binding's recorded type.
+        let ty_name = receiver
+            .type_id
+            .or_else(|| match &receiver.kind {
+                HirExprKind::Local { name } => self.var_types.get(name).copied(),
+                _ => None,
+            })
+            .and_then(|t| crate::lowering::type_name_of(t, registry));
+        match ty_name {
+            Some(tn) => self
+                .borrowing_methods
+                .get(&tn)
+                .is_some_and(|ms| ms.contains(method)),
+            // Type unknown: any type declaring this method `@borrow` —
+            // conservative (a needless clone beats an aliased free).
+            None => self
+                .borrowing_methods
+                .values()
+                .any(|ms| ms.contains(method)),
         }
     }
 
@@ -359,6 +548,24 @@ impl Lower {
             | ast::ExprKind::Nil
             | ast::ExprKind::StrLit(_) => false, // PODs / static rodata
             _ => {
+                // A coalesce whose LEFT is a borrowed view is itself a
+                // VIEW — never an owned temp. Hoisting it (the
+                // receiver of `(m.get(k) ?? "x").len()`) freed the
+                // view's aliased payload — the collection's stored
+                // value — at the statement's end, and the collection's
+                // own drop freed it again (the map.get double free).
+                // The `$own_ext` fallback still releases, at the
+                // hoist block's end.
+                if let ast::ExprKind::Binary {
+                    op: ast::BinaryOp::NullCoalesce,
+                    left,
+                    ..
+                } = &expr.kind
+                {
+                    if self.left_is_borrow_view(left, registry) {
+                        return false;
+                    }
+                }
                 if self.str_expr_is_heap(expr) {
                     return true;
                 }
@@ -817,23 +1024,39 @@ impl Lower {
                     }
                 }
             }
-            ast::ExprKind::MethodCall { object, args, .. } => {
+            ast::ExprKind::MethodCall { object, method, args, .. } => {
                 // The receiver materializes an owned value too
                 // (`expr.method()`): hoist it so its snapshot drops at
                 // the statement's end — the unbound
-                // `(m.get(i) ?? "x").len()` leak. LITERAL receivers are
-                // exempt: a builder chain's method may RETURN the
-                // receiver (`[1, 2].concat(x)` returns self) — a hoisted
-                // temp would alias the result, and both drops would
-                // free the same buffer. Unhoisted, the returned self is
-                // the result binding's own value.
-                if !matches!(
-                    object.kind,
-                    ast::ExprKind::ArrayLit(_)
-                        | ast::ExprKind::SetLit(_)
-                        | ast::ExprKind::MapLit(_)
-                        | ast::ExprKind::StructLit { .. }
-                ) {
+                // `(m.get(i) ?? "x").len()` leak. LITERAL receivers
+                // hoist as well, EXCEPT when the callee TAKES OVER the
+                // receiver's storage: an `@consume` method (map,
+                // filter) releases the receiver inside the callee, and
+                // an `@borrow` view method's result views the receiver
+                // (the view's borrow rules govern its lifetime — the
+                // hoisted temp would drop under the view). Every other
+                // literal receiver (`["a","b"].join("-")` — the temp's
+                // buffer and elements) LEAKED unhoisted: the literal
+                // desugars to a Block-scoped `__arrN` temp inside the
+                // statement's value, which no drop pass ever descends
+                // into.
+                let literal_type_name = match &object.kind {
+                    ast::ExprKind::ArrayLit(_) => Some("Array".to_string()),
+                    ast::ExprKind::MapLit(_) => Some("Map".to_string()),
+                    ast::ExprKind::SetLit(_) => Some("Set".to_string()),
+                    ast::ExprKind::StructLit { name, .. } => Some(name.clone()),
+                    _ => None,
+                };
+                let callee_takes_over = literal_type_name.is_some_and(|tn| {
+                    self.consuming_methods
+                        .get(&tn)
+                        .is_some_and(|ms| ms.contains(method))
+                        || self
+                            .borrowing_methods
+                            .get(&tn)
+                            .is_some_and(|ms| ms.contains(method))
+                });
+                if !callee_takes_over {
                     self.hoist_one_arg(object, hoists, registry);
                 };
                 for a in args.iter_mut() {
@@ -1032,6 +1255,64 @@ impl Lower {
     }
 
     /// Push a new scope onto the scope stack.
+    /// One owned heap clone of a static Str expression: `v + ""` —
+    /// the established heap-ification idiom (the concat result is a
+    /// fresh malloc'd C string). Used to give an ever-reassigned Str
+    /// binding uniform heap provenance: every drop of it — a
+    /// reassignment release or the scope-end free — is then a heap
+    /// free, never a rodata free.
+    /// Bind a literal-ELEMENT expression to a compiler temp before it
+    /// is passed to the construction call (`__arrN.push(el)`): the
+    /// call only borrows its argument (pointer to the caller's slot)
+    /// after deep-cloning the value into the buffer — without a
+    /// binding, the argument temp has no owner and its own storage
+    /// leaks. The temp is a plain `$elemN` Let, so the ordinary
+    /// last-use drop schedule releases it at the statement's end
+    /// (Rust's expression-end temporary lifetime).
+    pub(crate) fn elem_temp(
+        &mut self,
+        lowered: HirExpr,
+        span: doo_core::Span,
+        stmts: &mut Vec<HirStmt>,
+    ) -> HirExpr {
+        self.elem_temp_counter += 1;
+        let temp = format!("$elem{}", self.elem_temp_counter);
+        let ty = lowered.type_id;
+        stmts.push(HirStmt::new(
+            HirStmtKind::Let {
+                name: temp.clone(),
+                type_id: ty,
+                value: lowered,
+                mutable: false,
+                ownership: crate::Ownership::Owned,
+            },
+            span,
+        ));
+        let mut out = HirExpr::new(HirExprKind::Local { name: temp }, span);
+        // The temp's reference carries the type so downstream type
+        // inference flows through (the literal's common element type
+        // reads the elements' type_ids — an untyped temp collapsed
+        // `[[1,2],[3,4]]` to [Any] and the nested loop's index
+        // reached MIR unconverted).
+        out.type_id = ty;
+        out
+    }
+
+    pub(crate) fn heapify_static_str(v: ast::Expr) -> ast::Expr {
+        let span = v.span;
+        ast::Expr::new(
+            ast::ExprKind::Binary {
+                left: Box::new(v),
+                op: ast::BinaryOp::Add,
+                right: Box::new(ast::Expr::new(
+                    ast::ExprKind::StrLit(String::new()),
+                    span,
+                )),
+            },
+            span,
+        )
+    }
+
     pub fn push_scope(&mut self) {
         self.scope_stack.push(FxHashMap::default());
     }
@@ -1061,6 +1342,7 @@ impl Lower {
         self.binding_muts.clear();
         self.iterated_bindings.clear();
         self.str_binding_heap.clear();
+        self.reassigned_str_bindings.clear();
         self.current_fn_returns_str = false;
     }
 

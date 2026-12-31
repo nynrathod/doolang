@@ -2595,7 +2595,26 @@ fn struct_drop_fn_name(
             &arg_names,
         ));
     }
-    Some(doo_core::constants::mangle_method(struct_name, "drop"))
+    // A bare generic TEMPLATE type (`let a: Array = f()` — a function
+    // whose bare `-> Array` return erases the element type): only the
+    // mangled SPECIALIZATIONS exist in the module, never the plain
+    // name, so the lookup silently failed and the drop glue lowered
+    // to an empty no-op shell — the buffer (and its elements)
+    // leaked. The unparameterized runtime form is the __Any
+    // specialization (std literals construct via new__Any); fall
+    // back to its drop so the storage is still released.
+    let plain = doo_core::constants::mangle_method(struct_name, "drop");
+    if ctx.module.get_function(&plain).is_some() {
+        return Some(plain);
+    }
+    let any_spec = doo_core::constants::mangle_specialization(
+        &plain,
+        &["Any".to_string()],
+    );
+    if ctx.module.get_function(&any_spec).is_some() {
+        return Some(any_spec);
+    }
+    Some(plain)
 }
 
 pub(crate) fn emit_drop_at<'ctx>(

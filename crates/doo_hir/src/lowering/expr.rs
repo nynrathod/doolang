@@ -470,10 +470,13 @@ impl Lower {
                     // A hoisted `$own_ext` fallback was heap-ified by
                     // the hoister (`"x" + ""`); wrapping it again would
                     // turn the binding into a fresh unowned temporary.
+                    // The heap check runs on the LOWERED fallback — the
+                    // AST probe cannot see through calls, so `x ?? f()`
+                    // re-cloned and leaked f()'s owned result.
                     let is_hoisted_fallback = matches!(&right.kind, ExprKind::Ident(n) if n.starts_with("$own_ext"));
                     if rhs_hir.type_id == Some(builtin::STR)
                         && !is_hoisted_fallback
-                        && !self.str_expr_is_heap(right)
+                        && !self.hir_str_is_heap(&rhs_hir, registry)
                     {
                         rhs_hir = HirExpr::with_type(
                             HirExprKind::BinOp {
@@ -584,8 +587,12 @@ impl Lower {
                         // static payloads (concat with "" — one owned
                         // clone) so EVERY Optional<Str> payload is
                         // heap, and the ?? result is uniformly freed.
+                        // The check runs on the LOWERED payload —
+                        // calls own their results; the AST probe
+                        // classified them static and re-cloned
+                        // (leaking the call's buffer).
                         if payload.type_id == Some(builtin::STR)
-                            && !self.str_expr_is_heap(&args[0])
+                            && !self.hir_str_is_heap(&payload, registry)
                         {
                             payload = HirExpr::with_type(
                                 HirExprKind::BinOp {
@@ -918,6 +925,16 @@ impl Lower {
                     out.type_id = Some(registry.register_array(builtin::ANY));
                     return out;
                 }
+                // An element expression that MATERIALIZES an owned
+                // value (a nested literal, a struct literal, a call,
+                // a concat) must be bound to a temp before it is
+                // passed to `push` — the construction call only
+                // borrows its argument (deep-cloning into the buffer),
+                // so an unbound argument temp's own storage leaks.
+                let owns: Vec<bool> = elements
+                    .iter()
+                    .map(|e| self.arg_needs_hoisting(e, registry))
+                    .collect();
                 let lowered: Vec<HirExpr> = elements
                     .iter()
                     .map(|e| self.lower_expr_typed(e, registry))
@@ -965,8 +982,14 @@ impl Lower {
                     },
                     let_span,
                 )];
-                for el in lowered {
+                for (i, el) in lowered.into_iter().enumerate() {
                     let push_span = synth(&mut seq);
+                    let el = if owns[i] {
+                        let tmp_span = synth(&mut seq);
+                        self.elem_temp(el, tmp_span, &mut stmts)
+                    } else {
+                        el
+                    };
                     let receiver = Box::new(HirExpr::new(
                         HirExprKind::Local {
                             name: arr_name.clone(),
@@ -1014,6 +1037,19 @@ impl Lower {
                 //     __mapN }
                 // The compiler implements NONE of the map — hashing,
                 // probing, and insertion are library code.
+                // As with array literals: an owning key/value
+                // expression must be bound to a temp before `set`
+                // borrows it (an unbound argument temp's storage
+                // leaks).
+                let owns: Vec<(bool, bool)> = entries
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            self.arg_needs_hoisting(k, registry),
+                            self.arg_needs_hoisting(v, registry),
+                        )
+                    })
+                    .collect();
                 let lowered: Vec<(HirExpr, HirExpr)> = entries
                     .iter()
                     .map(|(k, v)| {
@@ -1068,8 +1104,20 @@ impl Lower {
                     },
                     let_span,
                 )];
-                for (k, v) in lowered {
+                for (i, (k, v)) in lowered.into_iter().enumerate() {
                     let set_span = synth(&mut seq);
+                    let k = if owns[i].0 {
+                        let tmp_span = synth(&mut seq);
+                        self.elem_temp(k, tmp_span, &mut stmts)
+                    } else {
+                        k
+                    };
+                    let v = if owns[i].1 {
+                        let tmp_span = synth(&mut seq);
+                        self.elem_temp(v, tmp_span, &mut stmts)
+                    } else {
+                        v
+                    };
                     stmts.push(HirStmt::new(
                         HirStmtKind::Expr(HirExpr::new(
                             HirExprKind::MethodCall {
@@ -1108,6 +1156,13 @@ impl Lower {
             // same rule as array literals). The compiler implements
             // NONE of the set — set.doo delegates to the Map table.
             ExprKind::SetLit(elements) => {
+                // As with array literals: an owning element expression
+                // must be bound to a temp before `add` borrows it (the
+                // unbound argument temp's storage leaks).
+                let owns: Vec<bool> = elements
+                    .iter()
+                    .map(|e| self.arg_needs_hoisting(e, registry))
+                    .collect();
                 let lowered: Vec<HirExpr> = elements
                     .iter()
                     .map(|e| self.lower_expr_typed(e, registry))
@@ -1154,8 +1209,14 @@ impl Lower {
                     },
                     let_span,
                 )];
-                for el in lowered {
+                for (i, el) in lowered.into_iter().enumerate() {
                     let add_span = synth(&mut seq);
+                    let el = if owns[i] {
+                        let tmp_span = synth(&mut seq);
+                        self.elem_temp(el, tmp_span, &mut stmts)
+                    } else {
+                        el
+                    };
                     stmts.push(HirStmt::new(
                         HirStmtKind::Expr(HirExpr::new(
                             HirExprKind::MethodCall {
@@ -1326,6 +1387,18 @@ impl Lower {
                 )];
                 for (k, v) in lowered {
                     let set_span = synth(&mut seq);
+                    // The object-literal value materializes as a Str
+                    // (a join result, a wordlike cast) — an owning
+                    // form that must be bound to a temp before `set`
+                    // borrows it, or the argument temp's buffer leaks.
+                    let v = if v.type_id == Some(builtin::STR)
+                        && self.hir_str_is_heap(&v, registry)
+                    {
+                        let tmp_span = synth(&mut seq);
+                        self.elem_temp(v, tmp_span, &mut stmts)
+                    } else {
+                        v
+                    };
                     stmts.push(HirStmt::new(
                         HirStmtKind::Expr(HirExpr::new(
                             HirExprKind::MethodCall {

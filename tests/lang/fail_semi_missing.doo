@@ -1,9 +1,10 @@
-// semi_missing.doo — simple statements end with `;` (no automatic
-// insertion).
+// Semicolons are NOT required at a line end: newlines and `}` separate
+// statements (spec §7). A separator IS required between two statements
+// on the SAME line — this file omits it and must be rejected.
 // REJECT: MISSING SEMICOLON
+
 fn main() -> Int {
-    let x = 1
-    let y = 2;
-    print(x + y);
-    return 0;
+    let a = 1 let b = 2
+    println(a + b)
+    return 0
 }

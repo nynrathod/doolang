@@ -57,6 +57,10 @@ pub struct Monomorphizer<'a> {
     /// protocol), recorded once per offending type — the driver
     /// fails the compile with these after monomorphization.
     key_errors: Vec<String>,
+
+    /// Counter for statement-position owning-call temps ($ownM1, ...).
+    /// Distinct from the lowerer's $ownN so names never collide.
+    own_temp_counter: u32,
 }
 
 impl<'a> Monomorphizer<'a> {
@@ -73,6 +77,7 @@ impl<'a> Monomorphizer<'a> {
             concrete_function_names: FxHashSet::default(),
             function_return_types: FxHashMap::default(),
             key_errors: Vec::new(),
+            own_temp_counter: 0,
         }
     }
 
@@ -700,6 +705,43 @@ impl<'a> Monomorphizer<'a> {
         match &mut stmt.kind {
             HirStmtKind::Expr(expr) => {
                 self.process_expr(expr);
+                // A discarded statement-position call whose result
+                // OWNS heap data (`src.map(f);`) must not leak: at
+                // HIR-lowering time the generic method's return type
+                // was unknown (the peek missed), so the lowerer's own
+                // hoist could not fire. NOW the specialized type is
+                // known — bind the result in a `$own` temp so the
+                // drop machinery owns and releases it at the
+                // statement's end.
+                if self.expr_is_owning_discard(expr) {
+                    let span = expr.span;
+                    let old = std::mem::replace(
+                        expr,
+                        HirExpr::new(HirExprKind::Const(ConstValue::Nil), span),
+                    );
+                    let tid = old.type_id;
+                    self.own_temp_counter += 1;
+                    let temp = format!("$ownM{}", self.own_temp_counter);
+                    if let Some(t) = tid {
+                        self.binding_types.insert(temp.clone(), t);
+                    }
+                    *expr = HirExpr::new(
+                        HirExprKind::Block {
+                            stmts: vec![HirStmt::new(
+                                HirStmtKind::Let {
+                                    name: temp,
+                                    type_id: tid,
+                                    value: old,
+                                    mutable: false,
+                                    ownership: Ownership::Owned,
+                                },
+                                span,
+                            )],
+                            expr: None,
+                        },
+                        span,
+                    );
+                }
             }
             HirStmtKind::Let {
                 name,
@@ -708,7 +750,15 @@ impl<'a> Monomorphizer<'a> {
                 ..
             } => {
                 self.process_expr(value);
-                if type_id.is_none() {
+                // A compiler-hoisted `$own`/`$own_ext` temp's
+                // DECLARED type came from the pre-specialization HIR
+                // (often a builtin fallback like `[Any]`/element-type
+                // echo). Refresh it from the now-concrete value — the
+                // drop glue resolves through the binding's type, and
+                // a stale one either drops the wrong shape or skips
+                // the drop entirely.
+                let is_own_temp = name.starts_with("$own");
+                if type_id.is_none() || is_own_temp {
                     if let Some(value_tid) = value.type_id {
                         if value_tid != doo_core::types::builtin::ANY {
                             *type_id = Some(value_tid);
@@ -836,6 +886,55 @@ impl<'a> Monomorphizer<'a> {
                 self.process_expr(expr);
             }
             HirStmtKind::Break | HirStmtKind::Continue | HirStmtKind::Drop { .. } => {}
+        }
+    }
+
+    /// A discarded statement-position call whose result OWNS heap
+    /// data: bind it in a `$ownM` temp so the drop machinery releases
+    /// it at the statement's end. Only Call/MethodCall shapes with a
+    /// KNOWN owning result type qualify — the print/println intrinsic
+    /// calls are excluded (the MIR builder expands them by NAME;
+    /// hoisting would hide the pattern) and void/primitive returns
+    /// own nothing.
+    fn expr_is_owning_discard(&self, expr: &HirExpr) -> bool {
+        let callee_ok = match &expr.kind {
+            HirExprKind::Call { func, .. } => {
+                // print/println/__print_interp are intrinsics expanded
+                // by name in the MIR builder — never hoist them.
+                match &func.kind {
+                    HirExprKind::Local { name } | HirExprKind::Global { name } => {
+                        !doo_core::constants::ffi_names::is_print_intrinsic(name)
+                    }
+                    _ => true,
+                }
+            }
+            HirExprKind::MethodCall { .. } => true,
+            _ => false,
+        };
+        callee_ok
+            && expr
+                .type_id
+                .is_some_and(|tid| self.type_is_owning_discard(tid))
+    }
+
+    /// The heap-owning result kinds: pointer-shaped values whose
+    /// buffers must be released. Plain primitives and Void own
+    /// nothing; unknown types (None) stay unhoisted. An Optional owns
+    /// only when its payload does (`s.remove(i)` → Optional<Int> is
+    /// POD — wrapping it in a temp/drop pair per loop iteration is
+    /// pure overhead).
+    fn type_is_owning_discard(&self, tid: TypeId) -> bool {
+        match self.registry.get(tid).map(|i| i.kind.clone()) {
+            Some(TypeKind::Str)
+            | Some(TypeKind::Array { .. })
+            | Some(TypeKind::Map { .. })
+            | Some(TypeKind::Set { .. })
+            | Some(TypeKind::Struct { .. })
+            | Some(TypeKind::Box { .. }) => true,
+            Some(TypeKind::Optional { inner }) => {
+                self.registry.needs_drop(inner)
+            }
+            _ => false,
         }
     }
 
@@ -1186,6 +1285,16 @@ impl<'a> Monomorphizer<'a> {
             }
             HirExprKind::Borrow { expr: inner, .. } => {
                 self.process_expr(inner);
+                // A borrow's type IS the borrowed value's type. The
+                // for-loop desugar builds `let __x_arrN = <Borrow>`
+                // with no type of its own; without the propagation
+                // the binding stays untyped and its index (the loop's
+                // element read) reaches MIR unconverted when the
+                // iterable's own type only materialized here (a
+                // map/filter result binding).
+                if expr.type_id.is_none() {
+                    expr.type_id = inner.type_id;
+                }
             }
             HirExprKind::Cast { value, to_type } => {
                 self.process_expr(value);

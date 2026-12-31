@@ -24,9 +24,16 @@ else
 fi
 
 say "== drop-glue sequence (every destructor exactly once) =="
-# The expected exact sequence: every element drops exactly once, at the
-# last use of its owner (see the comments in the file).
-EXPECTED_DROP="E 3 D 1 D 2 D 3 E 3 D 5 D 6 D 4 E 3 D 7 D 8 D 9 E 2 D 10 D 11 E 4 D 12 D 15 E 2 D 13 D 14 E 3 D 16 E 2 D 17 D 18 E 2 D 19 D 20 E 2 D 21 D 22 mapped END"
+# The expected exact sequence. Every element value drops EXACTLY ONCE
+# per materialization: construction temps (the literal's argument
+# temporaries, released at the construction statement's end — Rust's
+# expression-end temporary lifetime) AND the stored clones (dropped at
+# the owner binding's last use). `arr.push(v)` deep-clones into the
+# buffer and only BORROWS its argument, so `let t = T{..}; arr.push(t)`
+# and `arr.push(T{..})` must print the same D-lines — the literal
+# form used to skip the construction-temp destructor and leak its
+# storage (the nested-literal 2×32 buffer leak).
+EXPECTED_DROP="D 1 D 3 D 2 E 3 D 1 D 2 D 3 D 6 D 5 D 4 E 3 D 5 D 6 D 4 D 8 D 9 D 7 E 3 D 7 D 8 D 9 D 10 D 11 E 2 D 10 D 11 D 13 D 15 D 12 D 14 E 4 D 12 D 15 E 2 D 13 D 14 D 17 D 16 D 18 E 3 D 16 E 2 D 17 D 18 D 19 D 19 D 20 D 20 E 2 D 19 D 20 D 21 D 22 E 2 D 21 D 22 mapped END"
 OUT=$("$DOO" run test_array_drop.doo 2>/dev/null | norm)
 if [ "$OUT" = "$EXPECTED_DROP" ]; then
     ok "test_array_drop.doo (exact sequence)"

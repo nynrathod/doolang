@@ -1,0 +1,90 @@
+// test_own_str_return.doo — the owned-return contract and Str
+// provenance regressions, fixed 0.5.x:
+//
+// 1. `return <local>` and `return <call>` in a Str-returning
+// function must pass the heap buffer through UNTOUCHED (the
+// AST-level provenance probe classified every call "static" and
+// cloned — the original buffer leaked; a Str binding was never
+// recorded as heap, so `return local` cloned too).
+// 2. A static Str stored into a heap-classified binding must be
+// heapified on store (a rodata pointer freed as heap = WILD
+// FREE at the binding's release).
+// 3. A heap Str binding stored into another must MOVE (the source's
+// drop suppressed) — using the source afterwards through call
+// args (which borrow by ABI) reads a valid buffer; exactly one
+// free.
+// 4. `let b = a` moves `a`: both bindings read through call args,
+// exactly one free.
+// 5. A Str param returns conservatively cloned (callers may pass
+// rodata literals straight through the ABI).
+//
+// The tracer must see ZERO real leaks and NO double free.
+//
+// EXPECT output (every line, in order):
+//   outer= inner-result  inner= inner-result
+//   built= a-b
+//   copied= static-t
+//   copy-t-again= static-t
+//   moved= heapvalue  still= heapvalue
+//   passthrough= passthrough-value
+//   STR RETURN PASSED
+
+fn inner() -> Str {
+    return "inner-result"
+}
+
+fn outer() -> Str {
+    // return <call>: inner's owned result flows through untouched.
+    return inner()
+}
+
+fn build() -> Str {
+    // return <local>: a reassigned, uniformly-heap local binding.
+    let mut r: Str = "a"
+    r = r + "-b"
+    return r
+}
+
+fn take_id(s: Str) -> Str {
+    // A param may receive rodata through the ABI; the return is a
+    // conservative owned clone.
+    return s
+}
+
+fn main() -> Int {
+    // 1. both return forms
+    println("outer=", outer(), " inner=", inner())
+
+    // 1b. the reassignment loop pattern (std join): every
+    // intermediate freed, result owned by the binding.
+    let mut acc: Str = ""
+    for i in 0..3 {
+        acc = acc + "x"
+    }
+    println("built=", build())
+
+    // 2. static-ident into a heap binding: heapified on store,
+    // released once at scope end (used to be a wild free).
+    let mut heapified: Str = build()
+    let static_src: Str = "static-t"
+    heapified = static_src
+    println("copied=", heapified)
+    // and a static literal reassignment (the join-loop init shape)
+    heapified = "static-t"
+    println("copy-t-again=", heapified)
+
+    // 3. heap binding into another heap binding: a move; the source
+    // stays readable through the borrowed call ABI.
+    let mut dst: Str = "dst"
+    let src: Str = take_id("heapvalue")
+    dst = src
+    println("moved=", dst, " still=", src)
+
+    // 4. let-copy: b moves a's buffer; both readable, one free.
+    let a: Str = take_id("passthrough-value")
+    let b: Str = a
+    println("passthrough=", b)
+
+    println("STR RETURN PASSED")
+    return 0
+}

@@ -1175,9 +1175,40 @@ impl<'a> DropInserter<'a> {
                 continue;
             }
 
+            if std::env::var("DOO_DEBUG_DROPSCHED").is_ok() {
+                let dec = self
+                    .ownership_results
+                    .and_then(|r| {
+                        self.last_use_span
+                            .get(name)
+                            .and_then(|sp| r.get_decision(&self.current_function, name, *sp))
+                    })
+                    .map(|d| format!("{:?}", d))
+                    .unwrap_or_else(|| "no-decision".to_string());
+                eprintln!(
+                    "[dropsched] fn={} name={} last={} needs_drop={} body_local={} dec={}",
+                    self.current_function,
+                    name,
+                    last_idx,
+                    self.needs_drop.contains(name),
+                    self.body_locals.contains(name),
+                    dec
+                );
+            }
             // CRITICAL: Don't drop variables whose last use was a Move
             // When a variable is moved, ownership is transferred - no drop needed
             if let Some(ownership_results) = self.ownership_results {
+                // A binding STILL moved-out at the end of the analysis
+                // owns nothing — the consumer released it. The move
+                // may precede the last use (`let b = a; println(a)`):
+                // call args borrow by ABI and never move, so the last
+                // use's decision is a Borrow that would otherwise
+                // mask the move and double-free (the let-copy alias
+                // defect). Reassignment clears the moved state, so a
+                // re-initialized binding still drops.
+                if ownership_results.is_moved(&self.current_function, name) {
+                    continue;
+                }
                 if let Some(span) = self.last_use_span.get(name) {
                     if let Some(decision) =
                         ownership_results.get_decision(&self.current_function, name, *span)
@@ -1572,14 +1603,25 @@ impl<'a> DropInserter<'a> {
                     match target_name {
                         Some(name) if self.needs_drop.contains(&name) => {
                             // Str bindings hold their value (the C-string
-                            // pointer) DIRECTLY, and their drop depends on
-                            // static-vs-heap provenance (the
-                            // heap_str_bindings rule): a late release here
-                            // could free a static rodata pointer. Str
-                            // reassignment stays outside the transform —
-                            // a documented limitation (concat reassignment
-                            // leaks its intermediates).
-                            if value.type_id == Some(doo_core::types::builtin::STR) {
+                            // pointer) DIRECTLY; releasing the old value
+                            // is sound exactly under UNIFORM heap
+                            // provenance — the binding is heap-marked
+                            // (heap_str_bindings) and the incoming value
+                            // is heap. The lowerer makes ever-reassigned
+                            // Str bindings uniformly heap (their static
+                            // initializers and assigned literals get one
+                            // owned clone); anything outside that
+                            // guarantee stays untransformed — a leak,
+                            // never a rodata free.
+                            let is_str_target = value.type_id == Some(doo_core::types::builtin::STR)
+                                || target.type_id == Some(doo_core::types::builtin::STR);
+                            let str_sound = !is_str_target
+                                || (self.heap_str_bindings.contains(&name)
+                                    && self.hir_str_expr_is_heap(
+                                        value,
+                                        &mut FxHashSet::default(),
+                                    ));
+                            if !str_sound {
                                 live.insert(name);
                                 Action::None
                             } else {

@@ -1249,6 +1249,19 @@ impl Lower {
             })
         });
 
+        // The synthetic element binding (and the internal array view)
+        // are inserted straight into the HIR body — lower_stmt_typed
+        // never runs for them, so var_types misses them and a NESTED
+        // loop iterating the element lowers its iterable untyped (the
+        // inner index reached MIR unconverted). Register them BEFORE
+        // the body lowers — the body is where the lookups happen.
+        if let Some(t) = elem_type {
+            self.var_types.insert(elem_var.clone(), t);
+        }
+        if let Some(t) = arr_type {
+            self.var_types.insert(internal_arr.clone(), t);
+        }
+
         // Lower body statements in the loop's own scope: the pattern
         // bindings live only inside the body.
         self.push_scope();
@@ -1421,12 +1434,11 @@ impl Lower {
             HirStmtKind::Let {
                 name: internal_arr.clone(),
                 type_id: arr_type,
-                value: HirExpr::with_type(
+                value: HirExpr::new(
                     HirExprKind::Borrow {
                         expr: Box::new(lowered_arr),
                         mutable: false,
                     },
-                    arr_type.unwrap_or(builtin::ANY),
                     span,
                 ),
                 mutable: false,

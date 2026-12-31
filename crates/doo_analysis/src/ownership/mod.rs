@@ -63,12 +63,21 @@ impl UseLocation {
 #[derive(Debug, Clone, Default)]
 pub struct OwnershipResults {
     decisions: FxHashMap<UseLocation, Decision>,
+    /// Bindings still MOVED at the end of their function's analysis:
+    /// (function, name) -> the move's span. The moved-out value's
+    /// storage belongs to whatever consumed it — a later non-consuming
+    /// use (a call arg borrows by ABI) must not resurrect the binding's
+    /// own drop. The drop scheduler consults this when the binding's
+    /// LAST use is such a borrow (the `let b = a; println(a)` masked-
+    /// move double free).
+    moved: FxHashMap<(String, String), Span>,
 }
 
 impl OwnershipResults {
     pub fn new() -> Self {
         Self {
             decisions: FxHashMap::default(),
+            moved: FxHashMap::default(),
         }
     }
 
@@ -109,6 +118,14 @@ impl OwnershipResults {
         &self.decisions
     }
 
+    /// Was this binding still moved-out (un-reassigned) at the end of
+    /// its function's analysis? Its storage now belongs to the
+    /// consumer — the binding's own drop must not run.
+    pub fn is_moved(&self, function: impl AsRef<str>, name: &str) -> bool {
+        self.moved
+            .contains_key(&(function.as_ref().to_string(), name.to_string()))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.decisions.is_empty()
     }
@@ -134,6 +151,14 @@ impl OwnershipResults {
                 OwnershipDecision::Drop => Decision::Drop,
             };
             self.decisions.insert(loc.clone(), mapped);
+        }
+        // The end-of-analysis moved state: a binding still moved-out
+        // has NO storage of its own left, regardless of what its last
+        // use's decision says.
+        let function = thir.current_function().to_string();
+        for (name, span) in thir.moved_bindings() {
+            self.moved
+                .insert((function.clone(), name.to_string()), span);
         }
     }
 }
@@ -497,6 +522,13 @@ impl ThirOwnershipResults {
 
     pub fn move_span(&self, name: &str) -> Option<Span> {
         self.moved.get(name).copied()
+    }
+
+    /// Bindings still moved at the end of this function's analysis
+    /// (name, move span) — merged into the HIR-keyed results so the
+    /// drop scheduler can see through later borrow-uses.
+    pub fn moved_bindings(&self) -> impl Iterator<Item = (&str, Span)> {
+        self.moved.iter().map(|(n, s)| (n.as_str(), *s))
     }
 
     /// Reassignment re-initializes the binding — a previous move is undone.
@@ -920,6 +952,20 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
                     }
                     _ => false,
                 };
+                // Read-only runtime calls (the print family the
+                // surface syntax desugars to) READ their arguments —
+                // they never free them. A liveness Move at the
+                // binding's last use would suppress its drop and the
+                // value would leak through the runtime call (the
+                // print-leak defect: `println(s)` moved `s`,
+                // doo_print_str read it, nobody freed it).
+                let read_only_call = match &func.kind {
+                    ThirExprKind::Var(fname) => {
+                        doo_core::constants::ffi_names::is_read_only_runtime_symbol(fname)
+                            || doo_core::constants::ffi_names::is_print_intrinsic(fname)
+                    }
+                    _ => false,
+                };
                 for (i, a) in args.iter().enumerate() {
                     if i == 0 && receiver_is_arg {
                         if let ThirExprKind::Var(name) = &a.kind {
@@ -927,6 +973,13 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
                                 self.receiver_use(name, a.span);
                                 continue;
                             }
+                        }
+                    }
+                    if read_only_call {
+                        if let ThirExprKind::Var(name) = &a.kind {
+                            self.results
+                                .record(name, a.span, OwnershipDecision::Borrow);
+                            continue;
                         }
                     }
                     self.analyze_arg(a, consuming_call);
@@ -1120,6 +1173,33 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
                 self.results.record(name, arg.span, OwnershipDecision::Borrow);
                 return;
             }
+        }
+        // A BLOCK-valued argument — every collection/struct literal
+        // lowers to `Block { let __arrN = …; …; __arrN }`. The tail IS
+        // the argument value, so it must take the SAME borrow path as
+        // a plain Var argument: analyze_expr's liveness would Move it
+        // at its last use, suppressing the construction temp's drop —
+        // the value only flows into a borrowed call ABI slot, so
+        // nobody would release the temp's own buffer (the
+        // nested-literal leak: `[[T{}], [T{}]]` leaked both inner
+        // buffers). The binding form (`let i = [T{}]; [i]`) already
+        // drops twice — construction temp plus stored clone — and the
+        // literal form must match.
+        if let ThirExprKind::Block(stmts, tail) = &arg.kind {
+            for s in stmts {
+                self.analyze_stmt(s);
+            }
+            if let Some(e) = tail {
+                if let ThirExprKind::Var(name) = &e.kind {
+                    if !self.non_movable.contains(name) {
+                        self.results
+                            .record(name, e.span, OwnershipDecision::Borrow);
+                        return;
+                    }
+                }
+                self.analyze_expr(e, false);
+            }
+            return;
         }
         self.analyze_expr(arg, false);
     }

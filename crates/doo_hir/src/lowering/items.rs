@@ -246,6 +246,10 @@ impl Lower {
             })
             .collect();
 
+        // Str reassignment analysis runs BEFORE the body is lowered:
+        // the Let arm needs the complete set of ever-reassigned Str
+        // bindings to give their initializers uniform heap provenance.
+        self.reassigned_str_bindings = collect_reassigned_str_bindings(&f.body);
         let body: Vec<HirStmt> = f
             .body
             .iter()
@@ -645,5 +649,70 @@ fn extract_const_value(expr: &HirExpr) -> Option<ConstValue> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Str `let` bindings that this function's body ever reassigns (a
+/// plain or compound `=` assignment). Recursive through statement
+/// bodies; deliberately NOT through closures (a closure assigning an
+/// outer Str binding is rare and stays untransformed — a leak, never
+/// a rodata free).
+pub(crate) fn collect_reassigned_str_bindings(body: &[ast::Stmt]) -> rustc_hash::FxHashSet<String> {
+    let mut str_lets: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    let mut assigned: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    scan_str_assign_stmts(body, &mut str_lets, &mut assigned);
+    str_lets.intersection(&assigned).cloned().collect()
+}
+
+fn scan_str_assign_stmts(
+    stmts: &[ast::Stmt],
+    str_lets: &mut rustc_hash::FxHashSet<String>,
+    assigned: &mut rustc_hash::FxHashSet<String>,
+) {
+    use doo_frontend::ast::{ElseBranch, PatternKind, StmtKind, TypeExprKind};
+    for s in stmts {
+        match &s.kind {
+            ast::StmtKind::Let {
+                pattern,
+                type_ann,
+                value,
+                ..
+            } => {
+                if let PatternKind::Ident(name) = &pattern.kind {
+                    let ann_str = type_ann
+                        .as_ref()
+                        .map(|t| matches!(&t.kind, TypeExprKind::Named(n) if n == "Str"))
+                        .unwrap_or(false);
+                    if ann_str || matches!(&value.kind, ast::ExprKind::StrLit(_)) {
+                        str_lets.insert(name.clone());
+                    }
+                }
+            }
+            ast::StmtKind::Assign { target, .. } | ast::StmtKind::CompoundAssign { target, .. } => {
+                if let PatternKind::Ident(name) = &target.kind {
+                    assigned.insert(name.clone());
+                }
+            }
+            ast::StmtKind::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                scan_str_assign_stmts(then_block, str_lets, assigned);
+                if let Some(eb) = else_branch {
+                    match eb {
+                        ElseBranch::Block(b) => {
+                            scan_str_assign_stmts(b, str_lets, assigned)
+                        }
+                        ElseBranch::ElseIf(s) => {
+                            scan_str_assign_stmts(std::slice::from_ref(s), str_lets, assigned)
+                        }
+                    }
+                }
+            }
+            ast::StmtKind::For { body, .. } => scan_str_assign_stmts(body, str_lets, assigned),
+            ast::StmtKind::Block(b) => scan_str_assign_stmts(b, str_lets, assigned),
+            _ => {}
+        }
     }
 }
