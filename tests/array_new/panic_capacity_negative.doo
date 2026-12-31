@@ -2,6 +2,6 @@
 // role (capacity overflow), never an unchecked allocation.
 
 fn main() -> Int {
-    let a = Array.withCapacity(-5);
+    let a = Array::with_capacity(-5);
     return a.capacity();
 }

@@ -1,6 +1,6 @@
 // withCapacity: exactly one buffer allocation, zero descriptor boxes.
 fn main() -> Int {
-    let mut a = Array.withCapacity(100);
+    let mut a = Array::with_capacity(100);
     for i in 0..100 {
         a.push(i);
     }

@@ -7,13 +7,13 @@
 
 struct Bag { items: [Int] }
 
-fn sumOf(items: [Int]) -> Int {
+fn sum_of(items: [Int]) -> Int {
     let mut total = 0;
     for v in items { total = total + v; }
     return total;
 }
 
-fn makeArr(n: Int) -> [Int] {
+fn make_arr(n: Int) -> [Int] {
     let mut result: [Int] = [];
     for k in 0..n {
         result.push(k * 10);
@@ -21,9 +21,9 @@ fn makeArr(n: Int) -> [Int] {
     return result;
 }
 
-import std::Array
-import std::Ptr
-import std::Mem
+use std::array
+use std::ptr
+use std::mem
 
 fn main() {
 
@@ -155,8 +155,8 @@ fn main() {
     print("=== 14. isEmpty ===");
     let empty2: [Int] = [];
     let nonempty = [1, 2, 3];
-    print("Empty isEmpty:", empty2.isEmpty());
-    print("Nonempty isEmpty:", nonempty.isEmpty());
+    print("Empty isEmpty:", empty2.is_empty());
+    print("Nonempty isEmpty:", nonempty.is_empty());
     print("");
 
     print("=== 15. Pop ===");
@@ -176,8 +176,8 @@ fn main() {
 
     print("=== 17. IndexOf ===");
     let search = [5, 10, 15, 20, 25];
-    print("Index of 15:", search.indexOf(15));
-    print("Index of 99:", search.indexOf(99));
+    print("Index of 15:", search.index_of(15));
+    print("Index of 99:", search.index_of(99));
     print("");
 
     print("=== 18. Clear ===");
@@ -242,7 +242,7 @@ fn main() {
     ins.insert(0, 0);
     ins.insert(ins.len(), 4);
     print("inserted:", ins[0], ins[1], ins[2], ins[3]);
-    let rem = ins.removeAt(0);
+    let rem = ins.remove_at(0);
     print("removed:", rem, "first now:", ins[0]);
     print("");
 
@@ -280,7 +280,7 @@ fn main() {
     print("");
 
     print("=== 32. forEach ===");
-    [10, 20, 30].forEach((n: Int) => { print("item:", n); });
+    [10, 20, 30].for_each((n: Int) => { print("item:", n); });
     print("");
 
     print("=== 33. find / every / some ===");
@@ -301,7 +301,7 @@ fn main() {
     print("");
 
     print("=== 35. Empty queries ===");
-    print("indexOf:", emp.indexOf(1));
+    print("indexOf:", emp.index_of(1));
     print("contains:", emp.contains(1));
     print("count:", emp.count(1));
     print("");
@@ -340,18 +340,18 @@ fn main() {
 
     print("=== 41. Array as fn arg (borrow) ===");
     let arg = [1, 2, 3];
-    print("sum:", sumOf(arg));
+    print("sum:", sum_of(arg));
     print("still usable:", arg[0]);
     print("");
 
     print("=== 42. Array from fn ===");
-    let made = makeArr(3);
+    let made = make_arr(3);
     print("made len:", made.len(), "made[2]:", made[2]);
     print("");
 
     print("=== 43. Std Array (pure std path) ===");
     let mut arr: [Int] = [];
-    print("empty:", arr.isEmpty());
+    print("empty:", arr.is_empty());
     arr.push(10);
     arr.push(20);
     arr.push(30);

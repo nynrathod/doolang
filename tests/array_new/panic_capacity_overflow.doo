@@ -2,6 +2,6 @@
 // 64-bit word aborts before the allocator is called.
 
 fn main() -> Int {
-    let a = Array.withCapacity(2000000000000000000);
+    let a = Array::with_capacity(2000000000000000000);
     return a.capacity();
 }

@@ -20,7 +20,7 @@ fn test_construction() -> Int {
     let mut failed = 0;
     let empty: [Int] = [];
     failed = failed + check(empty.len() == 0, "empty literal length");
-    failed = failed + check(empty.isEmpty(), "empty literal isEmpty");
+    failed = failed + check(empty.is_empty(), "empty literal isEmpty");
     let one = [42];
     failed = failed + check(one.len() == 1, "single literal length");
     let nums = [1, 2, 3];
@@ -96,11 +96,11 @@ fn test_insert_remove() -> Int {
     failed = failed + check(a[0] == 0, "insert front");
     a.insert(a.len(), 4);
     failed = failed + check(a[4] == 4, "insert at len appends");
-    let removed = a.removeAt(1);
+    let removed = a.remove_at(1);
     failed = failed + check(removed == 1, "removeAt returns element");
     failed = failed + check(a.len() == 4, "removeAt length");
     failed = failed + check(a[0] == 0 && a[1] == 2 && a[2] == 3, "removeAt shifts left");
-    let swapped = a.swapRemove(0);
+    let swapped = a.swap_remove(0);
     failed = failed + check(swapped == 0, "swapRemove returns element");
     failed = failed + check(a[0] == 4, "swapRemove moves last into hole");
     failed = failed + check(a.len() == 3, "swapRemove length");
@@ -112,8 +112,8 @@ fn test_search() -> Int {
     let a = [4, 5, 6, 5];
     failed = failed + check(a.contains(5), "contains true");
     failed = failed + check(!a.contains(9), "contains false");
-    failed = failed + check(a.indexOf(6) ?? -1 == 2, "indexOf found");
-    failed = failed + check(a.indexOf(9) ?? -1 == -1, "indexOf missing");
+    failed = failed + check(a.index_of(6) ?? -1 == 2, "indexOf found");
+    failed = failed + check(a.index_of(9) ?? -1 == -1, "indexOf missing");
     failed = failed + check(a.count(5) == 2, "count");
     return failed;
 }
@@ -162,7 +162,7 @@ fn test_swap_reverse_fill() -> Int {
 fn test_sort() -> Int {
     let mut failed = 0;
     let mut a = [5, 3, 1, 4, 2];
-    a.sortWith((x: Int, y: Int) -> Bool => x < y);
+    a.sort_with((x: Int, y: Int) -> Bool => x < y);
     failed = failed + check(a.len() == 5, "sort length");
     let mut ok = true;
     for i in 0..a.len() {
@@ -172,7 +172,7 @@ fn test_sort() -> Int {
     };
     failed = failed + check(ok, "sort ascending order");
     let mut d = [1, 2, 3];
-    d.sortWith((x: Int, y: Int) -> Bool => x > y);
+    d.sort_with((x: Int, y: Int) -> Bool => x > y);
     failed = failed + check(d[0] == 3 && d[2] == 1, "sort descending");
     return failed;
 }
@@ -185,7 +185,7 @@ fn test_sort_stability() -> Int {
         Point { x: 2, y: 2 },
         Point { x: 1, y: 2 },
     ];
-    pts.sortWith((p: Point, q: Point) -> Bool => p.x < q.x);
+    pts.sort_with((p: Point, q: Point) -> Bool => p.x < q.x);
     failed = failed + check(pts[0].x == 1 && pts[0].y == 1, "stable order 0");
     failed = failed + check(pts[1].x == 1 && pts[1].y == 2, "stable order 1");
     failed = failed + check(pts[2].x == 2 && pts[2].y == 1, "stable order 2");
@@ -211,7 +211,7 @@ fn test_functional() -> Int {
     failed = failed + check(![2, 5, 6].every((n: Int) -> Bool => n / 2 * 2 == n), "every false");
     failed = failed + check([1, 3, 6].some((n: Int) -> Bool => n / 2 * 2 == n), "some true");
     failed = failed + check(![1, 3, 5].some((n: Int) -> Bool => n / 2 * 2 == n), "some false");
-    [1, 2, 3].forEach((n: Int) => n);
+    [1, 2, 3].for_each((n: Int) => n);
     println("");
     return failed;
 }
@@ -233,7 +233,7 @@ fn test_retain_truncate_clear() -> Int {
 
 fn test_capacity() -> Int {
     let mut failed = 0;
-    let mut a = Array.withCapacity(10);
+    let mut a = Array::with_capacity(10);
     failed = failed + check(a.capacity() == 10, "withCapacity capacity");
     failed = failed + check(a.len() == 0, "withCapacity empty");
     a.push(1);
@@ -254,8 +254,8 @@ fn test_nested_arrays() -> Int {
     grid.push([6, 7]);
     failed = failed + check(grid.len() == 3, "nested push");
     failed = failed + check(grid[2][1] == 7, "nested index index");
-    let flatTotal = grid[1][0] + grid[1][1] + grid[1][2];
-    failed = failed + check(flatTotal == 12, "nested element reads");
+    let flat_total = grid[1][0] + grid[1][1] + grid[1][2];
+    failed = failed + check(flat_total == 12, "nested element reads");
     return failed;
 }
 
@@ -302,12 +302,12 @@ fn test_new_methods() -> Int {
     // found-at-0 payload; see the report's limitations section.
     let mut t = [3, 1, 4, 1, 5, 9, 2, 6];
     t.sort();
-    failed = failed + check(t.binarySearch(3) ?? -1 == 3, "binarySearch found");
-    failed = failed + check(t.binarySearch(9) ?? -1 == 7, "binarySearch last");
-    failed = failed + check(t.binarySearch(0) ?? -1 == -1, "binarySearch below range");
-    failed = failed + check(t.binarySearch(7) ?? -1 == -1, "binarySearch gap value");
+    failed = failed + check(t.binary_search(3) ?? -1 == 3, "binarySearch found");
+    failed = failed + check(t.binary_search(9) ?? -1 == 7, "binarySearch last");
+    failed = failed + check(t.binary_search(0) ?? -1 == -1, "binarySearch below range");
+    failed = failed + check(t.binary_search(7) ?? -1 == -1, "binarySearch gap value");
     let big = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
-    failed = failed + check(big.binarySearch(17) ?? -1 == 8, "binarySearch 10 elems");
+    failed = failed + check(big.binary_search(17) ?? -1 == 8, "binarySearch 10 elems");
     // dedup removes consecutive duplicates only.
     let mut d = [1, 1, 2, 3, 3, 3, 1];
     d.dedup();
@@ -333,7 +333,7 @@ fn test_drain_split_splice() -> Int {
     failed = failed + check(none.len() == 0, "drain empty range");
     // splitOff: self keeps [0, at), result owns [at, len).
     let mut b = [1, 2, 3, 4];
-    let tail = b.splitOff(2);
+    let tail = b.split_off(2);
     failed = failed + check(b.len() == 2, "splitOff head length");
     failed = failed + check(b[0] == 1 && b[1] == 2, "splitOff head contents");
     failed = failed + check(tail.len() == 2, "splitOff tail length");

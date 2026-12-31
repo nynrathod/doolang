@@ -188,25 +188,25 @@ impl IntoQuery for Database {
     // time, then emits a single parameterized FFI call.
 
     @extern("doo_db", "doo_orm_find")
-    fn find<T>(self, model: T) -> Query<T> { }
+    fn find<T>(self, model: T) -> Query<T>
 
     @extern("doo_db", "doo_orm_find_one")
-    fn findOne<T>(self, model: T) -> Query<T> { }
+    fn findOne<T>(self, model: T) -> Query<T>
 
     @extern("doo_db", "doo_orm_count")
-    fn count<T>(self, model: T) -> Query<T> { }
+    fn count<T>(self, model: T) -> Query<T>
 
     @extern("doo_db", "doo_orm_insert")
-    fn insert<T>(self, model: T, data: T) -> Query<T> { }
+    fn insert<T>(self, model: T, data: T) -> Query<T>
 
     @extern("doo_db", "doo_orm_insert_many")
-    fn insertMany<T>(self, model: T, data: [T]) -> Query<T> { }
+    fn insertMany<T>(self, model: T, data: [T]) -> Query<T>
 
     @extern("doo_db", "doo_orm_update")
-    fn update<T>(self, model: T) -> Query<T> { }
+    fn update<T>(self, model: T) -> Query<T>
 
     @extern("doo_db", "doo_orm_delete")
-    fn delete<T>(self, model: T) -> Query<T> { }
+    fn delete<T>(self, model: T) -> Query<T>
 }
 
 // ============================================================================

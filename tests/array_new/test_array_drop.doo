@@ -15,7 +15,7 @@ impl Track {
     }
 }
 
-fn expectDrop(id: Int) -> Void {
+fn expect_drop(id: Int) -> Void {
     print("E");
     println(id);
 }
@@ -24,43 +24,43 @@ fn main() -> Int {
     // 1. Array of T dropped at scope end: each element exactly once,
     //    in element order (D1 D2 D3).
     let a = [Track { id: 1 }, Track { id: 2 }, Track { id: 3 }];
-    expectDrop(a.len());
+    expect_drop(a.len());
 
     // 2. truncate drops only the removed tail (D4 D5), the kept
     //    element survives until the scope end (D6).
     let mut b = [Track { id: 4 }, Track { id: 5 }, Track { id: 6 }];
-    expectDrop(b.len());
+    expect_drop(b.len());
     b.truncate(1);
 
     // 3. retain drops the rejected elements (D7), kept ones drop at
     //    scope end (D8 D9).
     let mut c = [Track { id: 7 }, Track { id: 8 }, Track { id: 9 }];
-    expectDrop(c.len());
+    expect_drop(c.len());
     c.retain((t: Track) -> Bool => t.id >= 8);
 
     // 4. clear drops everything immediately (D10 D11).
     let mut d = [Track { id: 10 }, Track { id: 11 }];
-    expectDrop(d.len());
+    expect_drop(d.len());
     d.clear();
 
     // 5. drain moves the range out bitwise: only the result's drop
     //    drops them (D13 D14); the source drops the rest (D12 D15).
     let mut e = [Track { id: 12 }, Track { id: 13 }, Track { id: 14 }, Track { id: 15 }];
-    expectDrop(e.len());
+    expect_drop(e.len());
     let drained = e.drain(1, 3);
-    expectDrop(drained.len());
+    expect_drop(drained.len());
 
     // 6. splitOff: the tail transfers bitwise into the result; the
     //    source keeps the head (D16 then D17 D18).
     let mut f = [Track { id: 16 }, Track { id: 17 }, Track { id: 18 }];
-    expectDrop(f.len());
-    let tail = f.splitOff(1);
-    expectDrop(tail.len());
+    expect_drop(f.len());
+    let tail = f.split_off(1);
+    expect_drop(tail.len());
 
     // 7. Nested arrays: the outer drop runs each inner array's std
     //    drop, which drops each inner element (D19 D20 inside inner).
     let grid = [[Track { id: 19 }], [Track { id: 20 }]];
-    expectDrop(grid.len());
+    expect_drop(grid.len());
 
     // 8. map consumes the source: source elements drop inside map
     //    (D21 D22). The [Int] result of a T != U map is discarded
@@ -68,7 +68,7 @@ fn main() -> Int {
     //    params is a tracked monomorphizer gap (see the report), so
     //    binding it would type it [Track] and crash its drop.
     let src = [Track { id: 21 }, Track { id: 22 }];
-    expectDrop(src.len());
+    expect_drop(src.len());
     src.map((t: Track) -> Int => t.id);
     println("mapped");
 
