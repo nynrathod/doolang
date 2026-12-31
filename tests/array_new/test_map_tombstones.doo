@@ -18,7 +18,7 @@ fn main() -> Int {
     // Survivors re-set while tombstones are still in their chains:
     // must update in place, never duplicate.
     for round in 0..300 {
-        let mut m: {Int, Int} = Map.new();
+        let mut m: {Int, Int} = Map::new();
         for i in 0..12 {
             m.set(i * 1000 + round, i);
         };
@@ -52,7 +52,7 @@ fn main() -> Int {
     // an existing key behind a tombstone must return the EXISTING
     // value and never insert a second entry.
     for round in 0..300 {
-        let mut m: {Int, Int} = Map.new();
+        let mut m: {Int, Int} = Map::new();
         for i in 0..10 {
             m.set(i * 77 + round, i);
         };
@@ -89,7 +89,7 @@ fn main() -> Int {
     // bucket and wrap to bucket 0. Removal + reinsertion across the
     // wrap point must preserve lookups.
     for round in 0..300 {
-        let mut m: {Int, Int} = Map.new();
+        let mut m: {Int, Int} = Map::new();
         // Fill to 13 of 16 — dense table forces long probe chains
         // that wrap the table boundary.
         for i in 0..13 {
@@ -129,7 +129,7 @@ fn main() -> Int {
     // ---------------------------------------------------------- P4
     // Full remove-then-reinsert cycles at scale (tombstone-heavy):
     // every cycle must return to the exact same membership.
-    let mut m: {Int, Int} = Map.new();
+    let mut m: {Int, Int} = Map::new();
     for i in 0..500 {
         m.set(i, i);
     };

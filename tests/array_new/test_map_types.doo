@@ -51,7 +51,7 @@ fn main() -> Int {
     // Explicit construction through the std methods. Like Rust's
     // HashMap::new(), the empty constructor needs the type from its
     // annotation (or a literal).
-    let mut m: Map<Str, Int> = Map.new();
+    let mut m: Map<Str, Int> = Map::new();
     m.set("a", 1);
     m.set("b", 2);
     print("explicit:", m);

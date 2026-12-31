@@ -1,11 +1,11 @@
 // test_own_literals.doo — ownership of construction temporaries,
 // fixed 0.5.x:
 //
-// 1. A binding annotated with a BARE generic (`let a: Array = …`)
-// must carry the value's CONCRETE type — a template-typed
-// binding's drop glue resolved the un-suffixed
-// `_method_Array_drop` (which never exists) and silently lowered
-// to a no-op shell: the buffer leaked.
+// 1. A nested literal binding (`let grid = [[1, 2], [3, 4]]`, type
+// INFERRED as [[Int]]): the nested for-in's element bindings are
+// typed, the values iterate, and the buffer and elements release
+// with full drop glue. (Array types are spelled `[Int]` / `[[Int]]`
+// or inferred — never a bare `: Array` annotation.)
 // 2. A literal RECEIVER (`["a","b"].join("-")`) must be bound to a
 // temp so its buffer and elements release at the statement's
 // end (the Block-scoped `__arrN` temp inside the statement
@@ -55,10 +55,10 @@ impl Track {
     }
 }
 
-fn mkarr() -> Array {
-    // A bare `-> Array` return erases the element type at the ABI
-    // level: the binding still gets a working drop (the __Any
-    // specialization fallback).
+fn mkarr() -> [Int] {
+    // a typed array return (`[Int]`): the value keeps its element
+    // type through the ABI and the discarded call's temp drops with
+    // full glue
     return [1, 2, 3]
 }
 
@@ -73,9 +73,9 @@ fn main() -> Int {
     let with_drops = [Track { id: 1 }]
     println("nested len= ", with_drops.len(), " v0= ", with_drops[0].id, " v1= ", with_drops[0].id + 100)
 
-    // 1. bare-generic annotation + 3's nested literal (both inner
-    // buffers and both element destructors release).
-    let grid: Array = [[1, 2], [3, 4]]
+    // 1. nested literal, type inferred as [[Int]] (no annotation):
+    // both inner buffers and both element destructors release.
+    let grid = [[1, 2], [3, 4]]
     let mut total = 0
     for row in grid {
         for v in row {

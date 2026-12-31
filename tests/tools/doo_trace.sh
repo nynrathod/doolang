@@ -5,6 +5,27 @@
 # Prints: the program's stdout, then `TRACE rc=N LEAKS=<line> DFREE=<ok|FAIL>`.
 set -u
 SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
+# Always compile with THIS checkout's freshly built compiler. A stale
+# `doo` install first on PATH silently traced the wrong binary: from
+# this script's /tmp workdir it could not even find the std library
+# (E0903) and rejected programs the current compiler accepts.
+REPO_ROOT="$(cd "$SCRIPTS/../.." && pwd)"
+# ALWAYS point the compiler at THIS checkout's stdlib, whichever binary
+# runs (repo build, separate build dir on PATH, wrapper). The build
+# happens in a /tmp workdir, so cwd-based discovery cannot work, and an
+# old stdlib sitting next to a separately-installed binary produced
+# wrong diagnostics (E0100 expected Array, found [[Int]]).
+export DOO_STDLIB_PATH="$REPO_ROOT/library/std"
+if [ -n "${DOO:-}" ] && [ -x "${DOO}" ]; then
+  DOO_BIN="$DOO"
+elif [ -x "$REPO_ROOT/target/release/doo" ]; then
+  DOO_BIN="$REPO_ROOT/target/release/doo"
+elif command -v doo >/dev/null 2>&1; then
+  DOO_BIN=doo
+else
+  echo "doo compiler not found: build it with 'cargo build --release' (or set DOO=/path/to/doo)" >&2
+  exit 2
+fi
 LIB=/tmp/doo_trace_lib
 mkdir -p "$LIB"
 if [ ! -x "$LIB/ptr5.so" ]; then
@@ -19,7 +40,7 @@ SRC_DIR=$(cd "$(dirname "$1")" && pwd)
 # Tests may include sibling files; copy the whole directory's .doo sources.
 cp "$SRC_DIR"/*.doo "$WORK/" 2>/dev/null
 cd "$WORK" || exit 2
-if ! doo build -O1 prog.doo > build.log 2>&1; then
+if ! "$DOO_BIN" build -O1 prog.doo > build.log 2>&1; then
   echo "BUILD FAILED:"; grep -v "hint:" build.log | tail -15; rm -rf "$WORK"; exit 2
 fi
 ./output > out.txt 2> err.txt; RC=$?

@@ -3,7 +3,7 @@
 // Note: Map<K,V> syntax not supported by compiler
 
 fn main() {
-    let mut scores: Map<Str, Int> = Map.new();
+    let mut scores: Map<Str, Int> = Map::new();
     scores.set(42, 100);
     print(scores);
 }

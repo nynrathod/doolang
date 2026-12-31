@@ -1,6 +1,6 @@
 // 100k string keys (SipHash over key bytes). Rust: map_strkeys.
 fn main() -> Int {
-    let mut m: Map<Str, Int> = Map.new();
+    let mut m: Map<Str, Int> = Map::new();
     for i in 0..100000 {
         m.set("k" + i, i);
     };

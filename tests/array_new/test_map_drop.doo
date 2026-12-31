@@ -48,7 +48,7 @@ fn main() -> Int {
     // Two values move into the map; the map owns clones of them, the
     // incoming temporaries drop at their statements' end.
     print("E 1");
-    let mut m: Map<Int, Track> = Map.new();
+    let mut m: Map<Int, Track> = Map::new();
     m.set(1, Track { id: 1 });
     m.set(2, Track { id: 2 });
     print("E 2");
