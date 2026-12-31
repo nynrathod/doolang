@@ -7,7 +7,9 @@
 use std::ffi::CStr;
 use std::os::raw::c_char;
 
-use crate::memory::{doo_alloc_empty_string, doo_alloc_string, doo_free};
+use crate::memory::{
+    doo_alloc_empty_string, doo_alloc_string, doo_clone_string, doo_free,
+};
 
 /// FFI string type - length-prefixed for safety.
 #[repr(C)]
@@ -168,6 +170,219 @@ pub extern "C" fn doo_string_split(str_ptr: *const c_char, delim_ptr: *const c_c
 
         data_ptr
     }
+}
+
+// ============================================================================
+// Str methods (the `impl Str` surface of std/str.doo)
+// ============================================================================
+//
+// ABI: a Doo `Str` argument arrives as its data pointer (a null-terminated
+// C string); a `Str` result is returned as a freshly `doo_alloc_string`-ed
+// C string the caller owns. `Int` is i64, `Bool` is i32 (0/1).
+
+/// `Str::clone` — a copy of the string (new allocation).
+#[no_mangle]
+pub extern "C" fn doo_string_clone(s: *const c_char) -> *mut c_char {
+    doo_clone_string(s)
+}
+
+/// `Str::is_empty` — 1/0.
+#[no_mangle]
+pub extern "C" fn doo_string_is_empty(s: *const c_char) -> i32 {
+    if s.is_null() {
+        return 1;
+    }
+    (unsafe { *s == 0 }) as i32
+}
+
+/// `Str::concat(other)` — a new allocation holding `self + other`.
+#[no_mangle]
+pub extern "C" fn doo_string_concat(a: *const c_char, b: *const c_char) -> *mut c_char {
+    if a.is_null() && b.is_null() {
+        return doo_alloc_empty_string();
+    }
+    let a = if a.is_null() { "" } else { unsafe { CStr::from_ptr(a) }.to_str().unwrap_or("") };
+    let b = if b.is_null() { "" } else { unsafe { CStr::from_ptr(b) }.to_str().unwrap_or("") };
+    let joined = format!("{}{}", a, b);
+    doo_alloc_string(&joined)
+}
+
+/// `Str::equals(other)` — byte equality, 1/0.
+#[no_mangle]
+pub extern "C" fn doo_string_equals(a: *const c_char, b: *const c_char) -> i32 {
+    if a.is_null() || b.is_null() {
+        return (a.is_null() && b.is_null()) as i32;
+    }
+    let a = unsafe { CStr::from_ptr(a) }.to_bytes();
+    let b = unsafe { CStr::from_ptr(b) }.to_bytes();
+    (a == b) as i32
+}
+
+/// `Str::substring(start, end)` — the byte range `[start, end)`, clamped.
+#[no_mangle]
+pub extern "C" fn doo_string_substring(
+    s: *const c_char,
+    start: i64,
+    end: i64,
+) -> *mut c_char {
+    if s.is_null() {
+        return doo_alloc_empty_string();
+    }
+    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+    let len = bytes.len() as i64;
+    let start = start.clamp(0, len);
+    let end = end.clamp(start, len);
+    let slice = &bytes[start as usize..end as usize];
+    // from_utf8_lossy: invalid UTF-8 (a slice through a multi-byte
+    // character) degrades instead of producing UB.
+    let cow = String::from_utf8_lossy(slice);
+    doo_alloc_string(cow.as_ref())
+}
+
+/// `Str::index_of(needle)` — byte index of the first occurrence, or -1.
+#[no_mangle]
+pub extern "C" fn doo_string_index_of(h: *const c_char, n: *const c_char) -> i64 {
+    if h.is_null() || n.is_null() {
+        return -1;
+    }
+    let hay = unsafe { CStr::from_ptr(h) }.to_bytes();
+    let needle = unsafe { CStr::from_ptr(n) }.to_bytes();
+    if needle.is_empty() {
+        return 0;
+    }
+    hay.windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| i as i64)
+        .unwrap_or(-1)
+}
+
+/// `Str::to_upper` — ASCII case mapping; other bytes pass through.
+#[no_mangle]
+pub extern "C" fn doo_string_to_upper(s: *const c_char) -> *mut c_char {
+    map_ascii_case(s, true)
+}
+
+/// `Str::to_lower` — ASCII case mapping; other bytes pass through.
+#[no_mangle]
+pub extern "C" fn doo_string_to_lower(s: *const c_char) -> *mut c_char {
+    map_ascii_case(s, false)
+}
+
+/// `Str::trim` — both ends, ASCII whitespace.
+#[no_mangle]
+pub extern "C" fn doo_string_trim(s: *const c_char) -> *mut c_char {
+    if s.is_null() {
+        return doo_alloc_empty_string();
+    }
+    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+    let trimmed = match trim_ascii(bytes) {
+        Ok(t) => t,
+        Err(_) => "",
+    };
+    doo_alloc_string(trimmed)
+}
+
+/// `Str::replace(old, new)` — every occurrence.
+#[no_mangle]
+pub extern "C" fn doo_string_replace_all(
+    h: *const c_char,
+    old: *const c_char,
+    new: *const c_char,
+) -> *mut c_char {
+    if h.is_null() {
+        return doo_alloc_empty_string();
+    }
+    let hay = unsafe { CStr::from_ptr(h) }.to_str().unwrap_or("");
+    let from = if old.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(old) }.to_str().unwrap_or("")
+    };
+    let to = if new.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(new) }.to_str().unwrap_or("")
+    };
+    let replaced = if from.is_empty() {
+        hay.to_string()
+    } else {
+        hay.replace(from, to)
+    };
+    doo_alloc_string(&replaced)
+}
+
+/// `Str::contains(needle)` — 1/0.
+#[no_mangle]
+pub extern "C" fn doo_string_contains(h: *const c_char, n: *const c_char) -> i32 {
+    if h.is_null() || n.is_null() {
+        return 0;
+    }
+    let hay = unsafe { CStr::from_ptr(h) }.to_bytes();
+    let needle = unsafe { CStr::from_ptr(n) }.to_bytes();
+    (needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)) as i32
+}
+
+/// `Str::starts_with(prefix)` — 1/0.
+#[no_mangle]
+pub extern "C" fn doo_string_starts_with(h: *const c_char, p: *const c_char) -> i32 {
+    if h.is_null() {
+        return 0;
+    }
+    let hay = unsafe { CStr::from_ptr(h) }.to_bytes();
+    let pfx = if p.is_null() {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_bytes()
+    };
+    hay.starts_with(pfx) as i32
+}
+
+/// `Str::ends_with(suffix)` — 1/0.
+#[no_mangle]
+pub extern "C" fn doo_string_ends_with(h: *const c_char, sfx: *const c_char) -> i32 {
+    if h.is_null() {
+        return 0;
+    }
+    let hay = unsafe { CStr::from_ptr(h) }.to_bytes();
+    let sfx = if sfx.is_null() {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(sfx) }.to_bytes()
+    };
+    hay.ends_with(sfx) as i32
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+fn map_ascii_case(s: *const c_char, upper: bool) -> *mut c_char {
+    if s.is_null() {
+        return doo_alloc_empty_string();
+    }
+    let bytes = unsafe { CStr::from_ptr(s) }.to_bytes();
+    let mapped: Vec<u8> = bytes
+        .iter()
+        .map(|&b| match b {
+            b'a'..=b'z' if upper => b - 32,
+            b'A'..=b'Z' if !upper => b + 32,
+            _ => b,
+        })
+        .collect();
+    let cow = String::from_utf8_lossy(&mapped);
+    doo_alloc_string(cow.as_ref())
+}
+
+fn trim_ascii(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    std::str::from_utf8(&bytes[start..end])
 }
 
 // ============================================================================

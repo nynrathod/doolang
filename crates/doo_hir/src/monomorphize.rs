@@ -769,7 +769,7 @@ impl<'a> Monomorphizer<'a> {
                             let call_args = vec![(**object).clone(), (**index).clone(), value.clone()];
                             let span = target.span;
                             if let Some(call) = self.spec_call(
-                                "MapIndexSet",
+                                doo_core::lang_items::MAP_INDEX_SET,
                                 call_args,
                                 span,
                                 Some(doo_core::types::builtin::VOID),
@@ -783,7 +783,7 @@ impl<'a> Monomorphizer<'a> {
                             let call_args = vec![(**object).clone(), (**index).clone(), value.clone()];
                             let span = target.span;
                             if let Some(call) = self.spec_call(
-                                "IndexSet",
+                                doo_core::lang_items::INDEX_SET,
                                 call_args,
                                 span,
                                 Some(doo_core::types::builtin::VOID),
@@ -963,7 +963,7 @@ impl<'a> Monomorphizer<'a> {
                         let mut call_args = vec![(**receiver).clone()];
                         call_args.extend(args.iter().cloned());
                         if let Some(call) = self.spec_call(
-                            "MapIndexSet",
+                            doo_core::lang_items::MAP_INDEX_SET,
                             call_args,
                             expr.span,
                             Some(doo_core::types::builtin::VOID),
@@ -984,7 +984,7 @@ impl<'a> Monomorphizer<'a> {
                         let mut call_args = vec![(**receiver).clone()];
                         call_args.extend(args.iter().cloned());
                         if let Some(call) = self.spec_call(
-                            "IndexSet",
+                            doo_core::lang_items::INDEX_SET,
                             call_args,
                             expr.span,
                             Some(doo_core::types::builtin::VOID),
@@ -1011,7 +1011,7 @@ impl<'a> Monomorphizer<'a> {
                 if let Some((mangled, with_receiver)) = self.resolve_struct_method(receiver, method)
                 {
                     rewrite_request = Some((mangled, with_receiver));
-                } else if method == "isEmpty"
+                } else if method == "is_empty"
                     || method == "push"
                     || method == "len"
                     || method == "capacity"
@@ -1044,7 +1044,7 @@ impl<'a> Monomorphizer<'a> {
                     // missing-key panic lives in std, at()).
                     let call_args = vec![(**object).clone(), (**index).clone()];
                     if let Some(call) =
-                        self.spec_call("MapIndexGet", call_args, expr.span, expr.type_id)
+                        self.spec_call(doo_core::lang_items::MAP_INDEX_GET, call_args, expr.span, expr.type_id)
                     {
                         *expr = call;
                     }
@@ -1082,7 +1082,7 @@ impl<'a> Monomorphizer<'a> {
                     } else {
                         let call_args = vec![(**object).clone(), (**index).clone()];
                         if let Some(call) =
-                            self.spec_call("IndexGet", call_args, expr.span, expr.type_id)
+                            self.spec_call(doo_core::lang_items::INDEX_GET, call_args, expr.span, expr.type_id)
                         {
                             *expr = call;
                         }
@@ -1195,7 +1195,7 @@ impl<'a> Monomorphizer<'a> {
                 if *to_type == doo_core::types::builtin::STR && self.receiver_map_pair(value).is_some() {
                     let mangled = doo_core::constants::mangle_method(
                         doo_core::constants::STD_MAP_TYPE,
-                        "toStr",
+                        "to_str",
                     );
                     let call_args = vec![(**value).clone()];
                     if let Some(call) = self.spec_call(
@@ -1280,6 +1280,14 @@ impl<'a> Monomorphizer<'a> {
         // Instance call: receiver is a value whose type is a struct.
         if let Some(tid) = receiver.type_id {
             if let Some(name) = self.struct_type_name_of(tid) {
+                if std::env::var("DOO_TRACE_METHODS").is_ok() {
+                    eprintln!(
+                        "[mono] resolve_struct_method: tid={} name={} method={}",
+                        tid.raw(),
+                        name,
+                        method
+                    );
+                }
                 let mangled = doo_core::constants::mangle_method(&name, method);
                 if self.generic_functions.contains_key(&mangled)
                     || self.concrete_function_names.contains(&mangled)
@@ -1288,11 +1296,18 @@ impl<'a> Monomorphizer<'a> {
                 }
             }
         }
-        // Static call: receiver IS the type (PascalCase, names a known
-        // generic struct): Array.new() — like Vec::new.
+        // Static call: receiver IS the type (PascalCase — the naming
+        // policy for types): Array::new() like Vec::new, and the same
+        // for every declared struct/enum (`Point::make(3)`).
         if let HirExprKind::Local { name } = &receiver.kind {
-            if name.chars().next().map_or(false, |c| c.is_uppercase())
-                && self.generic_structs.contains_key(name)
+            let names_a_type = self.generic_structs.contains_key(name)
+                || self.registry.lookup(name).is_some_and(|tid| {
+                    matches!(
+                        self.registry.get(tid).map(|i| &i.kind),
+                        Some(TypeKind::Struct { .. }) | Some(TypeKind::Enum { .. }) | Some(TypeKind::TypeRef { .. })
+                    )
+                });
+            if name.chars().next().map_or(false, |c| c.is_uppercase()) && names_a_type
             {
                 let mangled = doo_core::constants::mangle_method(name, method);
                 if self.generic_functions.contains_key(&mangled)
@@ -1306,7 +1321,7 @@ impl<'a> Monomorphizer<'a> {
     }
 
     /// Compile-time Eq+Hash bound on Map key types — Doo's form of
-    /// Rust's `K: Eq + Hash`. std/Hash.doo provides hashInto/eq for
+    /// Rust's `K: Eq + Hash`. std/hash.doo provides hashInto/eq for
     /// Int, Float, Bool and Str; any other key type (a user struct)
     /// must implement the same two methods on its own impl block.
     /// Array/Map/Optional keys are rejected outright: Rust rejects
@@ -1320,7 +1335,7 @@ impl<'a> Monomorphizer<'a> {
         if matches!(info.kind, TypeKind::Any) {
             return;
         }
-        // Primitive kinds: std/Hash.doo implements the protocol.
+        // Primitive kinds: std/hash.doo implements the protocol.
         if matches!(
             info.kind,
             TypeKind::Int
@@ -1344,7 +1359,7 @@ impl<'a> Monomorphizer<'a> {
         // Array/Map): the impl must exist under the same mangled name
         // resolve_struct_method looks up.
         if let Some(name) = self.struct_type_name_of(key_tid) {
-            let hash_m = doo_core::constants::mangle_method(&name, "hashInto");
+            let hash_m = doo_core::constants::mangle_method(&name, "hash_into");
             let eq_m = doo_core::constants::mangle_method(&name, "eq");
             let has_hash = self.generic_functions.contains_key(&hash_m)
                 || self.concrete_function_names.contains(&hash_m);
@@ -1352,7 +1367,7 @@ impl<'a> Monomorphizer<'a> {
                 || self.concrete_function_names.contains(&eq_m);
             if !has_hash || !has_eq {
                 let msg = format!(
-                    "map key type '{}' does not satisfy the Eq+Hash requirements: add `impl {} {{ fn hashInto(self, seed0: Int, seed1: Int) -> Int {{ ... }} fn eq(self, other: {}) -> Bool {{ ... }} }}` (see std/Hash.doo for the primitive examples)",
+                    "map key type '{}' does not satisfy the Eq+Hash requirements: add `impl {} {{ fn hashInto(self, seed0: Int, seed1: Int) -> Int {{ ... }} fn eq(self, other: {}) -> Bool {{ ... }} }}` (see std/hash.doo for the primitive examples)",
                     name, name, name
                 );
                 if !self.key_errors.iter().any(|e| e == &msg) {
@@ -1842,7 +1857,7 @@ impl<'a> Monomorphizer<'a> {
                     self.substitute_expr(arg, type_map);
                 }
                 if let HirExprKind::Local { name: module } = &receiver.kind {
-                    if module == "Ptr" || module == "Mem" {
+                    if doo_core::constants::is_std_module(module) {
                         // The witness type of this intrinsic call —
                         // set below for the T-returning intrinsics.
                         let mut witness_concrete: Option<TypeId> = None;
@@ -1892,7 +1907,7 @@ impl<'a> Monomorphizer<'a> {
                         // lets Some(Ptr.CloneValue(V, ...)) inside std
                         // generic code carry its payload type — the
                         // WrapSome boxing needs the inner TypeId.
-                        if matches!(method.as_str(), "Read" | "Take" | "CloneValue") {
+                        if matches!(method.as_str(), "read" | "take" | "clone_value") {
                             if let Some(concrete) = witness_concrete {
                                 expr.type_id = Some(concrete);
                             }

@@ -23,6 +23,13 @@ pub struct Parser {
     file_id: u32,
     loop_depth: usize,
     fn_depth: usize,
+    /// Byte offset (in this parser's source) of the first character of
+    /// every line — line 1 starts at 0. The statement-boundary rule of the
+    /// language is newline-based, so the parser needs line information.
+    line_starts: Vec<u32>,
+    /// All token spans carry this base (global program span space); it is
+    /// subtracted before looking a span up in `line_starts`.
+    span_base: u32,
 }
 
 impl Parser {
@@ -46,6 +53,15 @@ impl Parser {
             tokens.push(Token::new(TokenKind::Eof, "", eof_span));
         }
 
+        // Line index for the newline-based statement boundary (§7 of the
+        // language specification): the offset of the first byte of each line.
+        let mut line_starts = vec![0u32];
+        for (i, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i as u32 + 1);
+            }
+        }
+
         Self {
             tokens,
             pos: 0,
@@ -53,6 +69,8 @@ impl Parser {
             file_id,
             loop_depth: 0,
             fn_depth: 0,
+            line_starts,
+            span_base,
         }
     }
 
@@ -266,6 +284,45 @@ impl Parser {
 
     #[inline]
     pub fn is_at_stmt_end(&self) -> bool {
-        self.check(TokenKind::Semi) || self.check(TokenKind::RBrace) || self.is_at_end()
+        self.check(TokenKind::Semi)
+            || self.check(TokenKind::RBrace)
+            || self.is_at_end()
+            || self.at_line_break()
+    }
+
+    // === Newline-based statement boundaries (spec §7) ===
+    //
+    // Newlines and block boundaries separate statements; a `;` is only
+    // needed to put several statements on one line. Two properties follow:
+    //
+    //  1. after a complete simple statement, a token on a NEW line starts
+    //     the next statement (no `;` required);
+    //  2. an expression continues onto the next line only through a token
+    //     on the SAME line as what precedes it — an operator at the end of
+    //     a line (`a +` ⏎ `b`) or an opening delimiter. A binary operator
+    //     or a `.`/`(`/`[` at the START of a line is a statement boundary.
+
+    /// The 1-based source line containing byte `offset` (a global span
+    /// offset; `span_base` is subtracted first).
+    fn line_of(&self, offset: u32) -> u32 {
+        let local = offset.saturating_sub(self.span_base) as usize;
+        // Number of line starts at or before `local` = the line number.
+        let idx = match self.line_starts.binary_search(&(local as u32)) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        };
+        idx as u32
+    }
+
+    /// True when a line break separates the last consumed token from the
+    /// current one — the token stream crossed a statement boundary.
+    pub(crate) fn at_line_break(&self) -> bool {
+        if self.pos == 0 || self.tokens.is_empty() {
+            return false;
+        }
+        let prev_end = self.tokens[self.pos - 1].span.end;
+        let cur_start = self.current().span.start;
+        // EOF shares the last token's span: no boundary there.
+        self.line_of(prev_end) < self.line_of(cur_start)
     }
 }

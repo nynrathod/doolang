@@ -22,6 +22,7 @@ impl Parser {
             TokenKind::Let => self.parse_let(),
             TokenKind::If => self.parse_if(),
             TokenKind::For => self.parse_for(),
+            TokenKind::While => self.parse_while(),
             TokenKind::Return => self.parse_return(),
             TokenKind::Break => self.parse_break(),
             TokenKind::Continue => self.parse_continue(),
@@ -30,13 +31,13 @@ impl Parser {
             // Local struct/enum declarations inside function bodies
             TokenKind::Struct => {
                 let start = self.current_span();
-                let decl = self.parse_struct()?;
+                let decl = self.parse_struct(false)?;
                 let end = self.prev_span();
                 Ok(Stmt::new(StmtKind::StructDecl(decl), start.merge(end)))
             }
             TokenKind::Enum => {
                 let start = self.current_span();
-                let decl = self.parse_enum()?;
+                let decl = self.parse_enum(false)?;
                 let end = self.prev_span();
                 Ok(Stmt::new(StmtKind::EnumDecl(decl), start.merge(end)))
             }
@@ -251,6 +252,65 @@ impl Parser {
         ))
     }
 
+    /// `while cond { body }` — a loop with a leading exit guard.
+    /// Desugared to the loop form the compiler already has (an infinite
+    /// `for { }` whose body starts with `if !cond { break }`), so every
+    /// loop rule (borrowing, breaks, drops) applies to it unchanged.
+    fn parse_while(&mut self) -> ParseResult<Stmt> {
+        let start = self.current_span();
+        self.expect(TokenKind::While)?;
+
+        let cond = self.parse_expression().map_err(|_| {
+            CompilerError::new(
+                ErrorCode::InvalidForSyntax,
+                "expected a condition after `while`",
+                self.current_span(),
+            )
+            .with_suggestion("while condition { ... }")
+        })?;
+
+        self.loop_depth += 1;
+        let body = self.parse_block().map_err(|_| {
+            self.loop_depth -= 1;
+            CompilerError::new(
+                ErrorCode::InvalidForSyntax,
+                "expected `{` to start while-loop body",
+                self.current_span(),
+            )
+            .with_suggestion("while condition { ... }")
+        })?;
+        self.loop_depth -= 1;
+
+        let cond_span = cond.span;
+        let not_cond = Expr::new(
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(cond),
+            },
+            cond_span,
+        );
+        let guard = Stmt::new(
+            StmtKind::If {
+                condition: not_cond,
+                then_block: vec![Stmt::new(StmtKind::Break, cond_span)],
+                else_branch: None,
+            },
+            cond_span,
+        );
+
+        let end = self.prev_span();
+        let mut body = body;
+        body.insert(0, guard);
+        Ok(Stmt::new(
+            StmtKind::For {
+                pattern: Pattern::wildcard(start),
+                iterable: None,
+                body,
+            },
+            start.merge(end),
+        ))
+    }
+
     fn parse_for(&mut self) -> ParseResult<Stmt> {
         let start = self.current_span();
         self.expect(TokenKind::For)?;
@@ -431,6 +491,11 @@ impl Parser {
             match self.parse_statement() {
                 Ok(stmt) => {
                     if stmt.kind.needs_semicolon() {
+                        // Semicolons are not required at the end of a
+                        // statement: a newline, a block boundary (`}`) or
+                        // the end of input separates statements just as
+                        // well. A `;` is needed only when the next
+                        // statement continues on the SAME line.
                         if self.check(TokenKind::Semi) {
                             self.advance();
                             stmts.push(stmt);
@@ -440,14 +505,22 @@ impl Parser {
                             } else {
                                 stmts.push(stmt);
                             }
+                        } else if self.check(TokenKind::RBrace)
+                            || self.is_at_end()
+                            || self.at_line_break()
+                        {
+                            // Block boundary, EOF or newline — done.
+                            stmts.push(stmt);
                         } else {
                             self.errors.push(
                                 CompilerError::new(
                                     ErrorCode::MissingSemicolon,
-                                    "expected `;` after statement",
-                                    self.prev_span(),
+                                    "missing `;` between statements on the same line",
+                                    self.current_span(),
                                 )
-                                .with_suggestion("add `;` at the end of this statement"),
+                                .with_suggestion(
+                                    "separate statements with `;` or put the next statement on its own line",
+                                ),
                             );
                             stmts.push(stmt);
                         }

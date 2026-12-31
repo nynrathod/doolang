@@ -105,8 +105,12 @@ pub enum TokenKind {
     /// `impl`
     Impl,
 
-    /// `use`
+    /// `use` — the authoritative import keyword
     Use,
+    /// `pub` — visibility modifier on declarations
+    Pub,
+    /// `while` — conditional loop
+    While,
     /// `throw`
     Throw,
     /// `Self` (type reference, not the `self` parameter)
@@ -260,6 +264,8 @@ impl TokenKind {
             Self::Mut => Some("mut"),
             Self::Fn => Some("fn"),
             Self::Use => Some("use"),
+            Self::Pub => Some("pub"),
+            Self::While => Some("while"),
             Self::Import => Some("import"),
             Self::As => Some("as"),
             Self::Struct => Some("struct"),
@@ -441,6 +447,8 @@ impl TokenKind {
             Self::Dollar => "`$`",
             Self::Underscore => "`_`",
             Self::Use => "`use`",
+            Self::Pub => "`pub`",
+            Self::While => "`while`",
             Self::Throw => "`throw`",
             Self::Self_ => "`Self`",
             Self::Caret => "`^`",

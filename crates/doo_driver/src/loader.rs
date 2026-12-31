@@ -37,8 +37,42 @@ use std::path::{Path, PathBuf};
 use doo_core::doo_debug;
 use doo_core::errors::codes::{CompilerError, ErrorCode};
 use doo_core::Span;
-use doo_frontend::ast::{ImportDecl, ImportItem, Item, Program};
+use doo_frontend::ast::{FunctionDecl, ImportDecl, ImportItem, Item, Program};
 use doo_frontend::{Lexer, Parser};
+
+/// Claim a flat-namespace name for `module` (see `imported_names`).
+/// `Ok(true)` — first sight of the name: merge the item.
+/// `Ok(false)` — the same module already claimed it (duplicate import
+/// of one module): skip the copy.
+/// `Err` — a DIFFERENT module already declared this name: the merged
+/// program cannot hold both without resolving references to whichever
+/// copy merged first, so it is a hard error.
+fn claim_name(
+    imported_names: &mut HashMap<String, String>,
+    key: &str,
+    what: &str,
+    module: &str,
+    span: Span,
+) -> Result<bool, CompilerError> {
+    match imported_names.get(key) {
+        Some(prev) if prev != module => Err(CompilerError::new(
+            ErrorCode::ImportCollision,
+            format!(
+                "{} `{}` is declared by both '{}' and '{}': the merged program cannot hold both",
+                what, key, prev, module
+            ),
+            span,
+        )
+        .with_suggestion(format!(
+            "rename one of them, or keep the name in only one of the two modules"
+        ))),
+        Some(_) => Ok(false),
+        None => {
+            imported_names.insert(key.to_string(), module.to_string());
+            Ok(true)
+        }
+    }
+}
 
 // Re-export analysis types for consistency (single source of truth for symbol resolution)
 pub use doo_analysis::{
@@ -78,13 +112,17 @@ pub struct ModuleLoader {
 pub struct ImportResolution {
     pub items: Vec<doo_frontend::ast::Item>,
     pub errors: Vec<doo_core::errors::codes::CompilerError>,
+    /// Declaring module of every imported item as half-open index ranges
+    /// into `items`: `[start, end)` came from `module`. The lowering
+    /// pass uses it to enforce `pub` visibility across modules.
+    pub origins: Vec<(usize, usize, String)>,
 }
 
 /// Check if a candidate std/ directory is valid (contains .doo source files, not
 /// just compiled FFI artifacts like .rs/.dll/.so).
 fn is_valid_stdlib(path: &Path) -> bool {
     // Check for at least one known stdlib .doo file
-    path.join("Array.doo").exists()
+    path.join("array.doo").exists()
 }
 
 impl ModuleLoader {
@@ -104,6 +142,18 @@ impl ModuleLoader {
     /// Set a project root hint for stdlib discovery.
     /// When the entry point is in a subdirectory (e.g. src/main.doo), this
     /// directs the loader to also search upward from that directory.
+    /// Pin the standard-library directory (skips discovery).
+    pub fn set_stdlib_path(&mut self, dir: PathBuf) {
+        self.stdlib_path = Some(dir);
+    }
+
+    /// The configured standard-library directory (set by the driver).
+    pub fn stdlib_dir(&self) -> Result<&Path, String> {
+        self.stdlib_path
+            .as_deref()
+            .ok_or_else(|| "stdlib path not set".to_string())
+    }
+
     pub fn set_project_root(&mut self, root: PathBuf) {
         self.project_root = Some(root);
     }
@@ -240,7 +290,7 @@ impl ModuleLoader {
             return Ok(self.cache.get(module_key).unwrap());
         }
 
-        // Parse module key: "std::Math" -> ("std", "Math")
+        // Parse module key: "std::math" -> ("std", "math")
         let parts: Vec<&str> = module_key.split("::").collect();
         if parts.len() < 2 {
             return Err(format!("Invalid module key: {}", module_key));
@@ -355,6 +405,7 @@ pub fn resolve_imports(
     program: &Program,
     loader: &mut ModuleLoader,
     project_root: &Path,
+    entry_path: &Path,
 ) -> Result<ImportResolution, String> {
     let debug = env::var("DOO_DEBUG").is_ok();
 
@@ -394,6 +445,10 @@ pub fn resolve_imports(
     // from the import path when the last segment is a symbol name, not a file.
     // e.g., `import Models::Task;` → module=Models.doo, path_symbols=["Task"]
     let mut local_import_requests: Vec<(&ImportDecl, PathBuf, Vec<String>)> = Vec::new();
+    // Every symbol a local import asks for by name: (symbol, span, module).
+    let mut local_requested: Vec<(String, doo_core::Span, String)> = Vec::new();
+    // Every symbol declared by any loaded local module.
+    let mut local_declared: HashSet<String> = HashSet::new();
 
     for import in &imports {
         if import.path.is_empty() {
@@ -471,6 +526,41 @@ pub fn resolve_imports(
             module_path.set_extension("doo");
 
             if module_path.exists() {
+                let module_label = module_path
+                    .file_stem()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("module")
+                    .to_string();
+                if import.path.len() >= 2 {
+                    // `use module::Symbol` — the last segment names a symbol
+                    // when the module file is the path without it.
+                    let without_last = {
+                        let mut p = project_root.to_path_buf();
+                        for seg in &import.path[..import.path.len() - 1] {
+                            p.push(seg);
+                        }
+                        p.set_extension("doo");
+                        p
+                    };
+                    if without_last.exists() {
+                        local_requested.push((
+                            import.path.last().unwrap().clone(),
+                            import.span,
+                            module_label.clone(),
+                        ));
+                    }
+                }
+                for item in &import.items {
+                    match item {
+                        ImportItem::Symbol(name) => {
+                            local_requested.push((name.clone(), import.span, module_label.clone()))
+                        }
+                        ImportItem::Alias { name, .. } => {
+                            local_requested.push((name.clone(), import.span, module_label.clone()))
+                        }
+                        ImportItem::Wildcard => {}
+                    }
+                }
                 // Full path exists as a file (e.g., defs/types.doo)
                 // import ModuleName with no explicit items → import all
                 if import.items.is_empty() && !import.wildcard {
@@ -492,7 +582,9 @@ pub fn resolve_imports(
                 if alt_path.exists() {
                     let symbol = import.path.last().unwrap().clone();
                     if debug {}
-                    path_symbols.push(symbol);
+                    path_symbols.push(symbol.clone());
+                    let module_label = import.path[import.path.len() - 2].clone();
+                    local_requested.push((symbol, import.span, module_label));
                     local_import_requests.push((import, alt_path, path_symbols));
                 } else if debug {
                 }
@@ -503,17 +595,88 @@ pub fn resolve_imports(
 
     // Load modules and extract symbols
     let mut result = ImportResolution::default();
-    let mut imported_names: HashSet<String> = HashSet::new();
+    // The import model is MERGE-based: every loaded module's items are
+    // placed into one flat program. Names must therefore be UNIQUE
+    // ACROSS MODULES — otherwise a reference resolves to whichever copy
+    // happened to be merged first (import-order dependent, silently).
+    // The map records which module each merged name came from:
+    //   * a name re-declared by the SAME module  → skip (already merged)
+    //   * a name declared by ANOTHER module      → E0505 IMPORT COLLISION
+    //   * `Type.method` keys are per-method: extension impls of one
+    //     type in several modules are legitimate (hash.doo and str.doo
+    //     both `impl Str`) — the impl blocks all merge, the METHODS must
+    //     not collide.
+    // The ENTRY FILE's own top-level names are NOT seeded here: a local
+    // declaration with the same name as an imported one keeps the
+    // established merge semantics (the imported copy merges too and
+    // wins the flat namespace's last-write), documented as a limitation
+    // of the flat model in LANGUAGE_SPEC.md §13.
+    let mut imported_names: HashMap<String, String> = HashMap::new();
+    // The entry file's own PLAIN function names. An imported function
+    // with the same name cannot merge safely: every downstream table
+    // (fn_return_types, the FFI registry, MIR call binding, codegen
+    // symbols) is keyed by the flat name, so one of the two silently
+    // hijacks the other's call sites (a user `grow` next to
+    // std::mem's `grow` linked to an undefined symbol). Types are
+    // deliberately NOT seeded: a local type shadows an imported one
+    // by merge order (established semantics, see LANGUAGE_SPEC §13).
+    let native_fn_names: HashSet<String> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Function(f) if f.associated_type.is_none() => Some(f.name.clone()),
+            _ => None,
+        })
+        .collect();
+    // The same hazard in reverse: a project import whose plain
+    // function name collides with the entry file's.
+    let native_fn_collision = |f: &FunctionDecl, module: &str|
+     -> Option<CompilerError> {
+        native_fn_names.contains(&f.name).then(|| {
+            CompilerError::new(
+                ErrorCode::ImportCollision,
+                format!(
+                    "function `{}` is declared in this file and also in `{}`: the flat module merge cannot host both (every call site would bind to one of them silently)",
+                    f.name, module
+                ),
+                f.span,
+            )
+            .with_suggestion(format!(
+                "rename this function, or import `{}` with an alias",
+                f.name
+            ))
+        })
+    };
+    // A std module that IS the entry file must not be imported again:
+    // the entry's own items are the module's items (the prelude names
+    // them too). Merging both copies would double every declaration.
+    let entry_canonical = entry_path.canonicalize().unwrap_or_else(|_| entry_path.to_path_buf());
+    let is_self_import = |loader: &ModuleLoader, module_key: &str| -> bool {
+        let Some(name) = module_key.strip_prefix("std::") else {
+            return false;
+        };
+        let Ok(stdlib) = loader.stdlib_dir() else {
+            return false;
+        };
+        stdlib.join(format!("{}.doo", name)).canonicalize().map(|p| p == entry_canonical).unwrap_or(false)
+    };
 
     // Process standard library imports (in source order — NOT HashMap order!)
     // Source order ensures that cross-module extension methods work correctly:
     // e.g., `import std::Http::{Server}` must be processed before `import std::Auth::{Jwt}`
     // so that Server.oauth from Auth.doo is found via the cross-module type check.
     for module_key in &std_import_order {
+        let origin_start = result.items.len();
         let requested = match std_import_requests.get(module_key) {
             Some(r) => r,
             None => continue,
         };
+        // The entry file IS this module (e.g. `doo check
+        // library/std/array.doo` with the array prelude): importing it
+        // again would merge a second copy of every declaration.
+        if is_self_import(loader, module_key) {
+            continue;
+        }
         // Load the module
         let module_program = match loader.load_module(module_key) {
             Ok(p) => p,
@@ -553,8 +716,11 @@ pub fn resolve_imports(
             }
         }
 
-        // Check for ImportNotFound + PrivateImport on explicitly requested symbols
-        if !import_all {
+        // Check for ImportNotFound + PrivateImport on explicitly requested
+        // symbols. Runs even when the module is imported as a whole: the
+        // prelude requests `*` of every core module, and that must not
+        // hide a misspelled explicit symbol.
+        {
             for (sym_name, (_, span)) in requested.iter() {
                 if sym_name == "*" {
                     continue;
@@ -570,27 +736,32 @@ pub fn resolve_imports(
                         .with_suggestion(format!("check available exports in {}", module_key)),
                     );
                 } else {
-                    // Symbol found — check if private (camelCase = private, PascalCase = public)
-                    let is_public = sym_name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
-                    if !is_public {
+                    // Symbol found — it must be declared `pub` (the
+                    // declaration's visibility flag, never its spelling).
+                    let decl_is_public = module_program.items.iter().any(|item| match item {
+                        Item::Function(f) if f.name == *sym_name => f.is_public,
+                        Item::Struct(s) if s.name == *sym_name => s.is_public,
+                        Item::Enum(e) if e.name == *sym_name => e.is_public,
+                        Item::Const(c) if c.name == *sym_name => c.is_public,
+                        Item::Static(st) if st.name == *sym_name => st.is_public,
+                        Item::Interface(i) if i.name == *sym_name => i.is_public,
+                        _ => false,
+                    });
+                    if !decl_is_public {
                         result.errors.push(
                             CompilerError::new(
                                 ErrorCode::PrivateImport,
-                                format!("'{}' is private", sym_name),
+                                format!("'{}' is private (not declared `pub` in module '{}')", sym_name, module_key),
                                 *span,
                             )
-                            .with_suggestion(format!("rename to '{}'", capitalize_first(sym_name))),
+                            .with_suggestion(format!("declare `{}` with `pub` in {}", sym_name, module_key)),
                         );
                     }
                 }
             }
         }
 
-        // First pass: collect struct/enum names that will be imported
+    // First pass: collect struct/enum names that will be imported
         // so we can also import their associated functions
         let mut imported_type_names: HashSet<String> = HashSet::new();
         for item in &module_program.items {
@@ -637,12 +808,7 @@ pub fn resolve_imports(
             match item {
                 Item::Function(f) => {
                     // Public = starts with uppercase (PascalCase)
-                    let is_public = f
-                        .name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
+                    let is_public = f.is_public;
 
                     // Check if this is an associated function for an imported type
                     let is_associated_with_imported_type = f
@@ -667,77 +833,88 @@ pub fn resolve_imports(
                     } else {
                         format!("{}:{}", f.name, f.params.len())
                     };
+                    // Collision identity: a PLAIN function's name (the flat
+                    // namespace has no cross-module overloading), but the
+                    // per-type key for associated functions (overloads on
+                    // one type coexist).
+                    let collision_key = if f.associated_type.is_some() {
+                        func_key.clone()
+                    } else {
+                        f.name.clone()
+                    };
 
-                    // Import if:
-                    // 1. Explicitly requested by name (e.g., import std::Database::{postgres})
-                    // 2. Public and wanted (import_all or associated with imported type)
-                    // 3. Associated with an imported type
-                    if (is_explicitly_requested || is_public || is_associated_with_imported_type)
-                        && is_wanted
-                        && !imported_names.contains(&func_key)
-                    {
-                        if debug {
-                            if is_associated_with_imported_type {
+                    // Every item of a loaded module is merged: a public
+                    // function's body may use private helpers. Visibility
+                    // is enforced at the USE SITE (lowering/namespaces.rs)
+                    // against the declaration's `pub` flag.
+                    let _ = (is_explicitly_requested, is_public, is_associated_with_imported_type, is_wanted);
+                    if let Some(e) = native_fn_collision(f, module_key) {
+                        // Report, but still merge: the compile aborts on
+                        // this error; skipping the merge would cascade
+                        // unrelated resolution errors inside the module.
+                        result.errors.push(e);
+                    }
+                    match claim_name(&mut imported_names, &collision_key, "function", module_key, f.span) {
+                        Ok(true) => {
+                            // Check if this function has an alias
+                            // e.g., `import std::Math::{Sqrt as Sq}` or `import std::Math::Floor as Fl`
+                            // If so, push both the original (for namespace access) and a renamed copy
+                            if let Some((Some(alias), _)) = requested.get(&f.name) {
+                                // The alias occupies its own name in the flat namespace.
+                                if let Err(e) = claim_name(&mut imported_names, alias, "import alias", module_key, f.span) {
+                                    result.errors.push(e);
+                                }
+                                // Push original for qualified access (e.g., Math::Sqrt)
+                                result.items.push(item.clone());
+                                // Push aliased copy for direct access (e.g., Sq)
+                                let mut aliased_func = f.clone();
+                                aliased_func.name = alias.clone();
+                                result.items.push(Item::Function(aliased_func));
                             } else {
+                                result.items.push(item.clone());
                             }
                         }
-                        imported_names.insert(func_key);
-
-                        // Check if this function has an alias
-                        // e.g., `import std::Math::{Sqrt as Sq}` or `import std::Math::Floor as Fl`
-                        // If so, push both the original (for namespace access) and a renamed copy
-                        if let Some((Some(alias), _)) = requested.get(&f.name) {
-                            if debug {}
-                            // Push original for qualified access (e.g., Math::Sqrt)
-                            result.items.push(item.clone());
-                            // Push aliased copy for direct access (e.g., Sq)
-                            let mut aliased_func = f.clone();
-                            aliased_func.name = alias.clone();
-                            result.items.push(Item::Function(aliased_func));
-                        } else {
-                            result.items.push(item.clone());
-                        }
+                        Ok(false) => {}
+                        Err(e) => result.errors.push(e),
                     }
                 }
                 Item::Struct(s) => {
                     let is_primary_struct = s.name == *module_key;
                     let is_wanted =
                         import_all || requested.contains_key(&s.name) || is_primary_struct;
-                    if is_wanted && !imported_names.contains(&s.name) {
-                        if debug {}
-                        imported_names.insert(s.name.clone());
-                        result.items.push(item.clone());
+                    if is_wanted {
+                        match claim_name(&mut imported_names, &s.name, "struct", module_key, s.span) {
+                            Ok(true) => result.items.push(item.clone()),
+                            Ok(false) => {}
+                            Err(e) => result.errors.push(e),
+                        }
                     }
                 }
                 Item::Enum(e) => {
                     let is_wanted = import_all || requested.contains_key(&e.name);
-                    if is_wanted && !imported_names.contains(&e.name) {
-                        if debug {}
-                        imported_names.insert(e.name.clone());
-                        result.items.push(item.clone());
+                    if is_wanted {
+                        match claim_name(&mut imported_names, &e.name, "enum", module_key, e.span) {
+                            Ok(true) => result.items.push(item.clone()),
+                            Ok(false) => {}
+                            Err(e) => result.errors.push(e),
+                        }
                     }
                 }
                 Item::Const(c) => {
-                    let is_public = c
-                        .name
-                        .chars()
-                        .next()
-                        .map(|ch| ch.is_uppercase())
-                        .unwrap_or(false);
-                    let is_wanted = import_all || requested.contains_key(&c.name);
-                    if is_public && is_wanted && !imported_names.contains(&c.name) {
-                        if debug {}
-                        imported_names.insert(c.name.clone());
-                        result.items.push(item.clone());
+                    // Private items are merged too: a public function's body
+                    // may use them. What other modules may *refer to* is
+                    // enforced at the use site (lowering/namespaces.rs).
+                    match claim_name(&mut imported_names, &c.name, "const", module_key, c.span) {
+                        Ok(true) => result.items.push(item.clone()),
+                        Ok(false) => {}
+                        Err(e) => result.errors.push(e),
                     }
                 }
                 Item::Static(s) => {
-                    let is_public = s.is_public;
-                    let is_wanted = import_all || requested.contains_key(&s.name);
-                    if is_public && is_wanted && !imported_names.contains(&s.name) {
-                        if debug {}
-                        imported_names.insert(s.name.clone());
-                        result.items.push(item.clone());
+                    match claim_name(&mut imported_names, &s.name, "static", module_key, s.span) {
+                        Ok(true) => result.items.push(item.clone()),
+                        Ok(false) => {}
+                        Err(e) => result.errors.push(e),
                     }
                 }
                 Item::Import(_) | Item::Statement(_) => {
@@ -747,21 +924,38 @@ pub fn resolve_imports(
                     // Impl blocks define a type's methods — they must travel
                     // WITH their struct into the merged program, or std types
                     // (Array<T>) arrive as dead data with no behavior.
-                    let key = format!("impl:{}", i.struct_name);
-                    if !imported_names.contains(&key) {
-                        imported_names.insert(key);
-                        result.items.push(item.clone());
+                    // Several modules may each `impl` the SAME type
+                    // (extension impls: hash.doo and str.doo both
+                    // `impl Str`) — every impl block merges; the METHODS
+                    // must not collide across modules.
+                    let mut method_collision = None;
+                    for m in &i.methods {
+                        let mkey = format!("{}.{}:{}", i.struct_name, m.name, m.params.len());
+                        if let Err(e) =
+                            claim_name(&mut imported_names, &mkey, "method", module_key, m.span)
+                        {
+                            method_collision = Some(e);
+                            break;
+                        }
+                    }
+                    result.items.push(item.clone());
+                    if let Some(e) = method_collision {
+                        result.errors.push(e);
                     }
                 }
                 Item::Interface(i) => {
                     let is_wanted = import_all || requested.contains_key(&i.name);
-                    if is_wanted && !imported_names.contains(&i.name) {
-                        imported_names.insert(i.name.clone());
-                        result.items.push(item.clone());
+                    if is_wanted {
+                        match claim_name(&mut imported_names, &i.name, "interface", module_key, i.span) {
+                            Ok(true) => result.items.push(item.clone()),
+                            Ok(false) => {}
+                            Err(e) => result.errors.push(e),
+                        }
                     }
                 }
             }
         }
+        result.origins.push((origin_start, result.items.len(), module_key.clone()));
     }
 
     // Process local module imports
@@ -776,51 +970,9 @@ pub fn resolve_imports(
             })
             .collect();
 
-    // Check visibility for explicitly requested local import symbols
-    for (import_decl, _module_path, path_symbols) in &local_import_requests {
-        for sym_name in path_symbols {
-            let is_public = sym_name
-                .chars()
-                .next()
-                .map(|c| c.is_uppercase())
-                .unwrap_or(false);
-            if !is_public {
-                // Narrow span to just the symbol name at end of import path
-                let sym_span = narrow_span_to_symbol(&import_decl.span, sym_name);
-                result.errors.push(
-                    CompilerError::new(
-                        ErrorCode::PrivateImport,
-                        format!("'{}' is private", sym_name),
-                        sym_span,
-                    )
-                    .with_suggestion(format!("rename to '{}'", capitalize_first(sym_name))),
-                );
-            }
-        }
-        for item in &import_decl.items {
-            let sym_name = match item {
-                ImportItem::Symbol(name) => name,
-                ImportItem::Alias { name, .. } => name,
-                ImportItem::Wildcard => continue,
-            };
-            let is_public = sym_name
-                .chars()
-                .next()
-                .map(|c| c.is_uppercase())
-                .unwrap_or(false);
-            if !is_public {
-                let sym_span = narrow_span_to_symbol(&import_decl.span, sym_name);
-                result.errors.push(
-                    CompilerError::new(
-                        ErrorCode::PrivateImport,
-                        format!("'{}' is private", sym_name),
-                        sym_span,
-                    )
-                    .with_suggestion(format!("rename to '{}'", capitalize_first(sym_name))),
-                );
-            }
-        }
-    }
+    // Visibility of explicitly requested local symbols is checked when the
+    // module is loaded (against the declaration's `pub` flag), because a
+    // requested symbol may also arrive through a nested import.
 
     // Track std imports discovered in nested local modules
     // These need to be processed after the local module loop
@@ -830,7 +982,7 @@ pub fn resolve_imports(
     > = HashMap::new();
     let mut nested_std_import_order: Vec<String> = Vec::new();
 
-    while let Some((module_path, _path_symbols, import_chain, origin_span)) = pending_modules.pop()
+    while let Some((module_path, path_symbols, import_chain, origin_span)) = pending_modules.pop()
     {
         // Skip if already visited
         let canonical_path = module_path
@@ -1028,43 +1180,86 @@ pub fn resolve_imports(
             }
         }
 
+        for item in &module_program.items {
+            match item {
+                Item::Function(f) => {
+                    local_declared.insert(f.name.clone());
+                }
+                Item::Struct(s) => {
+                    local_declared.insert(s.name.clone());
+                }
+                Item::Enum(e) => {
+                    local_declared.insert(e.name.clone());
+                }
+                Item::Const(c) => {
+                    local_declared.insert(c.name.clone());
+                }
+                Item::Static(st) => {
+                    local_declared.insert(st.name.clone());
+                }
+                Item::Interface(i) => {
+                    local_declared.insert(i.name.clone());
+                }
+                _ => {}
+            }
+        }
+        // An explicitly requested symbol that exists here but is not
+        // `pub` is a PrivateImport error (declared visibility, not spelling).
+        for sym_name in path_symbols.iter().filter(|s| s.as_str() != "*") {
+            let decl_is_public = module_program.items.iter().any(|item| match item {
+                Item::Function(f) if f.name == *sym_name => f.is_public,
+                Item::Struct(s) if s.name == *sym_name => s.is_public,
+                Item::Enum(e) if e.name == *sym_name => e.is_public,
+                Item::Const(c) if c.name == *sym_name => c.is_public,
+                Item::Static(st) if st.name == *sym_name => st.is_public,
+                _ => false,
+            });
+            let is_declared = module_program.items.iter().any(|item| match item {
+                Item::Function(f) => f.name == *sym_name,
+                Item::Struct(s) => s.name == *sym_name,
+                Item::Enum(e) => e.name == *sym_name,
+                Item::Const(c) => c.name == *sym_name,
+                Item::Static(st) => st.name == *sym_name,
+                _ => false,
+            });
+            if is_declared && !decl_is_public {
+                result.errors.push(
+                    CompilerError::new(
+                        ErrorCode::PrivateImport,
+                        format!("'{}' is private (not declared `pub` in module '{}')", sym_name, module_display_name),
+                        origin_span,
+                    )
+                    .with_suggestion(format!("declare `{}` with `pub` in {}", sym_name, module_display_name)),
+                );
+            }
+        }
+        let origin_start = result.items.len();
+
         // Determine what symbols to import
         //
-        // For local modules, we always import ALL public items regardless of the
-        // specific symbols listed in the import declaration. This is because the Doo
-        // compiler uses a merge-based import system where imported items are placed
-        // into a single flat program. Imported functions often reference sibling types
-        // (enums, structs) from their source module, and those types must be present
-        // in the merged program for codegen to work correctly.
+        // EVERY item of the module is merged — public and private. The Doo
+        // compiler uses a merge-based import system where imported items are
+        // placed into a single flat program: a public function's body calls the
+        // module's private helpers and sibling types (enums, structs), so all
+        // of them must be present in the merged program for codegen to work.
         //
-        // The `{...}` syntax in imports documents usage intent but doesn't restrict
-        // what gets loaded — all public items from the local module are included.
+        // The `{...}` syntax in imports documents usage intent and is checked
+        // (the named symbols must exist and be `pub`, see above); what code
+        // outside the module may refer to is enforced at each use site.
         let import_all = true;
 
-        // First pass: collect struct/enum names that will be imported
-        // so we can also import their associated functions
+        // First pass: collect the public struct/enum names, so that their
+        // associated functions are recognised below.
         let mut imported_type_names: HashSet<String> = HashSet::new();
         for item in &module_program.items {
             match item {
                 Item::Struct(s) => {
-                    let is_public = s
-                        .name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
-                    if is_public {
+                    if s.is_public {
                         imported_type_names.insert(s.name.clone());
                     }
                 }
                 Item::Enum(e) => {
-                    let is_public = e
-                        .name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
-                    if is_public {
+                    if e.is_public {
                         imported_type_names.insert(e.name.clone());
                     }
                 }
@@ -1072,129 +1267,109 @@ pub fn resolve_imports(
             }
         }
 
-        // Second pass: extract requested items including associated functions
+        // Second pass: merge every item. Same collision rules as the
+        // std path: every item of the module merges (public and private
+        // alike — visibility is enforced at each use site), and a name
+        // declared by two different modules is a hard E0505.
         for item in &module_program.items {
             match item {
                 Item::Function(f) => {
-                    // Check visibility: PascalCase = public, camelCase = private
-                    let is_public = f
-                        .name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
-
-                    // Check if this is an associated function for an imported type
-                    let is_associated_with_imported_type = f
-                        .associated_type
-                        .as_ref()
-                        .map(|t| imported_type_names.contains(t))
-                        .unwrap_or(false);
-
-                    let is_wanted = is_public || is_associated_with_imported_type;
-
-                    // Create a unique key for the function to avoid duplicates.
                     // Include param count so overloaded methods can coexist.
                     let func_key = if let Some(ref assoc_type) = f.associated_type {
                         format!("{}.{}:{}", assoc_type, f.name, f.params.len())
                     } else {
                         format!("{}:{}", f.name, f.params.len())
                     };
-
-                    // Import public functions and associated methods
-                    if is_wanted && !imported_names.contains(&func_key) {
-                        if debug {
-                            if is_associated_with_imported_type {
-                            } else {
-                            }
-                        }
-                        imported_names.insert(func_key);
-                        result.items.push(item.clone());
+                    let collision_key = if f.associated_type.is_some() {
+                        func_key.clone()
+                    } else {
+                        f.name.clone()
+                    };
+                    if let Some(e) = native_fn_collision(f, module_display_name) {
+                        result.errors.push(e);
+                    }
+                    match claim_name(&mut imported_names, &collision_key, "function", module_display_name, f.span) {
+                        Ok(true) => result.items.push(item.clone()),
+                        Ok(false) => {}
+                        Err(e) => result.errors.push(e),
                     }
                 }
                 Item::Struct(s) => {
-                    // Check visibility: PascalCase = public
-                    let is_public = s
-                        .name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
-
-                    if is_public && !imported_names.contains(&s.name) {
-                        if debug {}
-                        imported_names.insert(s.name.clone());
-                        result.items.push(item.clone());
+                    match claim_name(&mut imported_names, &s.name, "struct", module_display_name, s.span) {
+                        Ok(true) => result.items.push(item.clone()),
+                        Ok(false) => {}
+                        Err(e) => result.errors.push(e),
                     }
                 }
                 Item::Enum(e) => {
-                    // Check visibility: PascalCase = public
-                    let is_public = e
-                        .name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false);
-
-                    if is_public && !imported_names.contains(&e.name) {
-                        if debug {}
-                        imported_names.insert(e.name.clone());
-                        result.items.push(item.clone());
+                    match claim_name(&mut imported_names, &e.name, "enum", module_display_name, e.span) {
+                        Ok(true) => result.items.push(item.clone()),
+                        Ok(false) => {}
+                        Err(e) => result.errors.push(e),
                     }
                 }
                 Item::Const(c) => {
-                    let is_public = c
-                        .name
-                        .chars()
-                        .next()
-                        .map(|ch| ch.is_uppercase())
-                        .unwrap_or(false);
-                    if is_public && !imported_names.contains(&c.name) {
-                        if debug {}
-                        imported_names.insert(c.name.clone());
-                        result.items.push(item.clone());
+                    match claim_name(&mut imported_names, &c.name, "const", module_display_name, c.span) {
+                        Ok(true) => result.items.push(item.clone()),
+                        Ok(false) => {}
+                        Err(e) => result.errors.push(e),
                     }
                 }
                 Item::Static(s) => {
-                    let is_public = s.is_public;
-                    if is_public && !imported_names.contains(&s.name) {
-                        if debug {}
-                        imported_names.insert(s.name.clone());
-                        result.items.push(item.clone());
+                    match claim_name(&mut imported_names, &s.name, "static", module_display_name, s.span) {
+                        Ok(true) => result.items.push(item.clone()),
+                        Ok(false) => {}
+                        Err(e) => result.errors.push(e),
                     }
                 }
                 Item::Import(_) | Item::Statement(_) => {
                     // Don't re-export
                 }
                 Item::Impl(i) => {
-                    // Impl blocks define a type's methods — they must travel
-                    // WITH their struct into the merged program, or std types
-                    // (Array<T>) arrive as dead data with no behavior.
-                    let key = format!("impl:{}", i.struct_name);
-                    if !imported_names.contains(&key) {
-                        imported_names.insert(key);
-                        result.items.push(item.clone());
+                    // Every impl block merges (extension impls across
+                    // modules are legitimate); the METHODS must not
+                    // collide across modules.
+                    let mut method_collision = None;
+                    for m in &i.methods {
+                        let mkey = format!("{}.{}:{}", i.struct_name, m.name, m.params.len());
+                        if let Err(e) =
+                            claim_name(&mut imported_names, &mkey, "method", module_display_name, m.span)
+                        {
+                            method_collision = Some(e);
+                            break;
+                        }
+                    }
+                    result.items.push(item.clone());
+                    if let Some(e) = method_collision {
+                        result.errors.push(e);
                     }
                 }
                 Item::Interface(i) => {
-                    let is_wanted = import_all;
-                    if is_wanted && !imported_names.contains(&i.name) {
-                        imported_names.insert(i.name.clone());
-                        result.items.push(item.clone());
+                    match claim_name(&mut imported_names, &i.name, "interface", module_display_name, i.span) {
+                        Ok(true) => result.items.push(item.clone()),
+                        Ok(false) => {}
+                        Err(e) => result.errors.push(e),
                     }
                 }
             }
         }
+        result
+            .origins
+            .push((origin_start, result.items.len(), module_display_name.to_string()));
     }
 
     // Process std imports discovered in nested local modules
     if !nested_std_import_order.is_empty() {
         if debug {}
         for module_key in &nested_std_import_order {
+            let origin_start = result.items.len();
             let requested = match nested_std_import_requests.get(module_key) {
                 Some(r) => r,
                 None => continue,
             };
+            if is_self_import(loader, module_key) {
+                continue;
+            }
             // Load the std module
             let module_program = match loader.load_module(module_key) {
                 Ok(p) => p,
@@ -1252,16 +1427,12 @@ pub fn resolve_imports(
                 }
             }
 
-            // Second pass: extract requested items
+            // Second pass: extract requested items (same collision rules
+            // as the std path).
             for item in &module_program.items {
                 match item {
                     Item::Function(f) => {
-                        let is_public = f
-                            .name
-                            .chars()
-                            .next()
-                            .map(|c| c.is_uppercase())
-                            .unwrap_or(false);
+                        let is_public = f.is_public;
 
                         let is_associated_with_imported_type = f
                             .associated_type
@@ -1280,104 +1451,116 @@ pub fn resolve_imports(
                         } else {
                             format!("{}:{}", f.name, f.params.len())
                         };
-
-                        if (is_explicitly_requested
-                            || is_public
-                            || is_associated_with_imported_type)
-                            && is_wanted
-                            && !imported_names.contains(&func_key)
-                        {
-                            if debug {}
-                            imported_names.insert(func_key);
-
-                            if let Some((Some(alias), _)) = requested.get(&f.name) {
-                                result.items.push(item.clone());
-                                let mut aliased_func = f.clone();
-                                aliased_func.name = alias.clone();
-                                result.items.push(Item::Function(aliased_func));
-                            } else {
-                                result.items.push(item.clone());
-                            }
+                        let collision_key = if f.associated_type.is_some() {
+                            func_key.clone()
+                        } else {
+                            f.name.clone()
+                        };
+                        let _ = (is_explicitly_requested, is_public, is_associated_with_imported_type, is_wanted);
+                        if let Some(e) = native_fn_collision(f, module_key) {
+                            result.errors.push(e);
+                        }
+                        match claim_name(&mut imported_names, &collision_key, "function", module_key, f.span) {
+                            Ok(true) => result.items.push(item.clone()),
+                            Ok(false) => {}
+                            Err(e) => result.errors.push(e),
                         }
                     }
                     Item::Struct(s) => {
-                        let is_primary_struct = s.name == *module_key;
-                        let is_wanted =
-                            import_all || requested.contains_key(&s.name) || is_primary_struct;
-                        if is_wanted && !imported_names.contains(&s.name) {
-                            if debug {}
-                            imported_names.insert(s.name.clone());
-                            result.items.push(item.clone());
+                        let is_wanted = import_all || requested.contains_key(&s.name);
+                        if is_wanted {
+                            match claim_name(&mut imported_names, &s.name, "struct", module_key, s.span) {
+                                Ok(true) => result.items.push(item.clone()),
+                                Ok(false) => {}
+                                Err(e) => result.errors.push(e),
+                            }
                         }
                     }
                     Item::Enum(e) => {
                         let is_wanted = import_all || requested.contains_key(&e.name);
-                        if is_wanted && !imported_names.contains(&e.name) {
-                            if debug {}
-                            imported_names.insert(e.name.clone());
-                            result.items.push(item.clone());
+                        if is_wanted {
+                            match claim_name(&mut imported_names, &e.name, "enum", module_key, e.span) {
+                                Ok(true) => result.items.push(item.clone()),
+                                Ok(false) => {}
+                                Err(e) => result.errors.push(e),
+                            }
                         }
                     }
                     Item::Const(c) => {
-                        let is_public = c
-                            .name
-                            .chars()
-                            .next()
-                            .map(|ch| ch.is_uppercase())
-                            .unwrap_or(false);
                         let is_wanted = import_all || requested.contains_key(&c.name);
-                        if is_public && is_wanted && !imported_names.contains(&c.name) {
-                            if debug {}
-                            imported_names.insert(c.name.clone());
-                            result.items.push(item.clone());
+                        if is_wanted {
+                            match claim_name(&mut imported_names, &c.name, "const", module_key, c.span) {
+                                Ok(true) => result.items.push(item.clone()),
+                                Ok(false) => {}
+                                Err(e) => result.errors.push(e),
+                            }
                         }
                     }
                     Item::Static(s) => {
-                        let is_public = s.is_public;
                         let is_wanted = import_all || requested.contains_key(&s.name);
-                        if is_public && is_wanted && !imported_names.contains(&s.name) {
-                            if debug {}
-                            imported_names.insert(s.name.clone());
-                            result.items.push(item.clone());
+                        if is_wanted {
+                            match claim_name(&mut imported_names, &s.name, "static", module_key, s.span) {
+                                Ok(true) => result.items.push(item.clone()),
+                                Ok(false) => {}
+                                Err(e) => result.errors.push(e),
+                            }
                         }
                     }
                     Item::Import(_) | Item::Statement(_) => {
                         // Don't re-export
                     }
                     Item::Impl(i) => {
-                        // Impl blocks define a type's methods — they must travel
-                        // WITH their struct into the merged program, or std types
-                        // (Array<T>) arrive as dead data with no behavior.
-                        let key = format!("impl:{}", i.struct_name);
-                        if !imported_names.contains(&key) {
-                            imported_names.insert(key);
-                            result.items.push(item.clone());
+                        // Every impl block merges; the METHODS must not
+                        // collide across modules.
+                        let mut method_collision = None;
+                        for m in &i.methods {
+                            let mkey = format!("{}.{}:{}", i.struct_name, m.name, m.params.len());
+                            if let Err(e) =
+                                claim_name(&mut imported_names, &mkey, "method", module_key, m.span)
+                            {
+                                method_collision = Some(e);
+                                break;
+                            }
+                        }
+                        result.items.push(item.clone());
+                        if let Some(e) = method_collision {
+                            result.errors.push(e);
                         }
                     }
                     Item::Interface(i) => {
                         let is_wanted = import_all || requested.contains_key(&i.name);
-                        if is_wanted && !imported_names.contains(&i.name) {
-                            imported_names.insert(i.name.clone());
-                            result.items.push(item.clone());
+                        if is_wanted {
+                            match claim_name(&mut imported_names, &i.name, "interface", module_key, i.span) {
+                                Ok(true) => result.items.push(item.clone()),
+                                Ok(false) => {}
+                                Err(e) => result.errors.push(e),
+                            }
                         }
                     }
                 }
             }
+            result.origins.push((origin_start, result.items.len(), module_key.clone()));
+        }
+    }
+
+    // A local symbol that was requested by name but declared by no loaded
+    // module is an ImportNotFound error (missing imports are errors).
+    for (sym, span, module_label) in &local_requested {
+        if !local_declared.contains(sym) {
+            result.errors.push(
+                CompilerError::new(
+                    ErrorCode::ImportNotFound,
+                    format!("'{}' not found in module '{}'", sym, module_label),
+                    *span,
+                )
+                .with_suggestion(format!("check the declarations in {}.doo", module_label)),
+            );
         }
     }
 
     if debug {}
 
     Ok(result)
-}
-
-/// Capitalize the first character of a string (for suggestions)
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
 }
 
 /// Narrow a full-import span to just the symbol name at the end.

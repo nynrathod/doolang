@@ -44,10 +44,26 @@ impl Lower {
                 operand: Box::new(self.lower_expr(inner)),
             },
 
-            ExprKind::Call { func, args } => HirExprKind::Call {
-                func: Box::new(self.lower_expr(func)),
-                args: args.iter().map(|a| self.lower_expr(a)).collect(),
-            },
+            ExprKind::Call { func, args } => {
+                // `Type::method(args)` / `module::function(args)` — a
+                // qualified call is the associated-function form.
+                if let ExprKind::Path { object, name } = &func.kind {
+                    // Lowered exactly like `obj.method(args)`.
+                    let call = Expr::new(
+                        ExprKind::MethodCall {
+                            object: object.clone(),
+                            method: name.clone(),
+                            args: args.clone(),
+                        },
+                        expr.span,
+                    );
+                    return self.lower_expr(&call);
+                }
+                HirExprKind::Call {
+                    func: Box::new(self.lower_expr(func)),
+                    args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                }
+            }
 
             ExprKind::MethodCall {
                 object,
@@ -62,6 +78,13 @@ impl Lower {
             ExprKind::Field { object, field } => HirExprKind::Field {
                 object: Box::new(self.lower_expr(object)),
                 field: field.clone(),
+            },
+
+            // `Type::name` / `module::name`: a namespace path keeps the
+            // HIR shape the MIR builder resolves for qualified names.
+            ExprKind::Path { object, name } => HirExprKind::Field {
+                object: Box::new(self.lower_expr(object)),
+                field: name.clone(),
             },
 
             ExprKind::Index { object, index } => HirExprKind::Index {
@@ -527,6 +550,26 @@ impl Lower {
             },
 
             ExprKind::Call { func, args } => {
+                // `Type::method(args)` / `module::function(args)` — a
+                // qualified call is the associated-function form (the
+                // same HIR as `obj.method(args)`, with a namespace
+                // receiver the MIR builder recognises).
+                if let ExprKind::Path { object, name } = &func.kind {
+                    // Lowered exactly like `obj.method(args)`: the same
+                    // arity check, type inference and clone handling apply
+                    // with a namespace receiver.
+                    self.check_path_visible(object, name, expr.span);
+                    let call = Expr::new(
+                        ExprKind::MethodCall {
+                            object: object.clone(),
+                            method: name.clone(),
+                            args: args.clone(),
+                        },
+                        expr.span,
+                    );
+                    self.in_path_call = true;
+                    return self.lower_expr_typed(&call, registry);
+                }
                 // `Some(x)` wraps x into an Optional: the tagged pair
                 // {tag: 1, payload: x}. Lowered to a compiler-reserved
                 // constructor the MIR builder turns into WrapSome —
@@ -576,6 +619,9 @@ impl Lower {
                 // (the binding `let a = mk()` then knows `a`'s type —
                 // iterating or indexing it resolves like a literal's).
                 if let ExprKind::Ident(fname) = &func.kind {
+                    self.check_function_visible(fname, expr.span);
+                }
+                if let ExprKind::Ident(fname) = &func.kind {
                     if let Some(rt) = self.fn_return_types.get(fname).cloned() {
                         let mut out = HirExpr::new(
                             HirExprKind::Call {
@@ -605,6 +651,21 @@ impl Lower {
                 method,
                 args,
             } => {
+                // `Map.new()`, `Ptr.Read(..)`: a namespace written with a
+                // dot is not an instance member access — the separator
+                // is `::`. (A local that shadows a type name keeps the
+                // instance meaning.)
+                let via_path = std::mem::take(&mut self.in_path_call);
+                if let ExprKind::Ident(recv_name) = &object.kind {
+                    if !via_path && !self.is_binding_name(recv_name) && self.is_namespace_name(recv_name) {
+                        self.emit_error(
+                            format!(
+                                "`{recv_name}.{method}` is not valid: `.` is for instance members; write `{recv_name}::{method}` for a type or module path"
+                            ),
+                            expr.span,
+                        );
+                    }
+                }
                 // Arity: a method called with the wrong number of
                 // arguments otherwise compiled and read garbage
                 // (`m.set(1)` stored an uninitialized value).
@@ -632,6 +693,13 @@ impl Lower {
                                 );
                             }
                         }
+                    }
+                }
+                // Visibility: a non-`pub` method is callable only inside
+                // its declaring module.
+                if let Some(recv_tid) = self.peek_expr_type(object, registry) {
+                    if let Some(ty_name) = crate::lowering::type_name_of(recv_tid, registry) {
+                        self.check_method_visible(&ty_name, method, expr.span);
                     }
                 }
                 // `x.clone()` on a user struct (no user-defined clone
@@ -772,10 +840,32 @@ impl Lower {
                 }
             }
 
-            ExprKind::Field { object, field } => HirExprKind::Field {
-                object: Box::new(self.lower_expr_typed(object, registry)),
-                field: field.clone(),
-            },
+            ExprKind::Field { object, field } => {
+                // `.` is for instance members only. A type or module name
+                // written with `.` (`Map.new()`, `Ptr.Read(...)`) is a
+                // namespace access — the separator is `::`.
+                self.reject_dot_on_namespace(object, field, expr.span, registry);
+                if let Some(obj_tid) = self.peek_expr_type(object, registry) {
+                    if let Some(ty_name) = crate::lowering::type_name_of(obj_tid, registry) {
+                        self.check_field_visible(&ty_name, field, expr.span);
+                    }
+                }
+                HirExprKind::Field {
+                    object: Box::new(self.lower_expr_typed(object, registry)),
+                    field: field.clone(),
+                }
+            }
+
+            // `Type::name` / `module::name` / `Enum::Variant`: a namespace
+            // path keeps the HIR shape the MIR builder resolves for
+            // qualified names (`Field` on a non-binding object).
+            ExprKind::Path { object, name } => {
+                self.check_path_visible(object, name, expr.span);
+                HirExprKind::Field {
+                    object: Box::new(self.lower_expr_typed(object, registry)),
+                    field: name.clone(),
+                }
+            }
 
             ExprKind::Index { object, index } => {
                 let recv = self.lower_expr_typed(object, registry);
@@ -794,7 +884,7 @@ impl Lower {
                         HirExprKind::Call {
                             func: Box::new(HirExpr::new(
                                 HirExprKind::Local {
-                                    name: "IndexGet".to_string(),
+                                    name: doo_core::lang_items::INDEX_GET.to_string(),
                                 },
                                 expr.span,
                             )),
@@ -1016,7 +1106,7 @@ impl Lower {
             //     __setN }
             // Element type inferred as the elements' common type (the
             // same rule as array literals). The compiler implements
-            // NONE of the set — Set.doo delegates to the Map table.
+            // NONE of the set — set.doo delegates to the Map table.
             ExprKind::SetLit(elements) => {
                 let lowered: Vec<HirExpr> = elements
                     .iter()
@@ -1109,12 +1199,17 @@ impl Lower {
                 } else {
                     ffi_names::OBJECT_LIT_NAME.to_string()
                 };
+                // `Type { field: .. }` from another module needs a `pub`
+                // type, and only its public fields may be initialised.
+                self.check_type_visible(&name, expr.span);
+                let mut hir_fields = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    self.check_field_visible(&name, k, expr.span);
+                    hir_fields.push((k.clone(), self.lower_expr_typed(v, registry)));
+                }
                 HirExprKind::Struct {
                     name,
-                    fields: fields
-                        .iter()
-                        .map(|(k, v)| (k.clone(), self.lower_expr_typed(v, registry)))
-                        .collect(),
+                    fields: hir_fields,
                 }
             }
             ExprKind::ObjectLit(fields) => {
@@ -1626,6 +1721,19 @@ impl Lower {
                         self.infer_method_call_type(receiver_type, method, args, registry)
                     {
                         out.type_id = Some(return_type);
+                    }
+                }
+                // `Type::method(args)` on a declared type: the method's
+                // declared return type types the result when nothing
+                // else did (`let p = Point::new()`).
+                if out.type_id.is_none() {
+                    if let HirExprKind::Local { name } = &receiver.kind {
+                        if !self.is_binding_name(name) {
+                            let mangled = doo_core::constants::mangle_method(name, method);
+                            if let Some(rt) = self.fn_return_types.get(&mangled).cloned() {
+                                out.type_id = Some(self.resolve_type_expr(&rt, registry));
+                            }
+                        }
                     }
                 }
             }

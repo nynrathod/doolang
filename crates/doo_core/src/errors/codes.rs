@@ -88,10 +88,13 @@ pub enum ErrorCode {
     CircularImport,
     InvalidImportPath,
     PrivateImport,
+    ImportCollision,
     InternalError,
     CodegenFailed,
     LlvmError,
     IoError,
+    /// An identifier violates the naming policy (`doo_core::naming`).
+    NamingConvention,
 }
 
 impl ErrorCode {
@@ -181,10 +184,12 @@ impl ErrorCode {
             Self::CircularImport => "E0502",
             Self::InvalidImportPath => "E0503",
             Self::PrivateImport => "E0504",
+            Self::ImportCollision => "E0505",
             Self::InternalError => "E0900",
             Self::CodegenFailed => "E0901",
             Self::LlvmError => "E0902",
             Self::IoError => "E0903",
+            Self::NamingConvention => "E0904",
         }
     }
 
@@ -275,10 +280,12 @@ impl ErrorCode {
             "E0502" => Some(Self::CircularImport),
             "E0503" => Some(Self::InvalidImportPath),
             "E0504" => Some(Self::PrivateImport),
+            "E0505" => Some(Self::ImportCollision),
             "E0900" => Some(Self::InternalError),
             "E0901" => Some(Self::CodegenFailed),
             "E0902" => Some(Self::LlvmError),
             "E0903" => Some(Self::IoError),
+            "E0904" => Some(Self::NamingConvention),
             _ => None,
         }
     }
@@ -369,10 +376,12 @@ impl ErrorCode {
             Self::CircularImport => "CIRCULAR IMPORT",
             Self::InvalidImportPath => "INVALID IMPORT PATH",
             Self::PrivateImport => "PRIVATE IMPORT",
+            Self::ImportCollision => "IMPORT COLLISION",
             Self::InternalError => "INTERNAL ERROR",
             Self::CodegenFailed => "CODEGEN FAILED",
             Self::LlvmError => "LLVM ERROR",
             Self::IoError => "IO ERROR",
+            Self::NamingConvention => "NAMING CONVENTION",
         }
     }
 

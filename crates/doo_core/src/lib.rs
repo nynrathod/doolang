@@ -9,13 +9,16 @@
 //! - **Span**: Source locations for error reporting
 //! - **Types**: Centralized type registry
 
+pub mod annotations;
 pub mod arena;
 pub mod constants;
 pub mod debug;
 pub mod errors;
 pub mod infer;
+pub mod lang_items;
 pub mod intern;
 pub mod logging;
+pub mod naming;
 pub mod query;
 pub mod scope;
 pub mod span;

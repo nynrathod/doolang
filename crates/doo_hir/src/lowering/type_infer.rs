@@ -28,7 +28,7 @@ impl Lower {
         };
 
         match module_name {
-            "JSON" => match method {
+            "json" => match method {
                 "stringify" => Some(builtin::STR),
                 "parse" => {
                     // For JSON.parse, try to infer type from the argument
@@ -52,7 +52,7 @@ impl Lower {
                 }
                 _ => None,
             },
-            "Math" => match method {
+            "math" => match method {
                 "abs" | "floor" | "ceil" | "round" | "sqrt" | "pow" | "sin" | "cos" | "tan"
                 | "log" | "exp" | "min" | "max" => Some(builtin::FLOAT),
                 "random" => Some(builtin::FLOAT),
@@ -65,13 +65,13 @@ impl Lower {
             // `for k, v in Map.new()` and chained method calls lower
             // through the map paths.
             doo_core::constants::STD_MAP_TYPE => match method {
-                "new" | "withCapacity" => Some(_registry.register_map(builtin::ANY, builtin::ANY)),
+                "new" | "with_capacity" => Some(_registry.register_map(builtin::ANY, builtin::ANY)),
                 _ => None,
             },
             // The std Set's static constructors — the element type
             // comes from the annotation or the first add.
             "Set" => match method {
-                "new" | "withCapacity" => Some(_registry.register_set(builtin::ANY)),
+                "new" | "with_capacity" => Some(_registry.register_set(builtin::ANY)),
                 _ => None,
             },
             _ => None,
@@ -90,7 +90,7 @@ impl Lower {
             // Check if this is JSON.stringify
             if method == "stringify" {
                 if let HirExprKind::Local { name } = &receiver.kind {
-                    if name == "JSON" {
+                    if name == "json" {
                         // Get the type of the first argument to stringify
                         if let Some(first_arg) = args.first() {
                             return first_arg.type_id;
@@ -119,6 +119,18 @@ impl Lower {
             }
             _ => None,
         }
+        .or_else(|| {
+            // Authoritative fallback: the method's DECLARED return type
+            // (fn_return_types, keyed by the mangled `_method_Type_name`).
+            // This covers every NON-generic method — the Str/number/Bool
+            // std methods and any user struct's — from one source of
+            // truth: the declaration. (Generic collection methods keep
+            // the specialized tables above, which substitute K/V.)
+            let type_name = crate::lowering::type_name_of(receiver_type, registry)?;
+            let mangled = doo_core::constants::mangle_method(&type_name, method);
+            let rt = self.fn_return_types.get(&mangled).cloned()?;
+            Some(self.resolve_type_expr(&rt, registry))
+        })
     }
 
     /// Return type of a std Set method on `#{T}` receivers. Mirrors
@@ -131,16 +143,16 @@ impl Lower {
     ) -> Option<TypeId> {
         match method {
             "len" | "capacity" => Some(builtin::INT),
-            "isEmpty" => Some(builtin::BOOL),
+            "is_empty" => Some(builtin::BOOL),
             "contains" | "add" | "remove" => Some(builtin::BOOL),
             // take(value): the removed element, owned (V?).
             "take" | "get" | "replace" => Some(registry.register_optional(element)),
             // elemAt(i): direct entry access for iteration (like
             // Map keyAt/valueAt).
-            "elemAt" => Some(element),
+            "elem_at" => Some(element),
             "clear" | "reserve" | "extend" | "retain" | "shrink" => Some(builtin::VOID),
-            "isDisjointWith" | "isSubsetOf" | "isSupersetOf" => Some(builtin::BOOL),
-            "union" | "intersection" | "difference" | "symmetricDifference" => {
+            "is_disjoint_with" | "is_subset_of" | "is_superset_of" => Some(builtin::BOOL),
+            "union" | "intersection" | "difference" | "symmetric_difference" => {
                 Some(registry.register_set(element))
             }
             "clone" => Some(registry.register_set(element)),
@@ -173,7 +185,7 @@ impl Lower {
                 // len() returns int
                 Some(builtin::INT)
             }
-            "isEmpty" => {
+            "is_empty" => {
                 // isEmpty() returns bool
                 Some(builtin::BOOL)
             }
@@ -185,37 +197,37 @@ impl Lower {
                 // get(key)/remove(key) return V?
                 Some(registry.register_optional(value_type))
             }
-            "getOrSet" => {
+            "get_or_set" => {
                 // getOrSet(key, def) returns V (Rust entry().or_insert)
                 Some(value_type)
             }
-            "keyAt" => {
+            "key_at" => {
                 // keyAt(i) returns K (direct entry access)
                 Some(key_type)
             }
-            "valueAt" => {
+            "value_at" => {
                 // valueAt(i) returns V (direct entry access)
                 Some(value_type)
             }
             // takeKey(key) returns K? (the stored key transfers out —
             // the key-only removal Set is built on).
-            "takeKey" => Some(registry.register_optional(key_type)),
+            "take_key" => Some(registry.register_optional(key_type)),
             // getKey(key) -> K? (the stored key); insert(key, v) -> V?
             // (the previous value); update(key, f) -> V? (the old value).
-            "getKey" => Some(registry.register_optional(key_type)),
+            "get_key" => Some(registry.register_optional(key_type)),
             "insert" | "update" => Some(registry.register_optional(value_type)),
             // getOrDefault(key, f) -> V (Rust entry().or_insert_with).
-            "getOrDefault" => Some(value_type),
+            "get_or_default" => Some(value_type),
             "shrink" | "extend" => Some(builtin::VOID),
             "eq" => Some(builtin::BOOL),
             // insertIfAbsent(key, val) -> Bool (inserted?)
-            "insertIfAbsent" => Some(builtin::BOOL),
-            "set" | "clear" | "retain" | "reserve" | "drainInto" => {
+            "insert_if_absent" => Some(builtin::BOOL),
+            "set" | "clear" | "retain" | "reserve" | "drain_into" => {
                 // set(key, value)/clear()/retain(f)/reserve(n)/
                 // drainInto(f) return void
                 Some(builtin::VOID)
             }
-            "toStr" => {
+            "to_str" => {
                 Some(builtin::STR)
             }
             "clone" => {

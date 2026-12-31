@@ -11,6 +11,8 @@ pub mod loader;
 pub mod lockfile;
 pub mod macro_expand;
 pub mod manifest;
+pub mod migrate;
+pub mod naming_check;
 pub mod resolver;
 
 use std::env;
@@ -24,6 +26,7 @@ use std::sync::{Arc, Mutex};
 pub use cli::{Cli, Commands};
 pub use commands::{build, check, clean, explain, run};
 pub use compile::{compile_project, discover_main_doo_candidates, CompileOptions, CompileResult};
+pub use doo_codegen::OptLevel;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -311,6 +314,7 @@ pub fn run_command_with_compiler(
             check_only: false,
             show_warnings: std::env::var(doo_core::constants::env_vars::DOO_SHOW_WARNINGS).is_ok(),
             timings: false,
+            opt_level: doo_codegen::OptLevel::O3,
         };
 
         let compile_start = std::time::Instant::now();
@@ -536,6 +540,7 @@ pub fn check_command(path: PathBuf) -> i32 {
         check_only: true,
         show_warnings: std::env::var(doo_core::constants::env_vars::DOO_SHOW_WARNINGS).is_ok(),
         timings: false,
+        opt_level: doo_codegen::OptLevel::O3,
     };
 
     match compile_project(opts) {
@@ -800,14 +805,14 @@ fn record_std_sources(cache: &mut incremental::CompilationCache, std_root: &Path
 fn stdlib_root(project_root: &Path) -> PathBuf {
     if let Ok(p) = env::var("DOO_STDLIB_PATH") {
         let p = PathBuf::from(p);
-        if p.join("Array.doo").exists() {
+        if p.join("array.doo").exists() {
             return p;
         }
     }
     let mut current = project_root.to_path_buf();
     for _ in 0..10 {
         let lib_std = current.join("library").join("std");
-        if lib_std.join("Array.doo").exists() {
+        if lib_std.join("array.doo").exists() {
             return lib_std;
         }
         if !current.pop() {

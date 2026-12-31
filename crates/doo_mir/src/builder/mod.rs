@@ -233,7 +233,7 @@ impl<'a> MirBuilder<'a> {
     /// This is discovery-based: package modules are recognized from the program's imports,
     /// NOT from a hardcoded list in the compiler.
     pub(crate) fn is_module_name(&self, name: &str) -> bool {
-        false || self.imported_modules.contains(name)
+        doo_core::constants::is_std_module(name) || self.imported_modules.contains(name)
     }
 
     /// Build MIR from HIR program.
@@ -851,6 +851,26 @@ impl<'a> MirBuilder<'a> {
     }
 
     pub(crate) fn emit(&mut self, kind: MirInstrKind, span: Span) {
+        if std::env::var("DOO_DEBUG_MIRASSIGN").is_ok() {
+            if let MirInstrKind::Assign { dest, value } = &kind {
+                let vn = match value {
+                    crate::MirOperand::Local(n) => format!("Local({})", resolve(*n)),
+                    crate::MirOperand::Temp(n) => format!("Temp({})", resolve(*n)),
+                    crate::MirOperand::Const(c) => format!("Const({:?})", c),
+                    crate::MirOperand::Global(n) => format!("Global({})", resolve(*n)),
+                    _ => "other".to_string(),
+                };
+                eprintln!(
+                    "[mir-assign] fn={} dest={} value={}",
+                    self.current_func
+                        .as_ref()
+                        .map(|f| resolve(f.name))
+                        .unwrap_or_default(),
+                    resolve(*dest),
+                    vn
+                );
+            }
+        }
         if let Some(f) = &mut self.current_func {
             if let Some(block) = f.blocks.get_mut(self.current_block) {
                 block.instructions.push(MirInstr { kind, span });
@@ -1187,21 +1207,21 @@ impl<'a> MirBuilder<'a> {
                 "keys" | "values" => Some(builtin::ANY),
                 "has" => Some(builtin::BOOL),
                 "len" | "capacity" => Some(builtin::INT),
-                "isEmpty" => Some(builtin::BOOL),
+                "is_empty" => Some(builtin::BOOL),
                 "set" | "clear" | "retain" => Some(builtin::VOID),
                 "at" => Some(*value),
-                "toStr" => Some(builtin::STR),
+                "to_str" => Some(builtin::STR),
                 // get/remove return V? — an Optional we cannot register
                 // without &mut registry; unknown beats wrong.
                 "get" | "remove" => None,
                 _ => None,
             },
             TypeKind::Str => match method {
-                "len" | "indexOf" | "charCode" => Some(builtin::INT),
-                "isEmpty" | "contains" | "startsWith" | "endsWith" => Some(builtin::BOOL),
+                "len" | "index_of" | "charCode" => Some(builtin::INT),
+                "is_empty" | "contains" | "starts_with" | "ends_with" => Some(builtin::BOOL),
                 // split returns [Str], but we return ANY to avoid mutating registry
                 "split" => Some(builtin::ANY),
-                "charAt" | "substring" | "concat" | "toUpper" | "toLower" | "replace" | "trim"
+                "charAt" | "substring" | "concat" | "to_upper" | "to_lower" | "replace" | "trim"
                 | "reverse" | "repeat" => Some(builtin::STR),
                 _ => None,
             },
@@ -1215,15 +1235,15 @@ impl<'a> MirBuilder<'a> {
             | TypeKind::UInt16
             | TypeKind::UInt32
             | TypeKind::UInt64 => match method {
-                "toStr" | "toChar" => Some(builtin::STR),
+                "to_str" | "toChar" => Some(builtin::STR),
                 _ => None,
             },
             TypeKind::Float32 | TypeKind::Float64 => match method {
-                "toStr" => Some(builtin::STR),
+                "to_str" => Some(builtin::STR),
                 _ => None,
             },
             TypeKind::Bool => match method {
-                "toStr" => Some(builtin::STR),
+                "to_str" => Some(builtin::STR),
                 _ => None,
             },
             _ => None,

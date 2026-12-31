@@ -988,20 +988,59 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
             ThirExprKind::Spread(inner) => self.analyze_expr(inner, true),
             ThirExprKind::If { cond, then, else_ } => {
                 self.analyze_expr(cond, false);
+                // Branch-sensitive moves: a use AFTER the `if` is a
+                // use-after-move only when a path that can actually
+                // reach it moved the binding. Analyze each branch from
+                // its own snapshot; branches that always exit
+                // (return/break/continue) cannot reach the join, so
+                // their moves do not poison the continuation.
+                let snapshot = self.results.moved.clone();
                 self.analyze_expr(then, false);
+                let then_moved = std::mem::replace(&mut self.results.moved, snapshot.clone());
+                let then_exits = expr_always_exits(then);
+
+                // Each branch's set includes the snapshot (moves before
+                // the `if`); the join is the union over the branches
+                // that can fall through.
+                let mut joined: FxHashMap<String, Span> = if then_exits {
+                    FxHashMap::default()
+                } else {
+                    then_moved
+                };
                 if let Some(e) = else_ {
                     self.analyze_expr(e, false);
+                    if !expr_always_exits(e) {
+                        joined.extend(self.results.moved.clone());
+                    }
+                } else {
+                    // The implicit else branch falls through with the
+                    // pre-if moves.
+                    joined.extend(snapshot);
                 }
+                self.results.moved = joined;
             }
             ThirExprKind::Match { expr, arms } => {
                 // Scrutinee is read (borrowed).
                 self.analyze_expr(expr, false);
+                // Same branch-sensitivity as `if`: arms that always
+                // exit cannot reach the code after the match.
+                let snapshot = self.results.moved.clone();
+                let mut joined: FxHashMap<String, Span> = FxHashMap::default();
+                let mut any_falls_through = false;
                 for arm in arms {
+                    self.results.moved = snapshot.clone();
                     if let Some(g) = &arm.guard {
                         self.analyze_expr(g, false);
                     }
                     self.analyze_expr(&arm.body, false);
+                    if !expr_always_exits(&arm.body) {
+                        any_falls_through = true;
+                        joined.extend(self.results.moved.clone());
+                    }
                 }
+                // A binding is moved after the match only when some
+                // arm that falls through moved it.
+                self.results.moved = if any_falls_through { joined } else { snapshot };
             }
             ThirExprKind::Block(stmts, tail) => {
                 for s in stmts {
@@ -1203,6 +1242,41 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
 // Tests
 // ============================================================================
 
+
+// ---------------------------------------------------------------------------
+// Control-flow exit detection for branch-sensitive move analysis
+// ---------------------------------------------------------------------------
+
+/// True when evaluating `e` ALWAYS transfers control (return, break,
+/// continue) — it cannot fall through to the code after it.
+fn expr_always_exits(e: &ThirExpr) -> bool {
+    match &e.kind {
+        ThirExprKind::Block(stmts, tail) => {
+            stmts.iter().any(stmt_always_exits)
+                || tail.as_deref().is_some_and(expr_always_exits)
+        }
+        ThirExprKind::If { then, else_, .. } => {
+            // Both branches must exit for the whole `if` to exit.
+            expr_always_exits(then) && else_.as_deref().is_some_and(expr_always_exits)
+        }
+        _ => false,
+    }
+}
+
+/// Statement-level counterpart of `expr_always_exits`.
+fn stmt_always_exits(s: &ThirStmt) -> bool {
+    match &s.kind {
+        ThirStmtKind::Return(_) | ThirStmtKind::Break(_) | ThirStmtKind::Continue => true,
+        ThirStmtKind::Expr(e) => expr_always_exits(e),
+        ThirStmtKind::Scope { stmts } => stmts.iter().any(stmt_always_exits),
+        ThirStmtKind::While { body, .. } | ThirStmtKind::Loop { body } => {
+            body.iter().any(stmt_always_exits)
+        }
+        ThirStmtKind::Go { expr } => expr_always_exits(expr),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,11 +1345,11 @@ mod tests {
         ];
         let results = a.analyze_function(&function(body));
         assert!(matches!(
-            results.get_decision("s", Span::new(10, 11)),
+            results.get_decision("test", "s", Span::new(10, 11)),
             Some(OwnershipDecision::Borrow)
         ));
         assert!(matches!(
-            results.get_decision("s", Span::new(20, 21)),
+            results.get_decision("test", "s", Span::new(20, 21)),
             Some(OwnershipDecision::Move)
         ));
         assert!(a.take_errors().is_empty());
@@ -1291,7 +1365,7 @@ mod tests {
         ];
         let results = a.analyze_function(&function(body));
         assert!(matches!(
-            results.get_decision("s", Span::new(10, 11)),
+            results.get_decision("test", "s", Span::new(10, 11)),
             Some(OwnershipDecision::Move)
         ));
         let errors = a.take_errors();

@@ -34,12 +34,19 @@ macro_rules! doo_debug {
     };
 }
 
-/// Fatal error macro — always prints regardless of debug mode.
+/// Fatal error macro — an INTERNAL COMPILER ERROR.
+///
+/// It prints the message and ABORTS the build: an invariant that does not
+/// hold means every byte emitted after it is garbage. A compiler must
+/// never continue past one and hand the user a wrong binary.
 #[macro_export]
 macro_rules! doo_fatal {
-    ($($arg:tt)*) => {
-        eprintln!("[FATAL] {}", format!($($arg)*));
-    };
+    ($($arg:tt)*) => {{
+        eprintln!("[FATAL internal compiler error] {}", format!($($arg)*));
+        eprintln!("                     This is a bug in the Doo compiler, not in your program.");
+        eprintln!("                     Please report it with the source that triggered it.");
+        std::process::exit(70);
+    }};
 }
 
 /// Format a span for debug output (file:line:col format).

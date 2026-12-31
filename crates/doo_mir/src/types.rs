@@ -472,6 +472,19 @@ pub enum MirInstrKind {
     /// Assign constant or operand to local
     Assign { dest: Sym, value: MirOperand },
 
+    /// Whole-value reassignment of an owned struct-like binding,
+    /// IN PLACE: the value bytes are stored through the binding's
+    /// existing value-slot pointer (`x = __reassign_N` after the
+    /// reassignment-drop transform). Unlike `Assign`, the binding
+    /// keeps its own slot — nothing else aliases the RHS temp's slot
+    /// across loop iterations (the reassignment aliasing defect).
+    /// `ty` is the struct-like TypeId (the store width).
+    AssignInPlace {
+        dest: Sym,
+        src: Sym,
+        ty: doo_core::types::TypeId,
+    },
+
     // ========================================================================
     // Arithmetic & Logic
     // ========================================================================
@@ -873,6 +886,7 @@ impl MirInstr {
             MirInstrKind::Drop { .. } => "Drop",
             MirInstrKind::Borrow { .. } => "Borrow",
             MirInstrKind::Assign { .. } => "Assign",
+            MirInstrKind::AssignInPlace { .. } => "AssignInPlace",
             MirInstrKind::BinaryOp { .. } => "BinaryOp",
             MirInstrKind::UnaryOp { .. } => "UnaryOp",
             MirInstrKind::WrapSome { .. } => "WrapSome",

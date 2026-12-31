@@ -70,13 +70,22 @@ impl<'ctx> InstructionHandler<'ctx> for MethodCallHandler {
                 };
 
                 let result = match (&resolved_kind, method_name.as_str()) {
-                    (Some(TypeKind::Str), "isEmpty") => emit_str_is_empty(ctx, receiver_val, dest),
+                    (Some(TypeKind::Str), "is_empty") => emit_str_is_empty(ctx, receiver_val, dest),
                     (Some(TypeKind::Str), "len") => emit_str_len(ctx, receiver_val, dest),
                     _ => {
                         let type_name = resolved_kind
                             .as_ref()
                             .map(|k| k.kind_name())
                             .unwrap_or("<unknown>");
+                        // The Str methods beyond len/is_empty live in
+                        // std::str — without the import, the call has no
+                        // implementation behind it.
+                        if matches!(resolved_kind, Some(TypeKind::Str)) {
+                            doo_core::doo_fatal!(
+                                "no Str method '{}' without std::str: add `use std::str`",
+                                method_name
+                            );
+                        }
                         doo_core::doo_fatal!(
                             "codegen gap: no emission path for method '{}' on type {}",
                             method_name,

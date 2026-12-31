@@ -122,7 +122,7 @@ impl Lower {
                                 },
                                 span,
                             )),
-                            method: "elemAt".to_string(),
+                            method: "elem_at".to_string(),
                             args: vec![HirExpr::new(
                                 HirExprKind::Local {
                                     name: internal_idx.clone(),
@@ -266,7 +266,7 @@ impl Lower {
 
         // Element type: from the set's TypeKind via elemAt inference.
         let elem_type = set_type_early.and_then(|t| {
-            self.infer_method_call_type(t, "elemAt", &mut [], registry)
+            self.infer_method_call_type(t, "elem_at", &mut [], registry)
         });
 
         // Lower body, substituting the pattern name with the unique
@@ -298,7 +298,7 @@ impl Lower {
                         span,
                     ),
                 }),
-                method: "elemAt".to_string(),
+                method: "elem_at".to_string(),
                 args: vec![HirExpr::with_type(
                     HirExprKind::Local {
                         name: internal_idx.clone(),
@@ -852,7 +852,7 @@ impl Lower {
                                 },
                                 span,
                             )),
-                            method: "keyAt".to_string(),
+                            method: "key_at".to_string(),
                             args: vec![HirExpr::new(
                                 HirExprKind::Local {
                                     name: internal_idx.clone(),
@@ -885,7 +885,7 @@ impl Lower {
                                     },
                                     span,
                                 )),
-                                method: "valueAt".to_string(),
+                                method: "value_at".to_string(),
                                 args: vec![HirExpr::new(
                                     HirExprKind::Local {
                                         name: internal_idx.clone(),
@@ -1598,7 +1598,7 @@ impl Lower {
                         span,
                     ),
                 }),
-                method: "keyAt".to_string(),
+                method: "key_at".to_string(),
                 args: vec![HirExpr::with_type(
                     HirExprKind::Local {
                         name: internal_idx.clone(),
@@ -1611,7 +1611,7 @@ impl Lower {
         );
         let key_init_value = if let Some(map_ty) = map_type_early {
             if let Some(key_ty) =
-                self.infer_method_call_type(map_ty, "keyAt", &mut [], registry)
+                self.infer_method_call_type(map_ty, "key_at", &mut [], registry)
             {
                 HirExpr::with_type(key_at_call.kind, key_ty, span)
             } else {
@@ -1658,7 +1658,7 @@ impl Lower {
                             span,
                         ),
                     }),
-                    method: "valueAt".to_string(),
+                    method: "value_at".to_string(),
                     args: vec![HirExpr::with_type(
                         HirExprKind::Local {
                             name: internal_idx.clone(),
@@ -1671,7 +1671,7 @@ impl Lower {
             );
             let value_init_value = if let Some(map_ty) = map_type_early {
                 if let Some(val_ty) =
-                    self.infer_method_call_type(map_ty, "valueAt", &mut [], registry)
+                    self.infer_method_call_type(map_ty, "value_at", &mut [], registry)
                 {
                     HirExpr::with_type(value_at_call.kind, val_ty, span)
                 } else {
@@ -1891,7 +1891,7 @@ impl Lower {
                         span,
                     ),
                 }),
-                method: "keyAt".to_string(),
+                method: "key_at".to_string(),
                 args: vec![HirExpr::with_type(
                     HirExprKind::Local {
                         name: internal_idx.clone(),
@@ -1903,7 +1903,7 @@ impl Lower {
             span,
         );
         let key_init_value = if let Some(map_ty) = map_type {
-            if let Some(key_ty) = self.infer_method_call_type(map_ty, "keyAt", &mut [], registry)
+            if let Some(key_ty) = self.infer_method_call_type(map_ty, "key_at", &mut [], registry)
             {
                 HirExpr::with_type(key_at_call.kind, key_ty, span)
             } else {
@@ -1950,7 +1950,7 @@ impl Lower {
                             span,
                         ),
                     }),
-                    method: "valueAt".to_string(),
+                    method: "value_at".to_string(),
                     args: vec![HirExpr::with_type(
                         HirExprKind::Local {
                             name: internal_idx.clone(),
@@ -1963,7 +1963,7 @@ impl Lower {
             );
             let value_init_value = if let Some(map_ty) = map_type {
                 if let Some(val_ty) =
-                    self.infer_method_call_type(map_ty, "valueAt", &mut [], registry)
+                    self.infer_method_call_type(map_ty, "value_at", &mut [], registry)
                 {
                     HirExpr::with_type(value_at_call.kind, val_ty, span)
                 } else {

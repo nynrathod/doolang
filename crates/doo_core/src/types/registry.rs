@@ -445,7 +445,7 @@ impl TypeRegistry {
         }
 
         // Inside generic code the arguments may themselves be type
-        // parameters (e.g. `Array<T>` in Array.doo's own methods, or
+        // parameters (e.g. `Array<T>` in array.doo's own methods, or
         // `Array<U>` for a method's U-param result). Collapsing to the
         // generic loses WHICH param the instantiation names — and with
         // it, return-type substitution (map<U>'s Array<U> result would

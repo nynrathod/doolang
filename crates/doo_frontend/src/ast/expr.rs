@@ -81,8 +81,11 @@ pub enum ExprKind {
     Unary { op: UnaryOp, expr: Box<Expr> },
 
     // === Access ===
-    /// Field access: `obj.field`
+    /// Field access: `obj.field` — instance member access only.
     Field { object: Box<Expr>, field: String },
+    /// Namespace path: `Type::method`, `Type::Variant`, `module::function`.
+    /// `::` is the only namespace separator; `.` never resolves one.
+    Path { object: Box<Expr>, name: String },
     /// Index access: `arr[0]`
     Index { object: Box<Expr>, index: Box<Expr> },
 

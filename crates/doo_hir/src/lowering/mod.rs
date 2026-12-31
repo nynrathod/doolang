@@ -10,6 +10,7 @@
 //! - Range expressions → Range construction
 
 mod borrow_check;
+mod namespaces;
 mod constraints;
 mod expr;
 mod for_loops;
@@ -111,6 +112,30 @@ pub struct Lower {
     pub(crate) set_literal_counter: u64,
 
     pub(crate) array_literal_counter: usize,
+
+    // --- Namespace and visibility (lowering/namespaces.rs) ---
+    /// Module of every top-level item, parallel to `program.items`
+    /// (`""` = the entry file). Fed by the driver after import resolution.
+    pub(crate) item_modules: Vec<String>,
+    /// Declared struct/enum names (namespace names for the `.`-vs-`::` rule).
+    pub(crate) known_type_names: FxHashSet<String>,
+    /// Module names seen in `use` paths plus the std registry.
+    pub(crate) known_modules: FxHashSet<String>,
+    /// (type, method) → (is_public, declaring module).
+    pub(crate) method_vis: FxHashMap<(String, String), (bool, String)>,
+    /// function → (is_public, declaring module).
+    pub(crate) fn_vis: FxHashMap<String, (bool, String)>,
+    /// (struct, field) → (is_public, declaring module).
+    pub(crate) field_vis: FxHashMap<(String, String), (bool, String)>,
+    /// struct/enum → (is_public, declaring module).
+    pub(crate) type_vis: FxHashMap<String, (bool, String)>,
+    /// HIR function name → declaring module (set per item in the pre-pass).
+    pub(crate) fn_module: FxHashMap<String, String>,
+    /// Module of the function currently being lowered.
+    pub(crate) current_module: String,
+    /// True while lowering the receiver of a `Type::method(args)` call
+    /// (synthesised as a method call on the namespace name).
+    pub(crate) in_path_call: bool,
 }
 
 /// A type's source-level name as the stdlib names it in impl blocks
@@ -123,12 +148,33 @@ pub(crate) fn type_name_of(tid: TypeId, registry: &TypeRegistry) -> Option<Strin
         TypeKind::Array { .. } => Some("Array".to_string()),
         TypeKind::Map { .. } => Some("Map".to_string()),
         TypeKind::Set { .. } => Some("Set".to_string()),
+        // The builtin value types are declared types too: their std
+        // methods (`impl Str { … }`, `impl Int { … }`) live under these
+        // names in the method tables, like a struct's do.
+        TypeKind::Str => Some("Str".to_string()),
+        TypeKind::Bool => Some("Bool".to_string()),
+        TypeKind::Char => Some("Char".to_string()),
+        TypeKind::Int => Some("Int".to_string()),
+        TypeKind::Int8 => Some("Int8".to_string()),
+        TypeKind::Int16 => Some("Int16".to_string()),
+        TypeKind::Int32 => Some("Int32".to_string()),
+        TypeKind::Int64 => Some("Int64".to_string()),
+        TypeKind::UInt => Some("UInt".to_string()),
+        TypeKind::UInt8 => Some("UInt8".to_string()),
+        TypeKind::UInt16 => Some("UInt16".to_string()),
+        TypeKind::UInt32 => Some("UInt32".to_string()),
+        TypeKind::UInt64 => Some("UInt64".to_string()),
+        TypeKind::Float32 => Some("Float32".to_string()),
+        TypeKind::Float64 => Some("Float64".to_string()),
         TypeKind::Struct { def } => Some(
             registry
                 .struct_type_args(tid)
                 .map(|(origin, _)| origin)
                 .unwrap_or_else(|| def.name.resolve().to_string()),
         ),
+        // A named type not yet defined (an imported struct referenced
+        // before its definition is lowered) still carries its name.
+        TypeKind::TypeRef { name } => Some(name.resolve().to_string()),
         _ => None,
     }
 }
@@ -220,6 +266,16 @@ impl Lower {
             current_fn_returns_str: false,
             type_var_table: constraints::TypeVarTable::new(),
             array_literal_counter: 0,
+            item_modules: Vec::new(),
+            known_type_names: FxHashSet::default(),
+            known_modules: FxHashSet::default(),
+            method_vis: FxHashMap::default(),
+            fn_vis: FxHashMap::default(),
+            field_vis: FxHashMap::default(),
+            type_vis: FxHashMap::default(),
+            fn_module: FxHashMap::default(),
+            current_module: String::new(),
+            in_path_call: false,
             bound_names: FxHashSet::default(),
             map_literal_counter: 0,
             object_literal_counter: 0,
@@ -486,7 +542,7 @@ impl Lower {
                 // The index-get lang item: `IndexGet(a, i)` (and the
                 // map form after monomorphization) views its receiver.
                 let is_index_get = matches!(&func.kind, HirExprKind::Local { name }
-                    | HirExprKind::Global { name } if name == "IndexGet" || name == "MapIndexGet");
+                    | HirExprKind::Global { name } if name == doo_core::lang_items::INDEX_GET || name == doo_core::lang_items::MAP_INDEX_GET);
                 if is_index_get {
                     return args.first().and_then(|a| self.base_binding(a)).map(|n| vec![n]);
                 }
@@ -584,6 +640,16 @@ impl Lower {
             // A method call's return type through the method tables
             // (the receiver's type decides the instantiation).
             ast::ExprKind::MethodCall { object, method, .. } => {
+                // `Type::method(args)`: the receiver names a type, the
+                // method's declared return type types the result.
+                if let ast::ExprKind::Ident(name) = &object.kind {
+                    if !self.is_binding_name(name) {
+                        let mangled = doo_core::constants::mangle_method(name, method);
+                        if let Some(rt) = self.fn_return_types.get(&mangled).cloned() {
+                            return Some(self.resolve_type_expr(&rt, registry));
+                        }
+                    }
+                }
                 let recv_ty = self.peek_expr_type(object, registry)?;
                 return self.infer_method_call_type(
                     recv_ty,
@@ -591,6 +657,15 @@ impl Lower {
                     &mut Vec::new(),
                     registry,
                 );
+            }
+            ast::ExprKind::Path { object, name } => {
+                if let ast::ExprKind::Ident(base) = &object.kind {
+                    let mangled = doo_core::constants::mangle_method(base, name);
+                    if let Some(rt) = self.fn_return_types.get(&mangled).cloned() {
+                        return Some(self.resolve_type_expr(&rt, registry));
+                    }
+                }
+                None
             }
             // `view ?? fallback` has the payload's type.
             ast::ExprKind::Binary { left, op, .. }
@@ -609,10 +684,25 @@ impl Lower {
             // without the hoist it never drops (the discarded-call and
             // call-argument leak class).
             ast::ExprKind::Call { func, .. } => {
-                if let ast::ExprKind::Ident(name) = &func.kind {
-                    if let Some(rt) = self.fn_return_types.get(name).cloned() {
-                        return Some(self.resolve_type_expr(&rt, registry));
+                match &func.kind {
+                    ast::ExprKind::Ident(name) => {
+                        if let Some(rt) = self.fn_return_types.get(name).cloned() {
+                            return Some(self.resolve_type_expr(&rt, registry));
+                        }
                     }
+                    // `Type::method(args)` / `module::function(args)`.
+                    ast::ExprKind::Path { object, name } => {
+                        if let ast::ExprKind::Ident(base) = &object.kind {
+                            let mangled = doo_core::constants::mangle_method(base, name);
+                            if let Some(rt) = self.fn_return_types.get(&mangled).cloned() {
+                                return Some(self.resolve_type_expr(&rt, registry));
+                            }
+                            if let Some(rt) = self.fn_return_types.get(name).cloned() {
+                                return Some(self.resolve_type_expr(&rt, registry));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 None
             }
@@ -656,10 +746,17 @@ impl Lower {
                 // OWNS heap data (`makeRec(50);`) must not leak: bind
                 // the temp so it drops at the statement's end (Rust:
                 // expression temporaries drop at the statement's end).
-                // Method-call results are excluded — their MIR temps
-                // already drop through the collection machinery, and
-                // hoisting would double-drop.
-                if matches!(e.kind, ast::ExprKind::Call { .. }) {
+                // This includes METHOD calls whose result is a fresh
+                // owned collection (`src.map(f);`,
+                // `src.clone();`): the MIR temp has no owner, so
+                // without a binding the allocation leaks (the
+                // discarded-map defect). Results of borrowing
+                // methods (@borrow views) and primitive returns are
+                // rejected by arg_needs_hoisting — only genuinely
+                // owning kinds (struct/collection/Optional/heap Str)
+                // become temps, so the borrow-unit methods the old
+                // exclusion worried about never hoist.
+                if matches!(e.kind, ast::ExprKind::Call { .. } | ast::ExprKind::MethodCall { .. }) {
                     self.hoist_one_arg(e, hoists, registry);
                 }
             }
@@ -769,6 +866,9 @@ impl Lower {
                 }
                 self.hoist_in_expr(left, hoists, registry);
                 self.hoist_in_expr(right, hoists, registry);
+            }
+            ast::ExprKind::Path { .. } => {
+                // A namespace path (`Type::method`) owns nothing.
             }
             ast::ExprKind::Field { object, .. } => {
                 // The object of a field access may be an owned
@@ -1272,12 +1372,75 @@ impl Lower {
             }
         }
 
+        // FIRST PASS — register every type declaration before any body
+        // is lowered. The merged program lists the entry file's items
+        // first and the imported modules' items after; without this
+        // pass, a body lowered early resolves `Array<Str>` against a
+        // not-yet-declared name (an unresolved TypeRef) and every use
+        // of the generic form degrades. The full definitions are
+        // lowered again below; registration is idempotent.
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => {
+                    let _ = self.lower_struct_typed(s, registry);
+                }
+                Item::Enum(e) => {
+                    let _ = self.lower_enum_typed(e, registry);
+                }
+                _ => {}
+            }
+        }
+
+        // Module origin of every item (visibility is enforced across
+        // module boundaries only — see lowering/namespaces.rs).
+        for (idx, item) in program.items.iter().enumerate() {
+            let module = self.item_modules.get(idx).cloned().unwrap_or_default();
+            match item {
+                Item::Function(f) => {
+                    if let Some(ref assoc_type) = f.associated_type {
+                        let hir_name = doo_core::constants::mangle_method(assoc_type, &f.name);
+                        self.fn_module.insert(hir_name, module.clone());
+                        self.method_vis.insert((assoc_type.clone(), f.name.clone()), (f.is_public, module.clone()));
+                    } else {
+                        self.fn_module.insert(f.name.clone(), module.clone());
+                        self.fn_vis.insert(f.name.clone(), (f.is_public, module));
+                    }
+                }
+                Item::Impl(impl_decl) => {
+                    for method in &impl_decl.methods {
+                        let hir_name = doo_core::constants::mangle_method(&impl_decl.struct_name, &method.name);
+                        self.fn_module.insert(hir_name, module.clone());
+                        self.method_vis.insert(
+                            (impl_decl.struct_name.clone(), method.name.clone()),
+                            (method.is_public, module.clone()),
+                        );
+                    }
+                }
+                Item::Struct(s) => {
+                    self.type_vis.insert(s.name.clone(), (s.is_public, module.clone()));
+                    for field in &s.fields {
+                        self.field_vis.insert((s.name.clone(), field.name.clone()), (field.is_public, module.clone()));
+                    }
+                }
+                Item::Enum(e) => {
+                    self.type_vis.insert(e.name.clone(), (e.is_public, module));
+                }
+                Item::Import(i) => {
+                    for seg in &i.path {
+                        self.known_modules.insert(seg.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Pre-collect all function names so we can disambiguate
         // Namespace::Func(args) from EnumVariant during expression lowering.
         for item in &program.items {
             match item {
                 Item::Function(f) => {
                     if let Some(ref assoc_type) = f.associated_type {
+                        self.known_type_names.insert(assoc_type.clone());
                         // Associated method: track under its type namespace
                         self.known_qualified_methods
                             .entry(assoc_type.clone())
@@ -1305,6 +1468,15 @@ impl Lower {
                             (assoc_type.clone(), f.name.clone()),
                             f.params.len().saturating_sub(1),
                         );
+                        // A method of a non-generic type: its declared
+                        // return type types the call result
+                        // (`let p = Point::new()`), so the binding's type
+                        // is known for the visibility and view rules.
+                        if f.type_params.is_empty() {
+                            if let Some(rt) = &f.return_type {
+                                self.fn_return_types.entry(doo_core::constants::mangle_method(assoc_type, &f.name)).or_insert_with(|| rt.clone());
+                            }
+                        }
                         // A destructor opts the type out of Copy for
                         // every decision made DURING lowering (loop
                         // elements, view bindings) — not only for the
@@ -1348,6 +1520,12 @@ impl Lower {
                             (impl_decl.struct_name.clone(), method.name.clone()),
                             method.params.len().saturating_sub(1),
                         );
+                        if impl_decl.type_params.is_empty() && method.type_params.is_empty() {
+                            if let Some(rt) = &method.return_type {
+                                let hir_name = doo_core::constants::mangle_method(&impl_decl.struct_name, &method.name);
+                                self.fn_return_types.entry(hir_name).or_insert_with(|| rt.clone());
+                            }
+                        }
                         if method.name == "drop" {
                             registry.mark_has_drop_method(&impl_decl.struct_name);
                         }
@@ -1361,9 +1539,14 @@ impl Lower {
             match item {
                 Item::Struct(s) => {
                     registry.declare_named(&s.name);
+                    self.known_type_names.insert(s.name.clone());
                 }
                 Item::Enum(e) => {
                     registry.declare_named(&e.name);
+                    self.known_type_names.insert(e.name.clone());
+                }
+                Item::Impl(i) => {
+                    self.known_type_names.insert(i.struct_name.clone());
                 }
                 _ => {}
             }
@@ -1533,7 +1716,7 @@ mod tests {
                 if let HirExprKind::Block { stmts, .. } = &expr.kind {
                     // First stmt: let __i_idx = 0
                     assert_eq!(stmts.len(), 2);
-                    if let Hirast::StmtKind::Let { name, mutable, .. } = &stmts[0].kind {
+                    if let HirStmtKind::Let { name, mutable, .. } = &stmts[0].kind {
                         assert!(name.contains("_idx"));
                         assert!(*mutable); // Index is mutable
                     } else {
@@ -1582,17 +1765,17 @@ mod tests {
                     // Should have: let __arr = arr; let __len = __arr.len(); let __idx = 0; while __idx < __len { ... }
                     assert_eq!(stmts.len(), 4);
                     // First: let __arr = arr
-                    if let Hirast::StmtKind::Let { name, mutable, .. } = &stmts[0].kind {
+                    if let HirStmtKind::Let { name, mutable, .. } = &stmts[0].kind {
                         assert!(name.contains("_arr"));
                         assert!(!*mutable);
                     }
                     // Second: let __len = __arr.len()
-                    if let Hirast::StmtKind::Let { name, mutable, .. } = &stmts[1].kind {
+                    if let HirStmtKind::Let { name, mutable, .. } = &stmts[1].kind {
                         assert!(name.contains("_len"));
                         assert!(!*mutable);
                     }
                     // Third: let __idx = 0
-                    if let Hirast::StmtKind::Let { name, mutable, .. } = &stmts[2].kind {
+                    if let HirStmtKind::Let { name, mutable, .. } = &stmts[2].kind {
                         assert!(name.contains("_idx"));
                         assert!(*mutable);
                     }
@@ -1630,14 +1813,14 @@ mod tests {
                         assert!(body.len() >= 3);
 
                         // First should be index assignment
-                        if let Hirast::StmtKind::Let { name, .. } = &body[0].kind {
+                        if let HirStmtKind::Let { name, .. } = &body[0].kind {
                             assert_eq!(name, "i");
                         } else {
                             panic!("Expected let statement for index");
                         }
 
                         // Second should be element extraction
-                        if let Hirast::StmtKind::Let { name, value, .. } = &body[1].kind {
+                        if let HirStmtKind::Let { name, value, .. } = &body[1].kind {
                             assert_eq!(name, "x");
                             assert!(matches!(value.kind, HirExprKind::Index { .. }));
                         } else {

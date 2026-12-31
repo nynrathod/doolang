@@ -78,7 +78,14 @@ pub enum Commands {
         /// Source file or project directory.
         #[arg(default_value = ".")]
         path: String,
+        /// Also enforce the naming policy (doo_core::naming) as errors.
+        #[arg(long)]
+        naming: bool,
     },
+
+    /// Migrate sources to the standard naming and `::` namespace rules
+    /// (token-aware: strings and comments are never rewritten).
+    Migrate(crate::migrate::MigrateArgs),
 
     /// Explain an error code.
     Explain {

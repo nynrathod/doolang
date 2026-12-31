@@ -211,7 +211,7 @@ pub fn types_compatible(a: TypeId, b: TypeId, registry: &TypeRegistry) -> bool {
         };
         return match (elem_a, elem_b) {
             // A deferred element (still a type param — generic code,
-            // e.g. Array<U> inside Array.doo) is polymorphic: it
+            // e.g. Array<U> inside array.doo) is polymorphic: it
             // accepts any concrete element.
             (ea, eb) if is_typeparam(ea) || is_typeparam(eb) => true,
             (Some(ea), Some(eb)) => types_compatible(ea, eb, registry),

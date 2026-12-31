@@ -146,8 +146,8 @@ impl<'a> TypeInference<'a> {
         _arg_types: &[TypeId],
     ) -> Option<TypeId> {
         match method {
-            "len" | "isEmpty" => Some(builtin::INT),
-            "contains" | "startsWith" | "endsWith" => Some(builtin::BOOL),
+            "len" | "is_empty" => Some(builtin::INT),
+            "contains" | "starts_with" | "ends_with" => Some(builtin::BOOL),
             "first" | "last" | "pop" => Some(self.registry.register_optional(element)),
             "push" | "insert" | "set" | "clear" | "reverse" | "sort" => Some(builtin::VOID),
             "join" => Some(builtin::STR),
@@ -155,7 +155,7 @@ impl<'a> TypeInference<'a> {
                 .registry
                 .lookup(&format!("[{}]", self.registry.display_name(element))),
             "map" | "filter" | "reduce" => Some(element),
-            "indexOf" => Some(builtin::INT),
+            "index_of" => Some(builtin::INT),
             _ => None,
         }
     }
@@ -169,14 +169,14 @@ impl<'a> TypeInference<'a> {
         _arg_types: &[TypeId],
     ) -> Option<TypeId> {
         match method {
-            "len" | "isEmpty" | "capacity" => Some(builtin::INT),
+            "len" | "is_empty" | "capacity" => Some(builtin::INT),
             "has" => Some(builtin::BOOL),
             "at" => Some(value),
             "get" | "remove" => Some(self.registry.register_optional(value)),
             "set" | "clear" | "retain" => Some(builtin::VOID),
             "keys" => Some(self.registry.register_array(key)),
             "values" => Some(self.registry.register_array(value)),
-            "toStr" => Some(builtin::STR),
+            "to_str" => Some(builtin::STR),
             "clone" => Some(self.registry.register_map(key, value)),
             _ => None,
         }
@@ -185,11 +185,11 @@ impl<'a> TypeInference<'a> {
     /// Infer return type for Str methods.
     fn infer_str_method(&mut self, method: &str, _arg_types: &[TypeId]) -> Option<TypeId> {
         match method {
-            "len" | "indexOf" | "countSubstr" | "charCode" => Some(builtin::INT),
+            "len" | "index_of" | "countSubstr" | "charCode" => Some(builtin::INT),
             "charAt" => Some(builtin::CHAR),
-            "isEmpty" | "startsWith" | "endsWith" | "contains" => Some(builtin::BOOL),
+            "is_empty" | "starts_with" | "ends_with" | "contains" => Some(builtin::BOOL),
             "substring" | "concat" | "replace" | "replaceAll" | "trim" | "trimStart"
-            | "trimEnd" | "toUpper" | "toLower" | "repeat" => Some(builtin::STR),
+            | "trimEnd" | "to_upper" | "to_lower" | "repeat" => Some(builtin::STR),
             "split" => Some(self.registry.register_array(builtin::STR)),
             _ => None,
         }
@@ -198,7 +198,7 @@ impl<'a> TypeInference<'a> {
     /// Infer return type for Int methods.
     fn infer_int_method(&mut self, method: &str, _arg_types: &[TypeId]) -> Option<TypeId> {
         match method {
-            "toStr" => Some(builtin::STR),
+            "to_str" => Some(builtin::STR),
             "toChar" => Some(builtin::CHAR),
             _ => None,
         }
@@ -207,7 +207,7 @@ impl<'a> TypeInference<'a> {
     /// Infer return type for Float methods.
     fn infer_float_method(&mut self, method: &str, _arg_types: &[TypeId]) -> Option<TypeId> {
         match method {
-            "toStr" => Some(builtin::STR),
+            "to_str" => Some(builtin::STR),
             _ => None,
         }
     }
@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn test_infer_str_to_upper() {
         let mut registry = TypeRegistry::new();
-        let result = infer_method_return_type(&mut registry, builtin::STR, "toUpper", &[]);
+        let result = infer_method_return_type(&mut registry, builtin::STR, "to_upper", &[]);
         assert_eq!(result, Some(builtin::STR));
     }
 }

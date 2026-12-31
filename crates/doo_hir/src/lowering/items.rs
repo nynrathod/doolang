@@ -131,6 +131,7 @@ impl Lower {
     }
 
     pub(crate) fn lower_function(&mut self, f: &FunctionDecl) -> HirFunction {
+        self.enter_function_module(f);
         self.begin_function_scope(&f.params.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
         let params = f
             .params
@@ -172,11 +173,21 @@ impl Lower {
         }
     }
 
+    /// Set the module context of the function being lowered.
+    pub(crate) fn enter_function_module(&mut self, f: &FunctionDecl) {
+        let hir_name = match &f.associated_type {
+            Some(t) => doo_core::constants::mangle_method(t, &f.name),
+            None => f.name.clone(),
+        };
+        self.current_module = self.fn_module.get(&hir_name).cloned().unwrap_or_default();
+    }
+
     pub(crate) fn lower_function_typed(
         &mut self,
         f: &FunctionDecl,
         registry: &mut TypeRegistry,
     ) -> HirFunction {
+        self.enter_function_module(f);
         for (_i, _stmt) in f.body.iter().enumerate() {}
         // Clear variable types for new function scope
         self.var_types.clear();
@@ -400,7 +411,7 @@ impl Lower {
                     })
                 })
                 .collect(),
-            is_public: s.name.chars().next().map_or(false, |c| c.is_uppercase()),
+            is_public: s.is_public,
             decorators: vec![],
         };
         if s.type_params.is_empty() {
@@ -486,7 +497,7 @@ impl Lower {
                     decorators: vec![],
                 })
                 .collect(),
-            is_public: e.name.chars().next().map_or(false, |c| c.is_uppercase()),
+            is_public: e.is_public,
         };
         registry.define_enum(enum_def);
 
@@ -579,7 +590,7 @@ impl Lower {
         let interface_def = InterfaceDef {
             name: Symbol::intern(&i.name),
             methods: registry_methods,
-            is_public: i.name.chars().next().map_or(false, |c| c.is_uppercase()),
+            is_public: i.is_public,
         };
         registry.define_interface(interface_def);
 

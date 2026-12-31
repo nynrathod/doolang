@@ -365,6 +365,58 @@ pub fn build_stmt(builder: &mut MirBuilder, stmt: &HirStmt) {
         }
 
         HirStmtKind::Assign { target, value } => {
+            // The reassignment-drop transform's final store:
+            //     let $reassign_N = <rhs>
+            //     drop(x)
+            //     x = $reassign_N
+            // lowers the LAST statement IN PLACE — the value bytes are
+            // stored through x's own value-slot pointer, so x never
+            // re-points at the RHS temp's slot (which every loop
+            // iteration reuses — the reassignment aliasing defect).
+            if let (HirExprKind::Local { name }, HirExprKind::Local { name: value_name }) =
+                (&target.kind, &value.kind)
+            {
+                if value_name.starts_with("$reassign_") {
+                    if let Some(ty) = builder.get_local_type(name) {
+                        // IN PLACE only for slot-indirected struct-likes
+                        // (structs and the std collections): their
+                        // binding is a pointer to a value SLOT, and the
+                        // RHS temp's slot is reused every loop
+                        // iteration — a plain Assign would re-point the
+                        // binding at it (the aliasing defect).
+                        // Str/closure bindings hold their value (the
+                        // C-string / object pointer) DIRECTLY in the
+                        // alloca — a plain Assign is the correct,
+                        // sound store for them.
+                        let is_slot_indirected = builder
+                            .type_registry
+                            .get(ty)
+                            .map(|info| {
+                                use doo_core::types::TypeKind;
+                                matches!(
+                                    info.kind,
+                                    TypeKind::Struct { .. }
+                                        | TypeKind::Array { .. }
+                                        | TypeKind::Map { .. }
+                                        | TypeKind::Set { .. }
+                                )
+                            })
+                            .unwrap_or(false);
+                        if is_slot_indirected {
+                            builder.emit(
+                                MirInstrKind::AssignInPlace {
+                                    dest: sym(name),
+                                    src: sym(value_name),
+                                    ty,
+                                },
+                                span,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+
             let val_operand = builder.build_expr(value);
 
             // Extract the destination name directly from the target expression

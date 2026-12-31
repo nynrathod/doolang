@@ -683,8 +683,12 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
             // uppercase but are NOT modules — they are runtime instances. Treating them
             // as modules causes wrong method name mangling (_method_DB_rawWithParams
             // instead of _method_Database_rawWithParams), breaking FFI dispatch.
+            // A namespace receiver is either a std/module name (any
+            // case — `ptr`, `mem`, `json`) or a PascalCase type name
+            // (the naming policy makes type names uppercase-first).
             let is_module_receiver = matches!(&receiver.kind, HirExprKind::Local { name } 
-                if name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+                if (builder.is_module_name(name)
+                    || name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false))
                 && !builder.static_names.contains(name));
 
             // Build receiver FIRST - for modules, use Global instead of Local
@@ -716,7 +720,11 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         MirOperand::Local(name) => builder.get_local_type(&resolve(*name)),
                         MirOperand::Global(name) => {
                             let n = resolve(*name);
-                            builder.static_types.get(&n).copied()
+                            builder.static_types.get(&n).copied().or_else(|| {
+                                // A namespace receiver (`PubPoint::new`,
+                                // `Map::with_capacity`) IS the named type.
+                                builder.type_registry.lookup(&n)
+                            })
                         }
                         _ => None,
                     }
@@ -740,6 +748,30 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                         TypeKind::Struct { def, .. } => Some(def.name.resolve().to_string()),
                         // Handle TypeRef: resolve through to the struct name
                         TypeKind::TypeRef { name } => Some(name.to_string()),
+                        // Builtin types have std methods too — an
+                        // @extern method on a builtin receiver (Str's
+                        // trim, Map's …) is looked up by the type name,
+                        // exactly like a struct's, never by guessing from
+                        // the method name alone. Each kind carries its
+                        // own declared name (Int vs Int64, Float64 …).
+                        TypeKind::Str => Some("Str".to_string()),
+                        TypeKind::Array { .. } => Some("Array".to_string()),
+                        TypeKind::Map { .. } => Some("Map".to_string()),
+                        TypeKind::Set { .. } => Some("Set".to_string()),
+                        TypeKind::Bool => Some("Bool".to_string()),
+                        TypeKind::Char => Some("Char".to_string()),
+                        TypeKind::Int => Some("Int".to_string()),
+                        TypeKind::Int8 => Some("Int8".to_string()),
+                        TypeKind::Int16 => Some("Int16".to_string()),
+                        TypeKind::Int32 => Some("Int32".to_string()),
+                        TypeKind::Int64 => Some("Int64".to_string()),
+                        TypeKind::UInt => Some("UInt".to_string()),
+                        TypeKind::UInt8 => Some("UInt8".to_string()),
+                        TypeKind::UInt16 => Some("UInt16".to_string()),
+                        TypeKind::UInt32 => Some("UInt32".to_string()),
+                        TypeKind::UInt64 => Some("UInt64".to_string()),
+                        TypeKind::Float32 => Some("Float32".to_string()),
+                        TypeKind::Float64 => Some("Float64".to_string()),
                         _ => None,
                     }
                 })
@@ -764,7 +796,29 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
                 })
             };
 
-            let arg_ops: Vec<_> = args.iter().map(|a| builder.build_expr(a)).collect();
+            // A type name in argument position of a namespace call
+            // (`ptr::size_of(Int)`, `ptr::read(T, addr, i)` inside
+            // generic code) is a compile-time witness, never a
+            // variable: fold it to its name so it never materializes
+            // as a local (the monomorphizer does the same for generic
+            // bodies).
+            let arg_ops: Vec<_> = args
+                .iter()
+                .map(|a| {
+                    if is_module_receiver {
+                        if let HirExprKind::Local { name } = &a.kind {
+                            if builder.get_local_type(name).is_none() {
+                                if let Some(tid) = builder.type_registry.lookup(name) {
+                                    return MirOperand::Const(MirConst::Str(
+                                        builder.type_registry.display_name(tid),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    builder.build_expr(a)
+                })
+                .collect();
 
             // Get argument types - try HIR type first, then look up from the built operand
             let arg_types: Vec<_> = args
@@ -958,10 +1012,13 @@ pub fn build_expr(builder: &mut MirBuilder, expr: &HirExpr) -> MirOperand {
             // desugars in the monomorphizer to std lang-item calls.
             let _ = (object, index);
             doo_core::doo_fatal!(
-                "index reached MIR unconverted at span {}..{} (receiver type: {:?})",
+                "index reached MIR unconverted at span {}..{} (receiver type: {})",
                 expr.span.start,
                 expr.span.end,
-                object.type_id
+                object
+                    .type_id
+                    .and_then(|t| builder.type_registry.get(t).map(|i| i.name.clone()))
+                    .unwrap_or_else(|| "None".to_string())
             );
             unreachable!("index reached MIR unconverted");
         }
@@ -1449,7 +1506,9 @@ HirExprKind::Array(elements) => {
                     let receiver_type_name = if let HirExprKind::Local { name } = &receiver.kind {
                         // Check if this is a type name (static call) or a variable (instance call)
                         // Type names start with uppercase, variables start with lowercase
-                        if name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                        if builder.is_module_name(name)
+                            || name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+                        {
                             // CRITICAL: Static variables (e.g., `static DB: Database`) also start
                             // with uppercase but are NOT type names — resolve their actual type
                             // from static_types. This mirrors the fix in MethodCall at line ~657.

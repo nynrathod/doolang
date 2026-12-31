@@ -37,6 +37,7 @@ fn keyword_map() -> &'static FxHashMap<&'static str, TokenKind> {
         map.insert("mut", TokenKind::Mut);
         map.insert("fn", TokenKind::Fn);
         map.insert("use", TokenKind::Use);
+        map.insert("pub", TokenKind::Pub);
         map.insert("import", TokenKind::Import);
         map.insert("as", TokenKind::As);
         map.insert("struct", TokenKind::Struct);
@@ -48,6 +49,7 @@ fn keyword_map() -> &'static FxHashMap<&'static str, TokenKind> {
         map.insert("if", TokenKind::If);
         map.insert("else", TokenKind::Else);
         map.insert("for", TokenKind::For);
+        map.insert("while", TokenKind::While);
         map.insert("in", TokenKind::In);
 
         // Statement keywords

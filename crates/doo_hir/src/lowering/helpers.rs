@@ -236,6 +236,9 @@ impl Lower {
     ) -> TypeId {
         match &ty.kind {
             doo_frontend::ast::TypeExprKind::Named(name) => {
+                // A type declared without `pub` in another module is
+                // unusable here (same module: always fine).
+                self.check_type_visible(name, ty.span);
                 // Check if this name is a registered type parameter first.
                 // Type params are stored as "__typeparam_T" in the registry.
                 let tp_key = format!("__typeparam_{}", name);
@@ -258,10 +261,28 @@ impl Lower {
                     .iter()
                     .map(|a| self.resolve_type_expr(a, registry))
                     .collect();
-                registry
+                let r = registry
                     .lookup_or_specialize(name, &arg_tids)
                     .or_else(|| registry.lookup(name))
-                    .unwrap_or(builtin::ANY)
+                    .unwrap_or(builtin::ANY);
+                if std::env::var("DOO_TRACE_TYPES").is_ok() {
+                    eprintln!(
+                        "[types] Generic {}<{:?}> -> {} ({})",
+                        name,
+                        arg_tids,
+                        registry.display_name(r),
+                        registry
+                            .get(r)
+                            .map(|i| match &i.kind {
+                                doo_core::types::TypeKind::Struct { .. } => "struct".to_string(),
+                                doo_core::types::TypeKind::TypeRef { .. } => "TYPEREF".to_string(),
+                                doo_core::types::TypeKind::Array { .. } => "array".to_string(),
+                                other => format!("{:?}", std::mem::discriminant(other)),
+                            })
+                            .unwrap_or_default()
+                    );
+                }
+                r
             }
             doo_frontend::ast::TypeExprKind::Array(inner) => {
                 let elem = self.resolve_type_expr(inner, registry);

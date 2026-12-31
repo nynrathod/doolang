@@ -19,6 +19,14 @@ impl Parser {
         let mut left = self.parse_unary()?;
 
         loop {
+            // A binary operator at the START of a line is a statement
+            // boundary, not a continuation: `a\n+ b` is the statement `a`
+            // (the stray `+` then errors). An operator at the END of a
+            // line (`a +` ⏎ `b`) continues onto the next line.
+            if self.at_line_break() {
+                break;
+            }
+
             // Handle Range operators explicitly since they have unique AST nodes
             if self.check(TokenKind::DotDot) || self.check(TokenKind::DotDotEq) {
                 let op_prec = 10; // Range precedence
@@ -304,6 +312,13 @@ impl Parser {
     //// Parse postfix operations (`.`, `::`, `()`, `[]`, `await`, `?`, `!`, `??`).
     fn parse_postfix(&mut self, mut expr: Expr) -> ParseResult<Expr> {
         loop {
+            // A postfix continuation token (`.`, `(`, `[`, `?`, …) at the
+            // start of a line is a statement boundary: `x` ⏎ `.foo()` is
+            // the statement `x` followed by a (syntactically invalid) line
+            // starting with `.` — not a method call on `x`.
+            if self.at_line_break() {
+                break;
+            }
             match self.current().kind {
                 TokenKind::Dot => {
                     self.advance();
@@ -339,40 +354,42 @@ impl Parser {
                         }
                     }
                 }
-                // Support `::` for paths like `Color::Red` or `Module::function()`
+                // `::` is the namespace separator: `Color::Red`,
+                // `module::function()`, `Type::method(args)` produce a
+                // distinct Path node — never a field access.
                 TokenKind::ColonColon => {
                     self.advance();
-                    let field = self.expect_ident()?;
-                    if self.check(TokenKind::LParen) {
+                    let name = match self.current().kind {
+                        TokenKind::Ok | TokenKind::Err => {
+                            let n = self.current().kind.keyword_str().unwrap().to_string();
+                            self.advance();
+                            n
+                        }
+                        _ => self.expect_ident()?,
+                    };
+                    let obj_span = expr.span;
+                    let span = obj_span.merge(self.prev_span());
+                    let path = Expr::new(
+                        ExprKind::Path {
+                            object: Box::new(expr),
+                            name,
+                        },
+                        span,
+                    );
+                    expr = if self.check(TokenKind::LParen) {
                         self.advance();
                         let args = self.parse_list(TokenKind::RParen, |p| p.parse_expression())?;
                         let end_span = self.expect(TokenKind::RParen)?;
-                        let span = expr.span.merge(end_span);
-                        // Reuse Field + Call for now, type checker will resolve it
-                        let path_expr = Expr::new(
-                            ExprKind::Field {
-                                object: Box::new(expr),
-                                field,
-                            },
-                            span,
-                        );
-                        expr = Expr::new(
+                        Expr::new(
                             ExprKind::Call {
-                                func: Box::new(path_expr),
+                                func: Box::new(path),
                                 args,
                             },
-                            span,
-                        );
+                            obj_span.merge(end_span),
+                        )
                     } else {
-                        let span = expr.span.merge(self.prev_span());
-                        expr = Expr::new(
-                            ExprKind::Field {
-                                object: Box::new(expr),
-                                field,
-                            },
-                            span,
-                        );
-                    }
+                        path
+                    };
                 }
                 TokenKind::LParen => {
                     self.advance();
@@ -570,13 +587,19 @@ impl Parser {
                 let count = self.parse_expression()?;
                 let end_span = self.expect(TokenKind::RBracket)?;
                 let call_span = span.merge(end_span);
+                // A namespace call (`Array::repeat`), never a dot call.
                 return Ok(Expr::new(
-                    ExprKind::MethodCall {
-                        object: Box::new(Expr::new(
-                            ExprKind::Ident("Array".to_string()),
-                            span,
+                    ExprKind::Call {
+                        func: Box::new(Expr::new(
+                            ExprKind::Path {
+                                object: Box::new(Expr::new(
+                                    ExprKind::Ident(doo_core::constants::STD_ARRAY_TYPE.to_string()),
+                                    span,
+                                )),
+                                name: "repeat".to_string(),
+                            },
+                            call_span,
                         )),
-                        method: "repeat".to_string(),
                         args: vec![elements.remove(0), count],
                     },
                     call_span,

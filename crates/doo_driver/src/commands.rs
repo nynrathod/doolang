@@ -19,6 +19,16 @@ fn make_opts(path: &str, output: Option<&str>, cli: &Cli, check_only: bool) -> C
         check_only,
         show_warnings: cli.show_warnings,
         timings: cli.time_passes,
+        // The -O flag: parsed since the beginning, historically
+        // ignored (every build optimized at O3).
+        opt_level: match cli.opt_level.as_str() {
+            "0" => doo_codegen::OptLevel::O0,
+            "1" => doo_codegen::OptLevel::O1,
+            "2" => doo_codegen::OptLevel::O2,
+            "s" => doo_codegen::OptLevel::Os,
+            "z" => doo_codegen::OptLevel::Oz,
+            _ => doo_codegen::OptLevel::O3,
+        },
     }
 }
 

@@ -20,7 +20,9 @@
 use crate::{Decision, OwnershipResults};
 use doo_core::Span;
 use doo_hir::types::Ownership;
-use doo_hir::{HirExpr, HirExprKind, HirFunction, HirItem, HirProgram, HirStmt, HirStmtKind};
+use doo_hir::{
+    HirExpr, HirExprKind, HirFunction, HirItem, HirMatchPattern, HirProgram, HirStmt, HirStmtKind,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 // ============================================================================
@@ -65,6 +67,8 @@ pub struct DropInserter<'a> {
     /// source spans; a specialization-blind key reads another
     /// specialization's decision and drops moved-out values).
     current_function: String,
+    /// Hygienic counter for reassignment temporaries.
+    reassign_temp_counter: u64,
 }
 
 impl<'a> DropInserter<'a> {
@@ -82,6 +86,7 @@ impl<'a> DropInserter<'a> {
             heap_str_bindings: FxHashSet::default(),
             body_locals: FxHashSet::default(),
             current_function: String::new(),
+            reassign_temp_counter: 0,
         }
     }
 
@@ -102,6 +107,7 @@ impl<'a> DropInserter<'a> {
             heap_str_bindings: FxHashSet::default(),
             body_locals: FxHashSet::default(),
             current_function: String::new(),
+            reassign_temp_counter: 0,
         }
     }
 
@@ -163,6 +169,18 @@ impl<'a> DropInserter<'a> {
             all_dropped.insert(name.clone());
         }
         self.apply_drops(&mut func.body, drops);
+
+        // Kill switch for A/B verification of the reassignment pass.
+        if std::env::var("DOO_DISABLE_REASSIGN").is_ok() {
+            return;
+        }
+        // Pass 2b: Whole-value reassignment of a live owned binding
+        // (`x = f(x)`, `x = []`) overwrites the old storage pointer
+        // without releasing it — the flat last-use drop above only
+        // fires once per binding, so loop-carried reassignment leaks
+        // every intermediate value. Rewrite each such assignment to
+        // drop the old value (after the RHS is evaluated).
+        self.insert_reassignment_drops(&mut func.body);
 
         // Pass 3: Insert cleanup drops before early returns in nested blocks
         // This fixes Leak 3 (early return skipping drops scheduled later)
@@ -1222,7 +1240,7 @@ impl<'a> DropInserter<'a> {
                     _ => None,
                 };
                 let is_receiver_call = callee.is_some_and(|n| {
-                    n.starts_with("_method_") || n == "IndexGet" || n == "MapIndexGet"
+                    n.starts_with("_method_") || n == doo_core::lang_items::INDEX_GET || n == doo_core::lang_items::MAP_INDEX_GET
                 });
                 if is_receiver_call {
                     if let Some(HirExprKind::Local { name }) = args.first().map(|a| &a.kind) {
@@ -1299,11 +1317,11 @@ impl<'a> DropInserter<'a> {
                     HirExprKind::MethodCall {
                         receiver: Box::new(HirExpr::new(
                             HirExprKind::Local {
-                                name: "Mem".to_string(),
+                                name: "mem".to_string(),
                             },
                             Span::dummy(),
                         )),
-                        method: "Free".to_string(),
+                        method: "free".to_string(),
                         args: vec![HirExpr::new(
                             HirExprKind::Local {
                                 name: name.to_string(),
@@ -1435,12 +1453,409 @@ impl<'a> DropInserter<'a> {
     }
 
     /// Apply drop insertions to statement list.
+    /// Insert the scheduled drops. Positions come from the flat
+    /// (depth-first) statement numbering of `find_last_uses`; a last use
+    /// nested inside the function's final top-level statement (a loop
+    /// body) yields a position past the end, which means "after that
+    /// statement" — clamping to the end. (Before the clamp such a drop
+    /// was silently discarded and the binding leaked: an array last used
+    /// inside `for { … }`.)
     fn apply_drops(&self, stmts: &mut Vec<HirStmt>, drops: Vec<(usize, String)>) {
         for (idx, name) in drops {
-            if idx <= stmts.len() {
-                let drop_stmt = self.drop_stmt_for(&name);
-                stmts.insert(idx, drop_stmt);
+            let idx = idx.min(stmts.len());
+            let drop_stmt = self.drop_stmt_for(&name);
+            stmts.insert(idx, drop_stmt);
+        }
+    }
+
+    // ===================================================================
+    // Reassignment drops: `x = <expr>` on an owned, live binding
+    // replaces its old value — the OLD value must be released. Without
+    // this, every whole-value reassignment leaks the previous storage
+    // (the reference-model tests churn bindings in loops).
+    //
+    // Correctness of the release point: the RHS is evaluated FIRST
+    // (it may borrow the old value — `m = f(m)` passes m as a borrow
+    // to the callee), the old value is dropped, THEN the store
+    // happens. The transform rewrites
+    //     x = <rhs>
+    // into
+    //     let __reassign_N = <rhs>   // rhs runs with the old x alive
+    //     drop(x)                    // release the replaced value
+    //     x = __reassign_N           // the store (a move into x)
+    // and only when the old value is LIVE and the RHS did not move it
+    // out (a moved-out value is already gone; a second release would
+    // be a double free).
+    // ===================================================================
+    fn insert_reassignment_drops(&mut self, stmts: &mut Vec<HirStmt>) {
+        if std::env::var("DOO_DEBUG_REASSIGN").is_ok() {
+            eprintln!("[reassign] ENTER fn={}", self.current_function);
+        }
+        let mut live: FxHashSet<String> = FxHashSet::default();
+        self.reassign_walk(stmts, &mut live);
+    }
+
+    fn reassign_walk(&mut self, stmts: &mut Vec<HirStmt>, live: &mut FxHashSet<String>) {
+        let mut i = 0;
+        while i < stmts.len() {
+            // Analysis phase (immutable), so the rewrite below can move
+            // pieces out of the statement freely.
+            enum Action {
+                None,
+                RecurseIf,
+                RecurseWhile,
+                RecurseBlock,
+                DropOld { name: String },
+                EvalTempDropStore {
+                    name: String,
+                    ty: Option<doo_core::types::TypeId>,
+                    temp: String,
+                },
             }
+            let action: Action = match &stmts[i].kind {
+                HirStmtKind::Let {
+                    name,
+                    value,
+                    ownership,
+                    ..
+                } => {
+                    self.process_rhs_moves(value, live);
+                    if matches!(ownership, Ownership::Owned) && self.needs_drop.contains(name) {
+                        live.insert(name.clone());
+                    }
+                    Action::None
+                }
+                HirStmtKind::TupleLet { value, .. } => {
+                    self.process_rhs_moves(value, live);
+                    Action::None
+                }
+                HirStmtKind::ManualErrorExtract { expr, .. } => {
+                    self.process_rhs_moves(expr, live);
+                    Action::None
+                }
+                HirStmtKind::Expr(expr) => {
+                    // A for-loop lowers to `Expr(Block[init, While])`
+                    // and block/if/match EXPRESSIONS carry whole
+                    // statement lists — the walk must descend into
+                    // them (their Assign statements reassign the
+                    // function's bindings). Deferred to the apply
+                    // phase, which holds the mutable borrow.
+                    if expr_has_nested_stmts(expr) {
+                        Action::RecurseBlock
+                    } else {
+                        self.process_rhs_moves(expr, live);
+                        Action::None
+                    }
+                }
+                HirStmtKind::Return(values) => {
+                    for v in values {
+                        self.process_rhs_moves(v, live);
+                    }
+                    Action::None
+                }
+                HirStmtKind::Break | HirStmtKind::Continue => Action::None,
+                HirStmtKind::Drop { name } => {
+                    live.remove(name);
+                    Action::None
+                }
+                HirStmtKind::Assign { target, value } => {
+                    // The RHS is evaluated first; its moves count.
+                    self.process_rhs_moves(value, live);
+                    let target_name = match &target.kind {
+                        HirExprKind::Local { name } => Some(name.clone()),
+                        _ => None,
+                    };
+                    // A field/index target READS its receiver binding.
+                    if target_name.is_none() {
+                        self.process_rhs_moves(target, live);
+                    }
+                    match target_name {
+                        Some(name) if self.needs_drop.contains(&name) => {
+                            // Str bindings hold their value (the C-string
+                            // pointer) DIRECTLY, and their drop depends on
+                            // static-vs-heap provenance (the
+                            // heap_str_bindings rule): a late release here
+                            // could free a static rodata pointer. Str
+                            // reassignment stays outside the transform —
+                            // a documented limitation (concat reassignment
+                            // leaks its intermediates).
+                            if value.type_id == Some(doo_core::types::builtin::STR) {
+                                live.insert(name);
+                                Action::None
+                            } else {
+                            let old_live = live.contains(&name);
+                            if std::env::var("DOO_DEBUG_REASSIGN").is_ok() {
+                                eprintln!(
+                                    "[reassign] fn={} target={} old_live={} needs_drop=true",
+                                    self.current_function, name, old_live
+                                );
+                            }
+                            let rhs_moved_target =
+                                rhs_moves_local(value, &name, self.ownership_results, &self.current_function);
+                            let rhs_mentions = value_mentions_local(value, &name);
+                            if std::env::var("DOO_DEBUG_REASSIGN").is_ok() {
+                                eprintln!(
+                                    "[reassign]   moved_target={} mentions={}",
+                                    rhs_moved_target, rhs_mentions
+                                );
+                            }
+                            // Only the NON-mention reassignment is
+                            // transformed (`x = make()`, `x = []`): a
+                            // pre-statement `drop(x)` releases the old
+                            // storage before the store, and the RHS
+                            // cannot observe the release.
+                            //
+                            // The mention case (`x = f(x)`) CANNOT be
+                            // sequenced through Doo statements with the
+                            // current memory model: bindings of
+                            // struct-like values are pointers into value
+                            // slots, an assignment re-points the binding
+                            // at the RHS's temp slot, and that temp slot
+                            // is REUSED every loop iteration. A saved
+                            // pointer to the old value (or a pre-assign
+                            // drop) therefore aliases the slot the NEW
+                            // value lands in from iteration 2 onward —
+                            // and `drop(mut self)` zeroes the slot it is
+                            // handed (std's `self.data = 0; self.len = 0;
+                            // self.cap = 0`), destroying the new value.
+                            // Releasing the old storage there requires
+                            // in-place assignment (store the new value
+                            // INTO the binding's own slot) — a memory
+                            // model change tracked in the audit report.
+                            if old_live && !rhs_moved_target {
+                                if rhs_mentions {
+                                    // The RHS reads the old value. The
+                                    // release must happen after the RHS
+                                    // (it borrows the old storage) and
+                                    // before the binding's slot is
+                                    // reused — an IN-PLACE store:
+                                    //     let $reassign_N = <rhs>
+                                    //     drop(x)
+                                    //     x = $reassign_N   (in place)
+                                    // The MIR lowering of an assign
+                                    // whose RHS is a `$reassign_*`
+                                    // local emits AssignInPlace (the
+                                    // value bytes land in x's OWN
+                                    // slot; the binding never re-points
+                                    // at the reused RHS temp — the
+                                    // aliasing defect that broke the
+                                    // statement-level attempts).
+                                    self.reassign_temp_counter += 1;
+                                    Action::EvalTempDropStore {
+                                        name,
+                                        ty: value.type_id.or(target.type_id),
+                                        temp: format!("$reassign_{}", self.reassign_temp_counter),
+                                    }
+                                } else {
+                                    Action::DropOld { name }
+                                }
+                            } else {
+                                // The store (re-)initializes the binding.
+                                live.insert(name);
+                                Action::None
+                            }
+                            }
+                        }
+                        Some(name) => {
+                            // Params and non-owned targets: never a
+                            // whole-value replacement we own.
+                            live.insert(name);
+                            Action::None
+                        }
+                        None => Action::None,
+                    }
+                }
+                HirStmtKind::If { condition, .. } => {
+                    self.process_rhs_moves(condition, live);
+                    Action::RecurseIf
+                }
+                HirStmtKind::While { condition, .. } => {
+                    self.process_rhs_moves(condition, live);
+                    Action::RecurseWhile
+                }
+            };
+
+            // Rewrite phase.
+            match action {
+                Action::None => {
+                    i += 1;
+                }
+                Action::RecurseIf => {
+                    // Recurse into the branches, then merge: a
+                    // binding is definitely-live after the `if` only
+                    // if BOTH outcomes leave it live (a move in one
+                    // branch ends that path's value — releasing here
+                    // would double free there).
+                    let mut then_live = live.clone();
+                    let mut else_live = live.clone();
+                    if let HirStmtKind::If {
+                        then_block, else_block, ..
+                    } = &mut stmts[i].kind
+                    {
+                        self.reassign_walk(then_block, &mut then_live);
+                        if let Some(else_stmts) = else_block {
+                            self.reassign_walk(else_stmts, &mut else_live);
+                        }
+                    }
+                    live.retain(|n| then_live.contains(n) && else_live.contains(n));
+                    i += 1;
+                }
+                Action::RecurseWhile => {
+                    // Zero iterations leave the bindings as they
+                    // were: definitely-live = live after the body AND
+                    // live before it.
+                    let mut body_live = live.clone();
+                    if let HirStmtKind::While {
+                        body, increment, ..
+                    } = &mut stmts[i].kind
+                    {
+                        self.reassign_walk(body, &mut body_live);
+                        self.reassign_walk(increment, &mut body_live);
+                    }
+                    live.retain(|n| body_live.contains(n));
+                    i += 1;
+                }
+                Action::RecurseBlock => {
+                    if let HirStmtKind::Expr(inner) = &mut stmts[i].kind {
+                        self.walk_nested_expr_stmts(inner, live);
+                    }
+                    i += 1;
+                }
+                Action::DropOld { name } => {
+                    if std::env::var("DOO_DEBUG_REASSIGN").is_ok() {
+                        eprintln!("[reassign] REWRITE drop-old for {}", name);
+                    }
+                    let drop_stmt = self.drop_stmt_for(&name);
+                    stmts.insert(i, drop_stmt);
+                    i += 2; // past the inserted drop and the assign
+                    live.insert(name);
+                }
+                Action::EvalTempDropStore { name, ty, temp } => {
+                    if std::env::var("DOO_DEBUG_REASSIGN").is_ok() {
+                        eprintln!("[reassign] eval-drop-store {} ty={:?}", name, ty);
+                    }
+                    let old = stmts.remove(i);
+                    let (target_span, value_span) = if let HirStmtKind::Assign { target, value } =
+                        &old.kind
+                    {
+                        (target.span, value.span)
+                    } else {
+                        (old.span, old.span)
+                    };
+                    let value = if let HirStmtKind::Assign { value, .. } = old.kind {
+                        value
+                    } else {
+                        unreachable!("action built from an Assign")
+                    };
+                    // let $reassign_N = <rhs>
+                    let temp_stmt = HirStmt::new(
+                        HirStmtKind::Let {
+                            name: temp.clone(),
+                            type_id: ty,
+                            value,
+                            mutable: false,
+                            ownership: Ownership::Owned,
+                        },
+                        value_span,
+                    );
+                    // drop(x) — the old storage, released after the
+                    // RHS captured its result.
+                    let drop_stmt = self.drop_stmt_for(&name);
+                    // x = $reassign_N (in place — see the MIR builder)
+                    let assign_stmt = HirStmt::new(
+                        HirStmtKind::Assign {
+                            target: HirExpr::new(
+                                HirExprKind::Local { name: name.clone() },
+                                target_span,
+                            ),
+                            value: HirExpr::new(
+                                HirExprKind::Local { name: temp },
+                                target_span,
+                            ),
+                        },
+                        old.span,
+                    );
+                    stmts.insert(i, temp_stmt);
+                    stmts.insert(i + 1, drop_stmt);
+                    stmts.insert(i + 2, assign_stmt);
+                    i += 3;
+                    live.insert(name);
+                }
+
+            }
+        }
+    }
+
+    /// Walk a nested-statement expression (a block/if/match expression
+    /// inside an `Expr` statement, or one inside another such
+    /// expression). Sequential for blocks; branch-merged for if/match.
+    fn walk_nested_expr_stmts(&mut self, expr: &mut HirExpr, live: &mut FxHashSet<String>) {
+        if !expr_has_nested_stmts(expr) {
+            self.process_rhs_moves(expr, live);
+            return;
+        }
+        match &mut expr.kind {
+            HirExprKind::Block { stmts, expr: tail } => {
+                let before = live.clone();
+                self.reassign_walk(stmts, live);
+                if let Some(t) = tail {
+                    self.walk_nested_expr_stmts(t, live);
+                }
+                // Bindings declared inside the block do not outlive it.
+                let mut inner: FxHashSet<String> = FxHashSet::default();
+                collect_stmt_let_names(stmts, &mut inner);
+                live.retain(|n| before.contains(n) || !inner.contains(n));
+            }
+            HirExprKind::ScopeBlock { stmts } => {
+                let before = live.clone();
+                self.reassign_walk(stmts, live);
+                let mut inner: FxHashSet<String> = FxHashSet::default();
+                collect_stmt_let_names(stmts, &mut inner);
+                live.retain(|n| before.contains(n) || !inner.contains(n));
+            }
+            HirExprKind::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.process_rhs_moves(condition, live);
+                let mut then_live = live.clone();
+                self.walk_nested_expr_stmts(then_expr, &mut then_live);
+                let mut else_live = live.clone();
+                if let Some(e) = else_expr {
+                    self.walk_nested_expr_stmts(e, &mut else_live);
+                }
+                live.retain(|n| then_live.contains(n) && else_live.contains(n));
+            }
+            HirExprKind::Match { values, arms } => {
+                for v in values.iter() {
+                    self.process_rhs_moves(v, live);
+                }
+                // A binding is definitely-live only if every arm
+                // leaves it live (conservative join; a moved-out arm
+                // must not cause a release on the others).
+                for arm in arms.iter_mut() {
+                    let mut arm_live = live.clone();
+                    self.walk_nested_expr_stmts(&mut arm.body, &mut arm_live);
+                    live.retain(|n| arm_live.contains(n));
+                }
+            }
+            _ => {
+                // A composite expression that merely CONTAINS a
+                // nested-statement child: recurse into every child.
+                for_each_child_expr_mut(expr, &mut |child| {
+                    self.walk_nested_expr_stmts(child, live);
+                });
+            }
+        }
+    }
+
+    /// Record the moves an expression makes out of `live` bindings.
+    fn process_rhs_moves(&self, expr: &HirExpr, live: &mut FxHashSet<String>) {
+        let mut moved: FxHashSet<String> = FxHashSet::default();
+        collect_expr_moves(expr, self.ownership_results, &self.current_function, &mut moved);
+        for name in moved {
+            live.remove(&name);
         }
     }
 
@@ -1545,11 +1960,11 @@ impl<'a> DropInserter<'a> {
                                         HirExprKind::MethodCall {
                                             receiver: Box::new(HirExpr::new(
                                                 HirExprKind::Local {
-                                                    name: "Mem".to_string(),
+                                                    name: "mem".to_string(),
                                                 },
                                                 Span::dummy(),
                                             )),
-                                            method: "Free".to_string(),
+                                            method: "free".to_string(),
                                             args: vec![HirExpr::new(
                                                 HirExprKind::Local {
                                                     name: name.clone(),
@@ -1675,6 +2090,603 @@ impl<'a> DropInserter<'a> {
             }
             _ => {}
         }
+    }
+}
+
+// ===================================================================
+// Free helpers for the reassignment-drop pass.
+// ===================================================================
+
+/// Collect the LOCAL BINDING NAMES an expression moves out of, per
+/// the THIR ownership decisions recorded for `function`. A binding
+/// that is merely borrowed (or copied) stays live; only a `Move`
+/// decision ends its lifetime.
+fn collect_expr_moves(
+    expr: &HirExpr,
+    results: Option<&OwnershipResults>,
+    function: &str,
+    moved: &mut FxHashSet<String>,
+) {
+    let Some(results) = results else { return };
+    match &expr.kind {
+        HirExprKind::Local { name } => {
+            if let Some(Decision::Move) = results.get_decision(function, name, expr.span) {
+                moved.insert(name.clone());
+            }
+        }
+        HirExprKind::Const(_) | HirExprKind::Global { .. } => {}
+        HirExprKind::BinOp { lhs, rhs, .. } => {
+            collect_expr_moves(lhs, Some(results), function, moved);
+            collect_expr_moves(rhs, Some(results), function, moved);
+        }
+        HirExprKind::UnaryOp { operand, .. } => {
+            collect_expr_moves(operand, Some(results), function, moved);
+        }
+        HirExprKind::Call { func, args } => {
+            collect_expr_moves(func, Some(results), function, moved);
+            for a in args {
+                collect_expr_moves(a, Some(results), function, moved);
+            }
+        }
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            collect_expr_moves(receiver, Some(results), function, moved);
+            for a in args {
+                collect_expr_moves(a, Some(results), function, moved);
+            }
+        }
+        HirExprKind::Field { object, .. } | HirExprKind::Index { object, .. } => {
+            collect_expr_moves(object, Some(results), function, moved);
+        }
+        HirExprKind::Array(items) | HirExprKind::Tuple(items) => {
+            for i in items {
+                collect_expr_moves(i, Some(results), function, moved);
+            }
+        }
+        HirExprKind::Map(pairs) => {
+            for (k, v) in pairs {
+                collect_expr_moves(k, Some(results), function, moved);
+                collect_expr_moves(v, Some(results), function, moved);
+            }
+        }
+        HirExprKind::Struct { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_moves(v, Some(results), function, moved);
+            }
+        }
+        HirExprKind::EnumVariant { payload, .. } => {
+            for p in payload {
+                collect_expr_moves(p, Some(results), function, moved);
+            }
+        }
+        HirExprKind::Spread(inner)
+        | HirExprKind::Try(inner)
+        | HirExprKind::Ok(inner)
+        | HirExprKind::Err(inner)
+        | HirExprKind::Move(inner)
+        | HirExprKind::Clone(inner)
+        | HirExprKind::Cast { value: inner, .. }
+        | HirExprKind::Await(inner) => {
+            collect_expr_moves(inner, Some(results), function, moved);
+        }
+        HirExprKind::Borrow { expr: inner, .. } => {
+            collect_expr_moves(inner, Some(results), function, moved);
+        }
+        HirExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_moves(condition, Some(results), function, moved);
+            collect_expr_moves(then_expr, Some(results), function, moved);
+            if let Some(e) = else_expr {
+                collect_expr_moves(e, Some(results), function, moved);
+            }
+        }
+        HirExprKind::Block { stmts, expr } => {
+            for stmt in stmts {
+                collect_stmt_moves(stmt, results, function, moved);
+            }
+            if let Some(e) = expr {
+                collect_expr_moves(e, Some(results), function, moved);
+            }
+        }
+        HirExprKind::Match { values, arms } => {
+            for v in values {
+                collect_expr_moves(v, Some(results), function, moved);
+            }
+            for arm in arms {
+                collect_expr_moves(&arm.body, Some(results), function, moved);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            collect_expr_moves(start, Some(results), function, moved);
+            collect_expr_moves(end, Some(results), function, moved);
+        }
+        HirExprKind::UnwrapOrPanic { expr, message } => {
+            collect_expr_moves(expr, Some(results), function, moved);
+            collect_expr_moves(message, Some(results), function, moved);
+        }
+        HirExprKind::Closure { body, .. } => {
+            collect_expr_moves(body, Some(results), function, moved);
+        }
+        HirExprKind::Spawn { body } => {
+            collect_expr_moves(body, Some(results), function, moved);
+        }
+        HirExprKind::ScopeBlock { stmts } => {
+            for stmt in stmts {
+                collect_stmt_moves(stmt, results, function, moved);
+            }
+        }
+    }
+}
+
+/// Does the RHS read (mention) the binding `name` anywhere? Used to
+/// pick the safe reassignment transform: a RHS that reads the old
+/// value must be evaluated BEFORE the old value is dropped.
+fn value_mentions_local(expr: &HirExpr, name: &str) -> bool {
+    match &expr.kind {
+        HirExprKind::Local { name: n } => n == name,
+        HirExprKind::Const(_) | HirExprKind::Global { .. } => false,
+        HirExprKind::BinOp { lhs, rhs, .. } => {
+            value_mentions_local(lhs, name) || value_mentions_local(rhs, name)
+        }
+        HirExprKind::UnaryOp { operand, .. } => value_mentions_local(operand, name),
+        HirExprKind::Call { func, args } => {
+            value_mentions_local(func, name)
+                || args.iter().any(|a| value_mentions_local(a, name))
+        }
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            value_mentions_local(receiver, name)
+                || args.iter().any(|a| value_mentions_local(a, name))
+        }
+        HirExprKind::Field { object, .. } | HirExprKind::Index { object, .. } => {
+            value_mentions_local(object, name)
+        }
+        HirExprKind::Array(items) | HirExprKind::Tuple(items) => {
+            items.iter().any(|i| value_mentions_local(i, name))
+        }
+        HirExprKind::Map(pairs) => pairs
+            .iter()
+            .any(|(k, v)| value_mentions_local(k, name) || value_mentions_local(v, name)),
+        HirExprKind::Struct { fields, .. } => {
+            fields.iter().any(|(_, v)| value_mentions_local(v, name))
+        }
+        HirExprKind::EnumVariant { payload, .. } => {
+            payload.iter().any(|p| value_mentions_local(p, name))
+        }
+        HirExprKind::Spread(inner)
+        | HirExprKind::Try(inner)
+        | HirExprKind::Ok(inner)
+        | HirExprKind::Err(inner)
+        | HirExprKind::Move(inner)
+        | HirExprKind::Clone(inner)
+        | HirExprKind::Cast { value: inner, .. }
+        | HirExprKind::Await(inner) => value_mentions_local(inner, name),
+        HirExprKind::Borrow { expr: inner, .. } => value_mentions_local(inner, name),
+        HirExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            value_mentions_local(condition, name)
+                || value_mentions_local(then_expr, name)
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| value_mentions_local(e, name))
+        }
+        HirExprKind::Block { stmts, expr } => {
+            stmts.iter().any(|s| stmt_mentions_local(s, name))
+                || expr.as_deref().is_some_and(|e| value_mentions_local(e, name))
+        }
+        HirExprKind::Match { values, arms } => {
+            values.iter().any(|v| value_mentions_local(v, name))
+                || arms.iter().any(|a| {
+                    value_mentions_local(&a.body, name)
+                        || a.guard.as_ref().is_some_and(|g| value_mentions_local(g, name))
+                        || match_pattern_mentions(&a.pattern, name)
+                })
+        }
+        HirExprKind::Range { start, end, .. } => {
+            value_mentions_local(start, name) || value_mentions_local(end, name)
+        }
+        HirExprKind::UnwrapOrPanic { expr, message } => {
+            value_mentions_local(expr, name) || value_mentions_local(message, name)
+        }
+        HirExprKind::Closure { body, .. } => value_mentions_local(body, name),
+        HirExprKind::Spawn { body } => value_mentions_local(body, name),
+        HirExprKind::ScopeBlock { stmts } => {
+            stmts.iter().any(|s| stmt_mentions_local(s, name))
+        }
+    }
+}
+
+/// Does this expression (recursively, outside closures) contain a
+/// nested statement list — a Block/ScopeBlock/If/Match expression?
+fn expr_has_nested_stmts(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::Block { .. }
+        | HirExprKind::ScopeBlock { .. }
+        | HirExprKind::If { .. }
+        | HirExprKind::Match { .. } => true,
+        // Deferred execution: the closure body's statements run at
+        // call time, not here.
+        HirExprKind::Closure { .. } | HirExprKind::Spawn { .. } => false,
+        HirExprKind::Const(_) | HirExprKind::Local { .. } | HirExprKind::Global { .. } => false,
+        _ => {
+            let mut found = false;
+            for_each_child_expr(expr, &mut |child| {
+                if !found {
+                    found = expr_has_nested_stmts(child);
+                }
+            });
+            found
+        }
+    }
+}
+
+/// Collect the `let`/`let mut` names a statement list declares,
+/// including nested blocks (used to end block-local liveness).
+fn collect_stmt_let_names(stmts: &[HirStmt], names: &mut FxHashSet<String>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            HirStmtKind::Let { name, .. } => {
+                names.insert(name.clone());
+            }
+            HirStmtKind::TupleLet { names: tuple_names, .. } => {
+                for n in tuple_names {
+                    names.insert(n.clone());
+                }
+            }
+            HirStmtKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_stmt_let_names(then_block, names);
+                if let Some(es) = else_block {
+                    collect_stmt_let_names(es, names);
+                }
+            }
+            HirStmtKind::While { body, .. } => {
+                collect_stmt_let_names(body, names);
+            }
+            HirStmtKind::Expr(e) => collect_expr_let_names(e, names),
+            HirStmtKind::Return(values) => {
+                for v in values {
+                    collect_expr_let_names(v, names);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_expr_let_names(expr: &HirExpr, names: &mut FxHashSet<String>) {
+    match &expr.kind {
+        HirExprKind::Block { stmts, expr: tail } => {
+            collect_stmt_let_names(stmts, names);
+            if let Some(t) = tail {
+                collect_expr_let_names(t, names);
+            }
+        }
+        HirExprKind::ScopeBlock { stmts } => collect_stmt_let_names(stmts, names),
+        _ => {
+            for_each_child_expr(expr, &mut |child| collect_expr_let_names(child, names));
+        }
+    }
+}
+
+/// Visit every direct child expression of `expr` (immutably).
+fn for_each_child_expr(expr: &HirExpr, f: &mut dyn FnMut(&HirExpr)) {
+    match &expr.kind {
+        HirExprKind::Const(_)
+        | HirExprKind::Local { .. }
+        | HirExprKind::Global { .. } => {}
+        HirExprKind::BinOp { lhs, rhs, .. } => {
+            f(lhs);
+            f(rhs);
+        }
+        HirExprKind::UnaryOp { operand, .. } => f(operand),
+        HirExprKind::Call { func, args } => {
+            f(func);
+            for a in args {
+                f(a);
+            }
+        }
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            f(receiver);
+            for a in args {
+                f(a);
+            }
+        }
+        HirExprKind::Field { object, .. } | HirExprKind::Index { object, .. } => f(object),
+        HirExprKind::Array(items) | HirExprKind::Tuple(items) => {
+            for i in items {
+                f(i);
+            }
+        }
+        HirExprKind::Map(pairs) => {
+            for (k, v) in pairs {
+                f(k);
+                f(v);
+            }
+        }
+        HirExprKind::Struct { fields, .. } => {
+            for (_, v) in fields {
+                f(v);
+            }
+        }
+        HirExprKind::EnumVariant { payload, .. } => {
+            for p in payload {
+                f(p);
+            }
+        }
+        HirExprKind::Spread(inner) | HirExprKind::Try(inner) | HirExprKind::Ok(inner) => f(inner),
+        HirExprKind::Err(inner) => f(inner),
+        HirExprKind::Move(inner) | HirExprKind::Clone(inner) => f(inner),
+        HirExprKind::Borrow { expr: inner, .. } => f(inner),
+        HirExprKind::Cast { value: inner, .. } => f(inner),
+        HirExprKind::Await(inner) => f(inner),
+        HirExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            f(condition);
+            f(then_expr);
+            if let Some(e) = else_expr {
+                f(e);
+            }
+        }
+        HirExprKind::Block { stmts, expr: tail } => {
+            for s in stmts {
+                if let HirStmtKind::Expr(e) = &s.kind {
+                    f(e);
+                }
+            }
+            if let Some(t) = tail {
+                f(t);
+            }
+        }
+        HirExprKind::Match { values, arms } => {
+            for v in values {
+                f(v);
+            }
+            for arm in arms {
+                f(&arm.body);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            f(start);
+            f(end);
+        }
+        HirExprKind::UnwrapOrPanic { expr, message } => {
+            f(expr);
+            f(message);
+        }
+        HirExprKind::Closure { body, .. } => f(body),
+        HirExprKind::Spawn { body } => f(body),
+        HirExprKind::ScopeBlock { .. } => {} // handled by callers
+    }
+}
+
+/// Visit every direct child expression of `expr` (mutably).
+fn for_each_child_expr_mut(expr: &mut HirExpr, f: &mut dyn FnMut(&mut HirExpr)) {
+    match &mut expr.kind {
+        HirExprKind::Const(_)
+        | HirExprKind::Local { .. }
+        | HirExprKind::Global { .. } => {}
+        HirExprKind::BinOp { lhs, rhs, .. } => {
+            f(lhs);
+            f(rhs);
+        }
+        HirExprKind::UnaryOp { operand, .. } => f(operand),
+        HirExprKind::Call { func, args } => {
+            f(func);
+            for a in args.iter_mut() {
+                f(a);
+            }
+        }
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            f(receiver);
+            for a in args.iter_mut() {
+                f(a);
+            }
+        }
+        HirExprKind::Field { object, .. } | HirExprKind::Index { object, .. } => f(object),
+        HirExprKind::Array(items) | HirExprKind::Tuple(items) => {
+            for i in items.iter_mut() {
+                f(i);
+            }
+        }
+        HirExprKind::Map(pairs) => {
+            for (k, v) in pairs.iter_mut() {
+                f(k);
+                f(v);
+            }
+        }
+        HirExprKind::Struct { fields, .. } => {
+            for (_, v) in fields.iter_mut() {
+                f(v);
+            }
+        }
+        HirExprKind::EnumVariant { payload, .. } => {
+            for p in payload.iter_mut() {
+                f(p);
+            }
+        }
+        HirExprKind::Spread(inner) | HirExprKind::Try(inner) | HirExprKind::Ok(inner) => f(inner),
+        HirExprKind::Err(inner) => f(inner),
+        HirExprKind::Move(inner) | HirExprKind::Clone(inner) => f(inner),
+        HirExprKind::Borrow { expr: inner, .. } => f(inner),
+        HirExprKind::Cast { value: inner, .. } => f(inner),
+        HirExprKind::Await(inner) => f(inner),
+        HirExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            f(condition);
+            f(then_expr);
+            if let Some(e) = else_expr {
+                f(e);
+            }
+        }
+        HirExprKind::Block { stmts, expr: tail } => {
+            for s in stmts.iter_mut() {
+                match &mut s.kind {
+                    HirStmtKind::Expr(e) => f(e),
+                    HirStmtKind::Return(values) => {
+                        for v in values.iter_mut() {
+                            f(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(t) = tail {
+                f(t);
+            }
+        }
+        HirExprKind::Match { values, arms } => {
+            for v in values.iter_mut() {
+                f(v);
+            }
+            for arm in arms.iter_mut() {
+                f(&mut arm.body);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            f(start);
+            f(end);
+        }
+        HirExprKind::UnwrapOrPanic { expr, message } => {
+            f(expr);
+            f(message);
+        }
+        HirExprKind::Closure { body, .. } => f(body),
+        HirExprKind::Spawn { body } => f(body),
+        HirExprKind::ScopeBlock { .. } => {}
+    }
+}
+
+/// Did the RHS expression move `name` out (per THIR decisions)?
+fn rhs_moves_local(
+    value: &HirExpr,
+    name: &str,
+    results: Option<&OwnershipResults>,
+    function: &str,
+) -> bool {
+    let mut moved: FxHashSet<String> = FxHashSet::default();
+    collect_expr_moves(value, results, function, &mut moved);
+    moved.contains(name)
+}
+
+/// Statement-level move collection for nested blocks inside expressions.
+fn collect_stmt_moves(
+    stmt: &HirStmt,
+    results: &OwnershipResults,
+    function: &str,
+    moved: &mut FxHashSet<String>,
+) {
+    match &stmt.kind {
+        HirStmtKind::Let { value, .. }
+        | HirStmtKind::TupleLet { value, .. }
+        | HirStmtKind::ManualErrorExtract { expr: value, .. }
+        | HirStmtKind::Expr(value) => {
+            collect_expr_moves(value, Some(results), function, moved);
+        }
+        HirStmtKind::Return(values) => {
+            for v in values {
+                collect_expr_moves(v, Some(results), function, moved);
+            }
+        }
+        HirStmtKind::Assign { target, value } => {
+            collect_expr_moves(target, Some(results), function, moved);
+            collect_expr_moves(value, Some(results), function, moved);
+        }
+        HirStmtKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            collect_expr_moves(condition, Some(results), function, moved);
+            for s in then_block {
+                collect_stmt_moves(s, results, function, moved);
+            }
+            if let Some(else_stmts) = else_block {
+                for s in else_stmts {
+                    collect_stmt_moves(s, results, function, moved);
+                }
+            }
+        }
+        HirStmtKind::While {
+            condition,
+            body,
+            increment,
+        } => {
+            collect_expr_moves(condition, Some(results), function, moved);
+            for s in body {
+                collect_stmt_moves(s, results, function, moved);
+            }
+            for s in increment {
+                collect_stmt_moves(s, results, function, moved);
+            }
+        }
+        HirStmtKind::Break | HirStmtKind::Continue | HirStmtKind::Drop { .. } => {}
+    }
+}
+
+/// Does any statement in this block read (mention) the binding `name`?
+fn stmt_mentions_local(stmt: &HirStmt, name: &str) -> bool {
+    match &stmt.kind {
+        HirStmtKind::Let { value, .. }
+        | HirStmtKind::TupleLet { value, .. }
+        | HirStmtKind::ManualErrorExtract { expr: value, .. }
+        | HirStmtKind::Expr(value) => value_mentions_local(value, name),
+        HirStmtKind::Return(values) => values.iter().any(|v| value_mentions_local(v, name)),
+        HirStmtKind::Assign { target, value } => {
+            value_mentions_local(target, name) || value_mentions_local(value, name)
+        }
+        HirStmtKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            value_mentions_local(condition, name)
+                || then_block.iter().any(|s| stmt_mentions_local(s, name))
+                || else_block
+                    .as_deref()
+                    .is_some_and(|es| es.iter().any(|s| stmt_mentions_local(s, name)))
+        }
+        HirStmtKind::While {
+            condition,
+            body,
+            increment,
+        } => {
+            value_mentions_local(condition, name)
+                || body.iter().any(|s| stmt_mentions_local(s, name))
+                || increment.iter().any(|s| stmt_mentions_local(s, name))
+        }
+        HirStmtKind::Break | HirStmtKind::Continue | HirStmtKind::Drop { .. } => false,
+    }
+}
+
+/// Does a match pattern read (mention) the binding `name`? Only
+/// literal/condition sub-patterns can.
+fn match_pattern_mentions(pattern: &HirMatchPattern, name: &str) -> bool {
+    match pattern {
+        HirMatchPattern::Literal(e) | HirMatchPattern::Condition(e) => {
+            value_mentions_local(e, name)
+        }
+        HirMatchPattern::Wildcard => false,
+        HirMatchPattern::EnumVariant { .. } | HirMatchPattern::EnumVariantPayload { .. } => false,
+        HirMatchPattern::Tuple(pats) => pats.iter().any(|p| match_pattern_mentions(p, name)),
+        HirMatchPattern::Struct { fields, .. } => {
+            fields.iter().any(|(_, p)| match_pattern_mentions(p, name))
+        }
+        HirMatchPattern::Array(pats) => pats.iter().any(|p| match_pattern_mentions(p, name)),
+        HirMatchPattern::Rest(_) => false,
     }
 }
 
@@ -1968,13 +2980,14 @@ impl<'a> ThirDropInserter<'a> {
         drops: Vec<(usize, String, doo_core::types::TypeId)>,
     ) {
         for (idx, name, ty) in drops {
-            if idx <= stmts.len() {
-                let drop_stmt = ThirStmt {
-                    kind: ThirStmtKind::Drop { name, ty },
-                    span: Span::dummy(),
-                };
-                stmts.insert(idx, drop_stmt);
-            }
+            // Same clamp as the HIR path: a last use nested in the final
+            // top-level statement releases after it, never "never".
+            let idx = idx.min(stmts.len());
+            let drop_stmt = ThirStmt {
+                kind: ThirStmtKind::Drop { name, ty },
+                span: Span::dummy(),
+            };
+            stmts.insert(idx, drop_stmt);
         }
     }
 

@@ -24,6 +24,7 @@ impl<'ctx> InstructionHandler<'ctx> for MemoryHandler {
                 | MirInstrKind::Copy { .. }
                 | MirInstrKind::Clone { .. }
                 | MirInstrKind::Assign { .. }
+                | MirInstrKind::AssignInPlace { .. }
                 | MirInstrKind::Drop { .. }
                 | MirInstrKind::Borrow { .. }
         )
@@ -292,6 +293,50 @@ impl<'ctx> InstructionHandler<'ctx> for MemoryHandler {
                 ctx.set_local(dest_str, val);
                 Some(val)
             }
+            MirInstrKind::AssignInPlace { dest, src, ty } => {
+                // Whole-value reassignment, IN PLACE. Both bindings are
+                // struct-like: their allocas each hold a POINTER to the
+                // binding's value slot. Load both slot pointers, then
+                // copy the value bytes from the source slot into the
+                // destination slot. The destination binding keeps its
+                // own slot (it never re-points at the source temp),
+                // which is what makes loop-carried reassignment sound.
+                let dest_str = resolve(*dest);
+                let src_str = resolve(*src);
+                let val_ty = ctx.get_llvm_memory_type(*ty);
+                let slot_of = |ctx: &CodegenContext<'ctx>, name: &str| {
+                    ctx.load_from_local(name).and_then(|v| {
+                        if v.is_pointer_value() {
+                            Some(v.into_pointer_value())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let dest_slot = slot_of(ctx, &dest_str);
+                let src_slot = slot_of(ctx, &src_str);
+                if let (Some(dest_slot), Some(src_slot)) = (dest_slot, src_slot) {
+                    let val = ctx
+                        .builder
+                        .build_load(val_ty, src_slot, "reassign_src")
+                        .ok()?;
+                    ctx.builder
+                        .build_store(dest_slot, val)
+                        .ok()?;
+                    // Keep the destination's slot pointer stable in
+                    // its alloca (it already is) and cache the value.
+                    return Some(val);
+                }
+                // Fallback: source or destination slot not materialized
+                // (should not happen — the transform guarantees both
+                // are Let-created locals). Fall through to nothing
+                // rather than silently corrupting the binding.
+                doo_core::doo_fatal!(
+                    "AssignInPlace: no value slots for `{} = {}`",
+                    dest_str, src_str
+                );
+            }
+
             MirInstrKind::Drop { value } => {
                 // Actual cleanup based on type
                 emit_drop(ctx, &resolve(*value));
@@ -1076,7 +1121,7 @@ pub(crate) fn clone_array<'ctx>(
 /// `_method_Map_clone__<K>_<V>` implements the deep copy (hash table
 /// rebuild + per-entry value clone). The compiler only dispatches.
 /// Drop a Set value COMPLETELY: the std Set drop specialization runs
-/// the contents teardown (Set.doo's drop → self.m.drop() releases the
+/// the contents teardown (set.doo's drop → self.m.drop() releases the
 /// inner map's key/value drops and buffers), then the set's own heap
 /// box for that map — the `m` field box every Set struct create
 /// allocates — is released. One owner, exactly once.
@@ -1162,7 +1207,7 @@ pub(crate) fn drop_std_set_at<'ctx>(
 
     // Contents: the std Set drop spec when stamped (always, for any
     // Set__T the program instantiated); else the inner Map drop spec
-    // on the m box directly (the same teardown Set.doo would run).
+    // on the m box directly (the same teardown set.doo would run).
     if let Some(f) = ctx.module.get_function(&set_fn_name) {
         let _ = ctx.builder.build_call(f, &[set_ptr.into()], "drop_std_set");
     } else if let Some(m_box) = load_m(ctx) {

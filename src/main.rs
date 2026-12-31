@@ -45,6 +45,14 @@ fn main() {
                 check_only: false,
                 show_warnings,
                 timings,
+                opt_level: match cli.opt_level.as_str() {
+                    "0" => doo_driver::OptLevel::O0,
+                    "1" => doo_driver::OptLevel::O1,
+                    "2" => doo_driver::OptLevel::O2,
+                    "s" => doo_driver::OptLevel::Os,
+                    "z" => doo_driver::OptLevel::Oz,
+                    _ => doo_driver::OptLevel::O3,
+                },
             };
             match compile_project(opts) {
                 Ok(result) => {
@@ -80,7 +88,13 @@ fn main() {
                 discover_main_doo_candidates,
             )
         }
-        Commands::Check { path } => check_command(PathBuf::from(path)),
+        Commands::Check { path, naming } => {
+            if naming {
+                std::env::set_var("DOO_NAMING_CHECK", "1");
+            }
+            check_command(PathBuf::from(path))
+        }
+        Commands::Migrate(args) => doo_driver::migrate::run(args),
         Commands::Explain { error } => {
             explain_error(&error);
             0

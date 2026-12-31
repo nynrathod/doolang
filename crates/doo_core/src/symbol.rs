@@ -66,7 +66,7 @@ pub mod keywords {
 
     pub const KEYWORD_STRS: &[&str] = &[
         "fn", "let", "const", "static", "mut", "if", "else", "return", "for", "while", "in",
-        "match", "break", "continue", "struct", "enum", "use", "import", "as", "true", "false",
+        "match", "break", "continue", "struct", "enum", "use", "import", "pub", "as", "true", "false",
         "null", "async", "await", "go", "try", "catch", "throw", "scope", "route", "ws",
     ];
 

@@ -1,6 +1,7 @@
 use super::{ParseResult, Parser};
 use crate::ast::*;
 use crate::lexer::TokenKind;
+use doo_core::annotations::AnnotationTarget;
 use doo_core::{CompilerError, ErrorCode};
 use std::collections::HashSet;
 
@@ -10,52 +11,74 @@ impl Parser {
         // Skip decorators and collect them
         let decorators = self.parse_decorators()?;
 
+        // `pub` on everything except functions (parse_function consumes
+        // it itself so that `pub fn` also works inside `impl` blocks).
+        let mut is_public = false;
+        let mut pub_span = self.current_span();
+        if self.check(TokenKind::Pub) {
+            pub_span = self.current_span();
+            if !matches!(self.peek_next().kind, TokenKind::Fn | TokenKind::Async) {
+                self.advance();
+                is_public = true;
+            }
+        }
+
         match self.current().kind {
             TokenKind::Const => {
-                drop(decorators);
-                Ok(Item::Const(self.parse_const()?))
+                self.reject_decorators(&decorators, AnnotationTarget::Const)?;
+                Ok(Item::Const(self.parse_const(is_public)?))
             }
             TokenKind::Static => {
-                drop(decorators);
-                Ok(Item::Static(self.parse_static()?))
+                self.reject_decorators(&decorators, AnnotationTarget::Static)?;
+                Ok(Item::Static(self.parse_static(is_public)?))
             }
-            TokenKind::Fn => {
-                let func = self.parse_function(decorators)?;
-                Ok(Item::Function(func))
-            }
-            TokenKind::Async => {
-                // async fn — consume `async`, then parse the function
+            TokenKind::Fn | TokenKind::Async | TokenKind::Pub => {
                 let func = self.parse_function(decorators)?;
                 Ok(Item::Function(func))
             }
             TokenKind::Struct => {
-                let mut s = self.parse_struct()?;
+                self.check_decorators(&decorators, AnnotationTarget::Struct)?;
+                let mut s = self.parse_struct(is_public)?;
                 s.decorators = decorators;
                 Ok(Item::Struct(s))
             }
             TokenKind::Enum => {
-                // Decorators not supported on enums yet
-                drop(decorators);
-                Ok(Item::Enum(self.parse_enum()?))
+                self.reject_decorators(&decorators, AnnotationTarget::Enum)?;
+                Ok(Item::Enum(self.parse_enum(is_public)?))
             }
             TokenKind::Interface => {
-                // Decorators not supported on interfaces
-                drop(decorators);
-                Ok(Item::Interface(self.parse_interface()?))
+                self.reject_decorators(&decorators, AnnotationTarget::Interface)?;
+                Ok(Item::Interface(self.parse_interface(is_public)?))
             }
-            TokenKind::Import => {
-                // Decorators not supported on imports
-                drop(decorators);
+            TokenKind::Use | TokenKind::Import => {
+                self.reject_decorators(&decorators, AnnotationTarget::Import)?;
                 Ok(Item::Import(self.parse_import()?))
             }
             TokenKind::Impl => {
+                self.reject_decorators(&decorators, AnnotationTarget::Impl)?;
+                if is_public {
+                    return Err(CompilerError::new(
+                        ErrorCode::UnexpectedToken,
+                        "`pub` is not allowed on an impl block; mark its methods `pub` instead",
+                        pub_span,
+                    )
+                    .with_suggestion("usage: impl Name { pub fn method(self) { ... } }"));
+                }
                 let mut impl_block = self.parse_impl()?;
                 impl_block.decorators = decorators;
                 Ok(Item::Impl(impl_block))
             }
             _ => {
+                if is_public {
+                    return Err(CompilerError::new(
+                        ErrorCode::UnexpectedToken,
+                        "`pub` can only decorate fn, struct, enum, interface, const and static declarations",
+                        pub_span,
+                    )
+                    .with_suggestion("usage: pub fn name(...) / pub struct Name { ... }"));
+                }
                 // Treat as statement - decorators not supported
-                drop(decorators);
+                self.reject_decorators(&decorators, AnnotationTarget::Function)?;
                 let stmt = self.parse_statement()?;
                 Ok(Item::Statement(stmt))
             }
@@ -121,6 +144,41 @@ impl Parser {
         Ok(Decorator::with_args(name, args, start.merge(end)))
     }
 
+    /// Validate annotations against the central registry
+    /// (`doo_core::annotations`). Unknown names, misplaced annotations
+    /// and malformed argument lists are hard errors — nothing is
+    /// silently dropped.
+    pub(crate) fn check_decorators(
+        &self,
+        decorators: &[Decorator],
+        target: AnnotationTarget,
+    ) -> ParseResult<()> {
+        for d in decorators {
+            let arg_is_string: Vec<bool> = d
+                .args
+                .iter()
+                .map(|a| matches!(a.kind, ExprKind::StrLit(_)))
+                .collect();
+            if let Err(e) = doo_core::annotations::validate(&d.name, &arg_is_string, target) {
+                let mut err = CompilerError::new(ErrorCode::InvalidDecoratorSyntax, e.message(), d.span);
+                if !e.suggestion().is_empty() {
+                    err = err.with_suggestion(e.suggestion());
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Declarations that support no annotation at all.
+    pub(crate) fn reject_decorators(
+        &self,
+        decorators: &[Decorator],
+        target: AnnotationTarget,
+    ) -> ParseResult<()> {
+        self.check_decorators(decorators, target)
+    }
+
     // === Declarations ===
 
     /// Parse `const Name = expr` — compile-time constant declaration.
@@ -129,7 +187,7 @@ impl Parser {
     ///   const MaxItems = 10
     ///   const FreePlan = "free"
     ///   const Regions = { "us": "us-west1" }
-    pub(crate) fn parse_const(&mut self) -> ParseResult<ConstDecl> {
+    pub(crate) fn parse_const(&mut self, is_public: bool) -> ParseResult<ConstDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Const)?;
 
@@ -166,7 +224,7 @@ impl Parser {
         })?;
 
         let end = self.prev_span();
-        Ok(ConstDecl::new(name, value, start.merge(end)))
+        Ok(ConstDecl::with_visibility(name, value, start.merge(end), is_public))
     }
 
     /// Parse `static Name: Type` — runtime global variable declaration.
@@ -179,8 +237,8 @@ impl Parser {
     ///   - Declared at top-level only
     ///   - Type annotation is required
     ///   - Set exactly once in main(), immutable after
-    ///   - PascalCase = public, camelCase = private
-    pub(crate) fn parse_static(&mut self) -> ParseResult<StaticDecl> {
+    ///   - `pub` exposes it; otherwise it is private to its module
+    pub(crate) fn parse_static(&mut self, is_public: bool) -> ParseResult<StaticDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Static)?;
 
@@ -205,7 +263,7 @@ impl Parser {
         let type_expr = self.parse_type_expr()?;
 
         let end = self.prev_span();
-        Ok(StaticDecl::new(name, type_expr, start.merge(end)))
+        Ok(StaticDecl::with_visibility(name, type_expr, start.merge(end), is_public))
     }
 
     pub(crate) fn parse_function(
@@ -213,6 +271,14 @@ impl Parser {
         decorators: Vec<Decorator>,
     ) -> ParseResult<FunctionDecl> {
         let start = self.current_span();
+
+        // `pub fn` — the single source of visibility (no name-casing rules).
+        let is_public = if self.check(TokenKind::Pub) {
+            self.advance();
+            true
+        } else {
+            false
+        };
 
         // Handle `async fn` — consume `async` if present
         let is_async = if self.check(TokenKind::Async) {
@@ -295,30 +361,34 @@ impl Parser {
         // Body - either block or expression function
         self.fn_depth += 1;
         let (body, is_expr_fn) = if is_extern {
-            // @extern functions are declarations — no body needed.
+            // @extern (and @intrinsic) functions are DECLARATIONS: the
+            // implementation is the foreign function (or the compiler).
+            // A body here would be silently dead text — it is a hard
+            // error, never discarded.
             if self.check(TokenKind::FatArrow) {
-                self.advance();
-                let mut values = Vec::new();
-                values.push(self.parse_expression()?);
-                while self.check(TokenKind::Comma) {
-                    self.advance();
-                    values.push(self.parse_expression()?);
-                }
-                if self.check(TokenKind::Semi) {
-                    self.advance();
-                }
-                (Vec::new(), false)
+                return Err(CompilerError::new(
+                    ErrorCode::InvalidDecorator,
+                    format!(
+                        "function '{}' is `@extern`/`@intrinsic`: it is a declaration and cannot have a default body",
+                        name
+                    ),
+                    self.current_span(),
+                )
+                .with_suggestion(format!("declare it with `;`: `pub fn {}(…) -> …;`", name)));
             } else if self.check(TokenKind::LBrace) {
-                let _ = self.parse_block()?;
-                (Vec::new(), false)
+                return Err(CompilerError::new(
+                    ErrorCode::InvalidDecorator,
+                    format!(
+                        "function '{}' is `@extern`/`@intrinsic`: it is a declaration and cannot have a body",
+                        name
+                    ),
+                    self.current_span(),
+                )
+                .with_suggestion(format!("declare it with `;`: `pub fn {}(…) -> …;`", name)));
             } else {
-                // --- DEBUG LOGGING ---
-
                 if self.check(TokenKind::Semi) {
                     self.advance();
-                } else {
                 }
-                // ----------------------
                 (Vec::new(), false)
             }
         } else if self.check(TokenKind::FatArrow) {
@@ -347,11 +417,11 @@ impl Parser {
         self.fn_depth -= 1;
 
         let end = self.prev_span();
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
+        self.check_decorators(&decorators, if associated_type.is_some() {
+            AnnotationTarget::Method
+        } else {
+            AnnotationTarget::Function
+        })?;
 
         Ok(FunctionDecl {
             name,
@@ -517,7 +587,7 @@ impl Parser {
         Ok((params, muts))
     }
 
-    pub(crate) fn parse_struct(&mut self) -> ParseResult<StructDecl> {
+    pub(crate) fn parse_struct(&mut self, is_public: bool) -> ParseResult<StructDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Struct)?;
 
@@ -551,11 +621,12 @@ impl Parser {
         self.expect(TokenKind::RBrace)?;
         let end = self.prev_span();
 
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
+        // Field visibility (language spec §Visibility): a `pub struct`
+        // exposes its fields unless a field is marked `#name`; a private
+        // struct keeps every field private to its module.
+        for field in &mut fields {
+            field.is_public = is_public && field.is_public;
+        }
 
         Ok(StructDecl {
             name,
@@ -569,6 +640,15 @@ impl Parser {
 
     fn parse_field_decl(&mut self) -> ParseResult<FieldDecl> {
         let start = self.current_span();
+
+        // `#name: T` marks a field private (the only `#` form here: a
+        // struct body holds field declarations only, never a set literal).
+        let is_private = if self.check(TokenKind::Hash) {
+            self.advance();
+            true
+        } else {
+            false
+        };
 
         let name = self.expect_ident()?;
 
@@ -585,6 +665,7 @@ impl Parser {
 
         // Parse decorators AFTER type expression (e.g., `Email: Str @email`)
         let decorators = self.parse_decorators()?;
+        self.check_decorators(&decorators, AnnotationTarget::Field)?;
 
         // Default value
         let default = if self.check(TokenKind::Eq) {
@@ -595,16 +676,11 @@ impl Parser {
         };
 
         let end = self.prev_span();
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
 
         Ok(FieldDecl {
             name,
             type_expr,
-            is_public,
+            is_public: !is_private,
             is_optional,
             default,
             decorators,
@@ -740,7 +816,7 @@ impl Parser {
         })
     }
 
-    pub(crate) fn parse_enum(&mut self) -> ParseResult<EnumDecl> {
+    pub(crate) fn parse_enum(&mut self, is_public: bool) -> ParseResult<EnumDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Enum)?;
 
@@ -809,11 +885,6 @@ impl Parser {
         };
 
         let end = self.prev_span();
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
 
         Ok(EnumDecl {
             name,
@@ -848,8 +919,10 @@ impl Parser {
             None
         };
 
-        // Parse decorators on variants (e.g. @inherits(User))
+        // Parse decorators on variants — none is registered for variants
+        // yet, so the registry rejects every one of them.
         let decorators = self.parse_decorators()?;
+        self.check_decorators(&decorators, AnnotationTarget::Variant)?;
 
         let end = self.prev_span();
         Ok(VariantDecl {
@@ -860,11 +933,24 @@ impl Parser {
         })
     }
 
-    pub(crate) fn parse_interface(&mut self) -> ParseResult<InterfaceDecl> {
+    pub(crate) fn parse_interface(&mut self, is_public: bool) -> ParseResult<InterfaceDecl> {
         let start = self.current_span();
         self.expect(TokenKind::Interface)?;
 
         let name = self.expect_ident()?;
+
+        // Interfaces are not generic yet (`interface Box<T>`).
+        if self.check(TokenKind::Lt) {
+            return Err(CompilerError::new(
+                ErrorCode::InvalidDecorator,
+                format!(
+                    "generic interfaces are not supported yet: `interface {}<T>` — \
+                     write one interface per instantiation or use concrete types",
+                    name
+                ),
+                self.current_span(),
+            ));
+        }
         self.expect(TokenKind::LBrace)?;
 
         let mut methods = Vec::new();
@@ -885,12 +971,6 @@ impl Parser {
         self.expect(TokenKind::RBrace)?;
         let end = self.prev_span();
 
-        let is_public = name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false);
-
         Ok(InterfaceDecl {
             name,
             is_public,
@@ -904,6 +984,20 @@ impl Parser {
         self.expect(TokenKind::Fn)?;
 
         let name = self.expect_ident()?;
+
+        // Generic interface methods are not part of the language yet.
+        // Point at the construct instead of failing on the next token.
+        if self.check(TokenKind::Lt) {
+            return Err(CompilerError::new(
+                ErrorCode::InvalidDecorator,
+                format!(
+                    "generic interface methods are not supported yet: `fn {}<T>(...)` — \
+                     write the interface per instantiation or use concrete types",
+                    name
+                ),
+                self.current_span(),
+            ));
+        }
 
         // Parameters
         self.expect(TokenKind::LParen)?;
@@ -961,9 +1055,18 @@ impl Parser {
         })
     }
 
+    /// Parse `use path` (the authoritative keyword) and the legacy
+    /// spelling `import path` — one grammar, two keywords.
     pub(crate) fn parse_import(&mut self) -> ParseResult<ImportDecl> {
         let start = self.current_span();
-        self.expect(TokenKind::Import)?;
+        if !self.check(TokenKind::Use) && !self.check(TokenKind::Import) {
+            return Err(CompilerError::new(
+                ErrorCode::UnexpectedToken,
+                "expected `use`",
+                start,
+            ));
+        }
+        self.advance();
 
         // Parse path: std::io::File or std::Math::{Abs, Pow}
         let mut path = vec![self.expect_ident()?];

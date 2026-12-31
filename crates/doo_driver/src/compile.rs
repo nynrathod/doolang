@@ -82,6 +82,9 @@ pub struct CompileOptions {
     pub show_warnings: bool,
     /// Print phase-by-phase timing information
     pub timings: bool,
+    /// LLVM optimization level (from the -O flag; historically this
+    /// flag was parsed and then ignored — every build ran O3).
+    pub opt_level: doo_codegen::OptLevel,
 }
 
 impl Default for CompileOptions {
@@ -98,6 +101,7 @@ impl Default for CompileOptions {
             check_only: false,
             show_warnings: false,
             timings: false,
+            opt_level: doo_codegen::OptLevel::O3,
         }
     }
 }
@@ -172,8 +176,10 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     // source-map file so user-file diagnostics report USER line
     // numbers (spans past the prelude resolve against the original
     // source, not the preprocessed text).
+    // Implicit prelude: the standard modules every program sees. `use`
+    // is the authoritative import keyword; module names are snake_case.
     const PRELUDE: &str =
-        "import std::Core\nimport std::Array\nimport std::Ptr\nimport std::Mem\nimport std::Map\nimport std::Hash\nimport std::Set\n";
+        "use std::core\nuse std::array\nuse std::ptr\nuse std::mem\nuse std::map\nuse std::hash\nuse std::set\n";
     let source = format!("{}{}", PRELUDE, source);
 
     timings.push(("Read source", t.elapsed()));
@@ -203,7 +209,8 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     // Add the implicit prelude as its own virtual file (base 0), then
     // the main file with the USER source only — spans the parser
     // assigns past the prelude length resolve to real user lines.
-    let prelude_file_id = session.add_source_file(&input_path, "<prelude>", PRELUDE);
+    let prelude_file_id =
+        session.add_source_file(&input_path, "<prelude>", PRELUDE);
     let _ = prelude_file_id;
     let user_source = &source[PRELUDE.len()..];
     let main_file_id = session.add_source_file(&input_path, main_filename, user_source);
@@ -287,6 +294,20 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     let mut parser = Parser::new(&source, main_file_id.0);
     let program = match parser.parse_program() {
         Ok(p) => {
+            // Naming policy (`doo check --naming` / DOO_NAMING_CHECK=1):
+            // every violation is an E0904 error with the conforming name.
+            if env::var("DOO_NAMING_CHECK").is_ok() {
+                let naming_errors = crate::naming_check::check_program(&p, &project_root);
+                if !naming_errors.is_empty() {
+                    let sm = session.source_map.borrow();
+                    let _ = session.diagnostics.emit_all(&naming_errors, &sm);
+                    return Ok(CompileResult {
+                        success: false,
+                        error_count: naming_errors.len(),
+                        exe_path: None,
+                    });
+                }
+            }
             // Collect any non-fatal parser errors (recovered during parsing)
             let parser_errors = parser.errors();
             if !parser_errors.is_empty() {
@@ -354,7 +375,7 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     // File ids: 0 = the implicit prelude, 1 = the user's main file
     // (both registered above); imported modules continue from 2.
     loader.set_next_file_id(2);
-    let import_resolution = resolve_imports(&program, &mut loader, &project_root)?;
+    let import_resolution = resolve_imports(&program, &mut loader, &project_root, &input_path)?;
 
     // Collect import errors (previously silently dropped)
     let import_errors = import_resolution.errors.clone();
@@ -382,17 +403,17 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
         }
     }
 
-    // Track which structs were imported (for visibility checking)
-    let imported_struct_names: HashSet<String> = import_resolution
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            doo_frontend::ast::Item::Struct(s) => Some(s.name.clone()),
-            _ => None,
-        })
-        .collect();
-
+    let native_items = program.items.len();
     program.items.extend(import_resolution.items);
+
+    // Declaring module of every item (entry file = ""), for the
+    // cross-module `pub` visibility rule in the lowering pass.
+    let mut item_modules = vec![String::new(); program.items.len()];
+    for (start, end, module) in &import_resolution.origins {
+        for slot in item_modules[native_items + start..native_items + end].iter_mut() {
+            *slot = module.clone();
+        }
+    }
 
     // Register all imported module sources in the session's SourceMap.
     // The loader assigns file_ids starting from 1 (0 is the main
@@ -442,6 +463,7 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     // Uses session.type_registry instead of a local TypeRegistry.
     let t = Instant::now();
     let mut lowerer = Lower::new();
+    lowerer.set_item_modules(item_modules);
     let mut hir = lowerer.lower_program_typed(&program, &mut session.type_registry);
     // Lowering errors (type-level diagnostics raised during lowering)
     // must fail the build — they were historically dropped here.
@@ -462,20 +484,34 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
                     .unwrap_or(doo_core::FileId::DUMMY);
                 // The mutation rule reads as an immutability
                 // violation; the rest are type-level diagnostics.
-                let code = if e.message.starts_with("cannot call mutating method")
-                    || e.message.starts_with("cannot mutate")
-                    || e.message.starts_with("cannot assign to")
+                // Diagnostics carry a stable prefix for their rule; the
+                // code follows from it (ownership, visibility, immutability).
+                let m = e.message.as_str();
+                let code = if m.starts_with("USE AFTER MOVE") {
+                    doo_core::errors::codes::ErrorCode::UseAfterMove
+                } else if m.starts_with("BORROWED VALUE") {
+                    doo_core::errors::codes::ErrorCode::ConcurrentMutableBorrow
+                } else if m.starts_with("PRIVATE ITEM") {
+                    doo_core::errors::codes::ErrorCode::PrivateItemAccess
+                } else if m.starts_with("cannot call mutating method")
+                    || m.starts_with("cannot mutate")
+                    || m.starts_with("cannot assign to")
                 {
                     doo_core::errors::codes::ErrorCode::AssignToImmutable
+                } else if m.contains("is not valid: `.` is for instance members") {
+                    doo_core::errors::codes::ErrorCode::InvalidPath
                 } else {
                     doo_core::errors::codes::ErrorCode::TypeMismatch
                 };
                 doo_core::errors::codes::CompilerError::new(code, e.message.clone(), e.span)
-                    .with_file_id(fid)
+                .with_file_id(fid)
             })
             .collect();
         let mut emitter = doo_diagnostics::DiagnosticEmitter::new(false);
-        let _ = emitter.emit_all(&errors, &session.source_map.borrow());
+        let _ = emitter.emit_all(
+            &errors,
+            &session.source_map.borrow(),
+        );
         return Err(format!(
             "{} error(s) during expression lowering",
             errors.len()
@@ -786,7 +822,7 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
         let _ = std::fs::write("preopt.ll", s.to_str().unwrap_or(""));
         std::mem::forget(s);
     }
-    optimize_module(&module, OptLevel::O3);
+    optimize_module(&module, opts.opt_level);
     doo_debug!("DEBUG", "LLVM optimization complete");
 
     // Phase 9.1: Harden ALL functions against stack corruption post-optimization.
@@ -1294,6 +1330,21 @@ fn build_library_search_paths() -> Vec<PathBuf> {
     {
         paths.push(PathBuf::from("/usr/local/lib"));
         paths.push(PathBuf::from("/usr/lib"));
+        // The development C library (`libc.so`, needed by `@extern("c", …)`
+        // — the str and math modules) lives in the MULTIARCH system
+        // directory on modern Linux, not in /usr/lib itself.
+        for dir in [
+            "/usr/lib/x86_64-linux-gnu",
+            "/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/lib/aarch64-linux-gnu",
+            "/usr/lib64",
+        ] {
+            let p = PathBuf::from(dir);
+            if p.is_dir() && !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
     }
 
     paths
@@ -2106,8 +2157,7 @@ mod tests {
         let mut lowerer = doo_thir::ThirLoweringContext::new(&registry);
         let thir = lowerer.lower_program(&hir);
         let ownership = doo_analysis::ownership::ThirOwnershipResults::new();
-        let mut inserter =
-            doo_analysis::ownership::drop_insertion::ThirDropInserter::new(&registry, &ownership);
+        let mut inserter = doo_analysis::ownership::drop_insertion::ThirDropInserter::new(&registry, &ownership);
         for item in &thir.items {
             if let doo_thir::ThirItem::Function(f) = item {
                 inserter.insert_drops(&mut f.clone());
@@ -2182,6 +2232,7 @@ mod tests {
             check_only: false,
             show_warnings: false,
             timings: false,
+            opt_level: doo_codegen::OptLevel::O3,
         };
         let opts2 = opts1.clone();
         assert_eq!(opts1.output_name, opts2.output_name);
