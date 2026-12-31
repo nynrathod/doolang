@@ -1,0 +1,9 @@
+// vis_private_call.doo — calling another module's private function is
+// rejected even though the module is imported.
+// REJECT: PRIVATE ITEM ACCESS
+use helpers::pub_fn
+
+fn main() -> Int {
+    print(private_fn(2));
+    return 0;
+}

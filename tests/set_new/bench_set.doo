@@ -1,0 +1,39 @@
+// bench_set.doo — the #{Int} set counterpart of bench_map.doo: 1M
+// inserts, 1M hits + 1M misses, full iteration, clone, 500k removals.
+// The final line is the checksum (mirrors bench_set_insert etc. for
+// the focused modes; the Rust reference prints the same value).
+
+fn main() -> Int {
+    let mut s: #{Int} = #{};
+    for i in 0..1000000 {
+        s.add(i);
+    }
+
+    let mut total = 0;
+    for i in 0..1000000 {
+        if s.contains(i) {
+            total = total + 1;
+        };
+    };
+    for i in 1000000..2000000 {
+        if !s.contains(i) {
+            total = total - 1;
+        };
+    };
+
+    for v in s {
+        total = total + v % 7;
+    };
+
+    let c = s.clone();
+    let clone_probe = c.len();
+
+    for i in 0..500000 {
+        s.remove(i);
+    };
+    let removed_probe = s.len();
+
+    print(total + clone_probe + removed_probe);
+    print("ALL SET BENCH DONE");
+    return 0;
+}

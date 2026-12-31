@@ -1,0 +1,68 @@
+// test_drop_last_use_in_loop.doo — an owned binding whose LAST USE is
+// nested inside a loop body releases after the loop (every element's
+// destructor runs exactly once, after "loop done"). The drop schedule
+// used to discard such a drop — a leak of the whole collection — because
+// the nested statement index lay past the function's top-level length.
+//
+// EXPECT output:
+//   D  91
+//   D  92
+//   D  93
+//   D  94
+//   D  95
+//   D  96
+//   D  97
+//   D  98
+//   D  99
+//   D  100
+//   sum  5050
+//   loop done  1   100
+//   D  91
+//   D  92
+//   D  93
+//   D  94
+//   D  95
+//   D  96
+//   D  97
+//   D  98
+//   D  99
+//   D  100
+//   drops done
+//
+// (Lines "D  91" … "D  100" appear twice: once before "sum" — the push
+// temporaries — and once after "loop done" — the array's own drop.)
+struct Tracked {
+    id: Int,
+}
+
+impl Tracked {
+    fn drop(mut self) -> Void {
+        if self.id > 90 {
+            println("D ", self.id);
+        };
+    }
+}
+
+fn main() -> Int {
+    let mut items: [Tracked] = [];
+    for i in 1..101 {
+        items.push(Tracked { id: i });
+    };
+    let mut sum = 0;
+    let mut last = 0;
+    for t in items {
+        sum = sum + t.id;
+        last = t.id;
+    };
+    print("sum ", sum);
+    // The last use of `items` is a read nested inside the loop body.
+    let mut probed = 0;
+    for i in 0..items.len() {
+        if items[i].id == 100 {
+            probed = 1;
+        };
+    };
+    print("loop done ", probed, " ", last);
+    println("drops done");
+    return 0;
+}

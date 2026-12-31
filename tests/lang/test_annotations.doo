@@ -1,0 +1,16 @@
+// annotations_ok.doo — the registered annotations on functions:
+// @inline, @extern(lib, symbol), @lang(item), @borrow, @consume,
+// @intrinsic. Unknown or misplaced annotations are errors (see
+// fail_ann_*.doo).
+//
+// EXPECT output:
+//   42
+@inline
+fn twice(x: Int) -> Int {
+    return x * 2;
+}
+
+fn main() -> Int {
+    print(twice(21));
+    return 0;
+}

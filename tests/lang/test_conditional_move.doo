@@ -1,0 +1,44 @@
+// test_conditional_move.doo — branch-sensitive move analysis. A value
+// moved on a path that RETURNS (or breaks) cannot reach the code after
+// the `if`; using the value after the `if` is legal when some
+// fall-through path did not move it. This used to be a false
+// "USE AFTER MOVE" error (the analysis was path-insensitive).
+//
+// EXPECT output:
+//   1   1
+//   early  3
+//   loop  2
+
+fn make(flag: Bool) -> Array<Int> {
+    let mut a: Array<Int> = Array::new()
+    if flag {
+        a.push(1)
+        return a
+    }
+    a.push(2)
+    return a
+}
+
+fn early(flag: Bool) -> Int {
+    let xs: Array<Int> = [1, 2, 3]
+    if flag {
+        return xs.len()
+    }
+    return xs.len() + 1
+}
+
+fn main() -> Int {
+    println(make(true).len(), " ", make(false).len())
+    println("early ", early(true))
+    // A move inside a LOOP body: the loop may not run at all, so the
+    // binding is still usable after it when the move is conditional.
+    let mut n: Array<Int> = Array::new()
+    for i in 0..3 {
+        if i == 1 {
+            continue
+        }
+        n.push(i)
+    }
+    println("loop ", n.len())
+    return 0
+}

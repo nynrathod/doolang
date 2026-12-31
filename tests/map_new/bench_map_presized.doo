@@ -1,0 +1,15 @@
+// Pre-sized map: reserve up front, then 1M inserts with zero growth
+// (the with_capacity contract).
+fn main() -> Int {
+    let mut m: {Int, Int} = {};
+    m.reserve(1000000);
+    for i in 0..1000000 {
+        m.set(i, i * 3);
+    };
+    let mut total = 0;
+    for i in 0..1000000 {
+        total = total + (m.get(i) ?? -1);
+    };
+    print(m.len() + total);
+    return 0;
+}

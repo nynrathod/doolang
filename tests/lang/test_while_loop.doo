@@ -1,0 +1,39 @@
+// while_loop.doo — `while cond { }`: a loop with a leading exit guard;
+// `break` and `continue` work as in `for`; no `;` is required after the
+// closing brace (an optional one is accepted).
+//
+// EXPECT output:
+//   total  25  i  8
+//   never
+//   nested  2   2
+//   countdown  3
+//   countdown  2
+//   countdown  1
+//   countdown done
+fn main() -> Int {
+    let mut i = 0;
+    let mut total = 0;
+    while i < 10 {
+        i = i + 1;
+        if i == 3 { continue; };
+        if i > 7 { break; };
+        total = total + i;
+    };
+    print("total ", total, " i ", i);
+    while false { print("never"); }
+    print("never");
+    let mut j = 0;
+    while j < 2 {
+        let mut k = 0;
+        while k < 2 { k = k + 1; };
+        j = j + 1;
+    };
+    print("nested ", j, " ", k);
+    let mut n = 3;
+    while n > 0 {
+        print("countdown ", n);
+        n = n - 1;
+    };
+    print("countdown done");
+    return 0;
+}

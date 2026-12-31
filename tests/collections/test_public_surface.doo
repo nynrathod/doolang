@@ -1,0 +1,51 @@
+// test_public_surface.doo (§7) — ordinary user code never needs the
+// internal constructors (Map.new / Set.new / withCapacity): every
+// operation is expressible with the literal syntax + public methods.
+// Pre-sizing goes through the public reserve().
+//
+// EXPECT output (every line, in order):
+//   surface  4   2   63
+//   surface  3   6   true   2
+//   SURFACE PASSED
+
+fn main() -> Int {
+    // Construction: literals with and without entries.
+    let mut m: {Int, Str} = {};
+    let mut words = {"one": 1, "two": 2};
+    let mut s: #{Int} = #{};
+    let mut tags = #{10, 20};
+
+    // Pre-sizing: the public method, not withCapacity.
+    m.reserve(64);
+    s.reserve(64);
+
+    // Every core op through the public surface.
+    m.set(1, "one");
+    m.set(2, "two");
+    s.add(1);
+    s.add(2);
+    s.add(3);
+    if m.len() != 2 || s.len() != 3 || words.len() != 2 || tags.len() != 2 {
+        println("FAILED: lengths");
+        return 1;
+    };
+    let b = (s.take(3) ?? -1) + 57;
+    println("surface ", m.len() + words.len(), " ", words.get("two") ?? -1, " ", m[2].len() + b);
+
+    // Mutation, removal, algebra, iteration — all public.
+    words.set("three", 3);
+    tags.remove(10);
+    let u = tags.union(#{30});
+    let mut sum = 0;
+    for k, v in words {
+        sum = sum + v;
+    };
+    if u.len() != 2 || sum != 6 {
+        println("FAILED: ops");
+        return 1;
+    };
+    let probe = words.has("three") && !s.contains(99);
+    println("surface ", words.len(), " ", sum, " ", probe, " ", m.len());
+    println("SURFACE PASSED");
+    return 0;
+}

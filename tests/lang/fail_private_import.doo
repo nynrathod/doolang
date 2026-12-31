@@ -1,0 +1,7 @@
+// vis_private_import.doo — a private item cannot be imported.
+// REJECT: PRIVATE IMPORT (`private_fn` is not `pub` in helpers.doo)
+use helpers::private_fn
+
+fn main() -> Int {
+    return 0;
+}

@@ -1,0 +1,520 @@
+// test_views.doo — the inferred-borrow model (no & / &mut syntax):
+// element reads, `@borrow` lookups and loop elements are VIEWS.
+//
+// A view is never cloned (no destructor runs for it), never dropped,
+// cannot outlive the collection it reads, cannot be mutated through,
+// and cannot be stored or returned (see borrow_fail/). An owned copy
+// is always an explicit `.clone()`.
+//
+// Every destructor below must run EXACTLY ONCE (the program is also
+// traced by the allocation tracer: 0 live blocks, no double free).
+//
+// EXPECT output (every line, in order):
+//   D   set     1
+//   D   set     2
+//   D   set     3
+//   D   set     4
+//   D   set     5
+//   D   set     6
+//   D   set     7
+//   D   set     8
+//   D   set     9
+//   D   set     10
+//   D   set     11
+//   D   set     12
+//   D   set     13
+//   D   set     14
+//   D   set     15
+//   D   set     16
+//   D   set     17
+//   D   set     18
+//   D   set     19
+//   D   set     20
+//   D   set     21
+//   D   set     22
+//   D   set     23
+//   D   set     24
+//   D   set     25
+//   D   set     26
+//   D   set     27
+//   D   set     28
+//   D   set     29
+//   D   set     30
+//   D   set     31
+//   D   set     32
+//   D   set     33
+//   D   set     34
+//   D   set     35
+//   D   set     36
+//   D   set     37
+//   D   set     38
+//   D   set     39
+//   D   set     40
+//   D   set     41
+//   D   set     42
+//   D   set     43
+//   D   set     44
+//   D   set     45
+//   D   set     46
+//   D   set     47
+//   D   set     48
+//   D   set     49
+//   D   set     50
+//   D   set     51
+//   D   set     52
+//   D   set     53
+//   D   set     54
+//   D   set     55
+//   D   set     56
+//   D   set     57
+//   D   set     58
+//   D   set     59
+//   D   set     60
+//   D   set     61
+//   D   set     62
+//   D   set     63
+//   D   set     64
+//   D   set     65
+//   D   set     66
+//   D   set     67
+//   D   set     68
+//   D   set     69
+//   D   set     70
+//   D   set     71
+//   D   set     72
+//   D   set     73
+//   D   set     74
+//   D   set     75
+//   D   set     76
+//   D   set     77
+//   D   set     78
+//   D   set     79
+//   D   set     80
+//   D   set     81
+//   D   set     82
+//   D   set     83
+//   D   set     84
+//   D   set     85
+//   D   set     86
+//   D   set     87
+//   D   set     88
+//   D   set     89
+//   D   set     90
+//   D   set     91
+//   D   set     92
+//   D   set     93
+//   D   set     94
+//   D   set     95
+//   D   set     96
+//   D   set     97
+//   D   set     98
+//   D   set     99
+//   D   set     100
+//   D   fb     -1
+//   D   set     50
+//   D   set     150
+//   D   fb     -1
+//   D   none     -1
+//   D   fb     -2
+//   used  -2
+//   D   fb     -2
+//   D   set     1001
+//   D   set     1002
+//   D   set     1003
+//   D   set     1004
+//   D   set     1005
+//   D   set     1006
+//   D   set     1007
+//   D   set     1008
+//   D   set     1009
+//   D   set     1010
+//   D   set     1011
+//   D   set     1012
+//   D   set     1013
+//   D   set     1014
+//   D   set     1015
+//   D   set     1016
+//   D   set     1017
+//   D   set     1018
+//   D   set     1019
+//   D   set     1020
+//   D   set     1021
+//   D   set     1022
+//   D   set     1023
+//   D   set     1024
+//   D   set     1025
+//   D   set     1026
+//   D   set     1027
+//   D   set     1028
+//   D   set     1029
+//   D   set     1030
+//   D   set     1031
+//   D   set     1032
+//   D   set     1033
+//   D   set     1034
+//   D   set     1035
+//   D   set     1036
+//   D   set     1037
+//   D   set     1038
+//   D   set     1039
+//   D   set     1040
+//   D   set     1041
+//   D   set     1042
+//   D   set     1043
+//   D   set     1044
+//   D   set     1045
+//   D   set     1046
+//   D   set     1047
+//   D   set     1048
+//   D   set     1049
+//   D   set     1050
+//   D   set     1001
+//   D   set     1002
+//   D   set     1003
+//   D   set     1004
+//   D   set     1005
+//   D   set     1006
+//   D   set     1007
+//   D   set     1008
+//   D   set     1009
+//   D   set     1010
+//   D   set     1011
+//   D   set     1012
+//   D   set     1013
+//   D   set     1014
+//   D   set     1015
+//   D   set     1016
+//   D   set     1017
+//   D   set     1018
+//   D   set     1019
+//   D   set     1020
+//   D   set     1021
+//   D   set     1022
+//   D   set     1023
+//   D   set     1024
+//   D   set     1025
+//   D   set     1026
+//   D   set     1027
+//   D   set     1028
+//   D   set     1029
+//   D   set     1030
+//   D   set     1031
+//   D   set     1032
+//   D   set     1033
+//   D   set     1034
+//   D   set     1035
+//   D   set     1036
+//   D   set     1037
+//   D   set     1038
+//   D   set     1039
+//   D   set     1040
+//   D   set     1041
+//   D   set     1042
+//   D   set     1043
+//   D   set     1044
+//   D   set     1045
+//   D   set     1046
+//   D   set     1047
+//   D   set     1048
+//   D   set     1049
+//   D   set     1050
+//   D   set     1001
+//   D   set     1002
+//   D   set     1003
+//   D   set     1004
+//   D   set     1005
+//   D   set     1006
+//   D   set     1007
+//   D   set     1008
+//   D   set     1009
+//   D   set     1010
+//   D   set     1011
+//   D   set     1012
+//   D   set     1013
+//   D   set     1014
+//   D   set     1015
+//   D   set     1016
+//   D   set     1017
+//   D   set     1018
+//   D   set     1019
+//   D   set     1020
+//   D   set     1021
+//   D   set     1022
+//   D   set     1023
+//   D   set     1024
+//   D   set     1025
+//   D   set     1026
+//   D   set     1027
+//   D   set     1028
+//   D   set     1029
+//   D   set     1030
+//   D   set     1031
+//   D   set     1032
+//   D   set     1033
+//   D   set     1034
+//   D   set     1035
+//   D   set     1036
+//   D   set     1037
+//   D   set     1038
+//   D   set     1039
+//   D   set     1040
+//   D   set     1041
+//   D   set     1042
+//   D   set     1043
+//   D   set     1044
+//   D   set     1045
+//   D   set     1046
+//   D   set     1047
+//   D   set     1048
+//   D   set     1049
+//   D   set     1050
+//   D   set     1001
+//   D   set     1002
+//   D   set     1003
+//   D   set     1004
+//   D   set     1005
+//   D   set     1006
+//   D   set     1007
+//   D   set     1008
+//   D   set     1009
+//   D   set     1010
+//   D   set     1011
+//   D   set     1012
+//   D   set     1013
+//   D   set     1014
+//   D   set     1015
+//   D   set     1016
+//   D   set     1017
+//   D   set     1018
+//   D   set     1019
+//   D   set     1020
+//   D   set     1021
+//   D   set     1022
+//   D   set     1023
+//   D   set     1024
+//   D   set     1025
+//   D   set     1026
+//   D   set     1027
+//   D   set     1028
+//   D   set     1029
+//   D   set     1030
+//   D   set     1031
+//   D   set     1032
+//   D   set     1033
+//   D   set     1034
+//   D   set     1035
+//   D   set     1036
+//   D   set     1037
+//   D   set     1038
+//   D   set     1039
+//   D   set     1040
+//   D   set     1041
+//   D   set     1042
+//   D   set     1043
+//   D   set     1044
+//   D   set     1045
+//   D   set     1046
+//   D   set     1047
+//   D   set     1048
+//   D   set     1049
+//   D   set     1050
+//   D   fb     -1
+//   D   set     1
+//   D   set     2
+//   D   set     3
+//   D   set     4
+//   D   set     5
+//   D   set     6
+//   D   set     7
+//   D   set     8
+//   D   set     9
+//   D   set     10
+//   D   set     11
+//   D   set     12
+//   D   set     13
+//   D   set     14
+//   D   set     15
+//   D   set     16
+//   D   set     17
+//   D   set     18
+//   D   set     19
+//   D   set     20
+//   D   set     21
+//   D   set     22
+//   D   set     23
+//   D   set     24
+//   D   set     25
+//   D   set     26
+//   D   set     27
+//   D   set     28
+//   D   set     29
+//   D   set     30
+//   D   set     31
+//   D   set     32
+//   D   set     33
+//   D   set     34
+//   D   set     35
+//   D   set     36
+//   D   set     37
+//   D   set     38
+//   D   set     39
+//   D   set     40
+//   D   set     41
+//   D   set     42
+//   D   set     43
+//   D   set     44
+//   D   set     45
+//   D   set     46
+//   D   set     47
+//   D   set     48
+//   D   set     49
+//   D   set     150
+//   D   set     51
+//   D   set     52
+//   D   set     53
+//   D   set     54
+//   D   set     55
+//   D   set     56
+//   D   set     57
+//   D   set     58
+//   D   set     59
+//   D   set     60
+//   D   set     61
+//   D   set     62
+//   D   set     63
+//   D   set     64
+//   D   set     65
+//   D   set     66
+//   D   set     67
+//   D   set     68
+//   D   set     69
+//   D   set     70
+//   D   set     71
+//   D   set     72
+//   D   set     73
+//   D   set     74
+//   D   set     75
+//   D   set     76
+//   D   set     77
+//   D   set     78
+//   D   set     79
+//   D   set     80
+//   D   set     81
+//   D   set     82
+//   D   set     83
+//   D   set     84
+//   D   set     85
+//   D   set     86
+//   D   set     87
+//   D   set     88
+//   D   set     89
+//   D   set     90
+//   D   set     91
+//   D   set     92
+//   D   set     93
+//   D   set     94
+//   D   set     95
+//   D   set     96
+//   D   set     97
+//   D   set     98
+//   D   set     99
+//   D   set     100
+//   D   set     1
+//   VIEWS PASSED
+
+struct Node {
+    id: Int,
+    tag: Str,
+}
+
+impl Node {
+    fn drop(mut self) -> Void {
+        println("D  ", self.tag, "   ", self.id);
+    }
+}
+
+fn set_n(id: Int) -> Node {
+    return Node { id: id, tag: "set" };
+}
+
+fn mk() -> [Int] {
+    return [1, 2, 3];
+}
+
+fn main() -> Int {
+    let mut failed = 0;
+
+    // 1. A lookup is a view: no clone, no destructor while bound.
+    //    The 200 constructor temporaries release at their statement
+    //    ends (the map stores clones); the stored values release at
+    //    the map's own drop, after the views' last uses.
+    let mut m: {Int, Node} = {};
+    for i in 1..101 {
+        m.set(i, set_n(i));
+    };
+    let v = m.get(50) ?? Node { id: -1, tag: "fb" };
+    if v.id != 50 { failed = failed + 1; };
+    // Mutation after the view's last use is fine.
+    m.set(50, set_n(150));
+    let w = m.get(50) ?? Node { id: -1, tag: "fb" };
+    if w.id != 150 { failed = failed + 1; };
+
+    // 2. `?? literal` fallback: dropped exactly once, at the view's
+    //    last use, on both paths (the None path here: key 999).
+    let none = m.get(999) ?? Node { id: -1, tag: "none" };
+    if none.id != -1 { failed = failed + 1; };
+
+    // 3. A consumed fallback binding backs the view until the view's
+    //    last use; reading it (a clone) stays legal.
+    let mut fb = Node { id: -2, tag: "fb" };
+    let c = m.get(998) ?? fb;
+    let keep = fb.clone();
+    if c.id != -2 || keep.id != -2 { failed = failed + 1; };
+    print("used ", keep.id);
+
+    // 4. Loop elements are views: no per-iteration destructor.
+    let mut a: [Node] = [];
+    for j in 1..51 {
+        a.push(set_n(1000 + j));
+    };
+    let mut total = 0;
+    for t in a {
+        total = total + t.id;
+    };
+    if a[49].id != 1050 { failed = failed + 1; };
+    if (a[0].id + a[49].id) != 2051 { failed = failed + 1; };
+    if total != 51275 { failed = failed + 1; };
+
+    // 5. An owned iterable from a call drops after the loop.
+    let mut s = 0;
+    let from_call = mk();
+    for x in from_call {
+        s = s + x;
+    };
+    if s != 6 { failed = failed + 1; };
+
+    // 6. Map iteration views keys and values; the map stays intact.
+    let mut keys = 0;
+    for k, nv in m {
+        if nv.id == k { keys = keys + 1; };
+    };
+    // 99: entry 50 now holds id 150 (section 1 mutated it).
+    if keys != 99 || !m.has(50) { failed = failed + 1; };
+
+    // 7. A method result consumed in an expression is a temporary.
+    // `map`/`filter` consume their source (`@consume`): a later use
+    // of `a` would be a use-after-move, so each works on a clone.
+    if a.clone().map((t: Node) -> Int => t.id).len() != 50 { failed = failed + 1; };
+    if a.clone().filter((t: Node) -> Bool => t.id > 1050).len() != 0 { failed = failed + 1; };
+
+    // 8. Explicit clones own: exactly one destructor each.
+    let owned = (m.get(1) ?? Node { id: -1, tag: "fb" }).clone();
+    if owned.id != 1 { failed = failed + 1; };
+
+    if failed != 0 {
+        println("FAILED: ", failed);
+        return 1;
+    };
+    println("VIEWS PASSED");
+    return 0;
+}

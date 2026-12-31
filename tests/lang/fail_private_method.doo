@@ -1,0 +1,10 @@
+// vis_private_method.doo — a method without `pub` is callable only
+// inside its module.
+// REJECT: PRIVATE ITEM ACCESS
+use helpers::PubPoint
+
+fn main() -> Int {
+    let p = PubPoint::new(1, 2);
+    print(p.secret());
+    return 0;
+}

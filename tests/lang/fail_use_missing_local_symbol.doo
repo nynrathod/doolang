@@ -1,0 +1,8 @@
+// use_missing_local_symbol.doo — the same rule for local modules.
+// REJECT: IMPORT NOT FOUND
+use helpers::{pub_fn, nothere}
+
+fn main() -> Int {
+    print(pub_fn(1));
+    return 0;
+}

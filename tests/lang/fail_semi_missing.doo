@@ -1,0 +1,9 @@
+// semi_missing.doo — simple statements end with `;` (no automatic
+// insertion).
+// REJECT: MISSING SEMICOLON
+fn main() -> Int {
+    let x = 1
+    let y = 2;
+    print(x + y);
+    return 0;
+}

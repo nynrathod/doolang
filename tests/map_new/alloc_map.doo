@@ -1,0 +1,37 @@
+// Allocation-count audit for std Map (run under the LD_PRELOAD
+// malloc counter — see run_tests.sh): a pre-sized map doing N inserts,
+// N hits, N misses, iteration and removal must NOT allocate per
+// operation. Expected: a small CONSTANT count (runtime startup +
+// the two map buffers), never O(N).
+//
+// The print statements run AFTER the workload; output flushing may
+// allocate, which is why the runner's threshold is a constant well
+// above startup noise, and the O(N) regression is what fails.
+
+fn main() -> Int {
+    // Pre-sized: 1000 entries, one entry buffer + one bucket table.
+    let mut m: Map<Int, Int> = Map::with_capacity(1000);
+    let mut sum = 0;
+    for i in 0..1000 {
+        m.set(i, i * 2);
+    };
+    for i in 0..1000 {
+        sum = sum + (m.get(i) ?? -1);
+    };
+    for i in 1000..2000 {
+        if m.has(i) {
+            sum = sum + 1;
+        };
+    };
+    for k, v in m {
+        sum = sum + k - v;
+    };
+    for i in 0..500 {
+        let r = m.remove(i);
+        if r ?? -1 < 0 {
+            sum = sum + 1;
+        };
+    };
+    println(sum);
+    return 0;
+}

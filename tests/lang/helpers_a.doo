@@ -1,0 +1,5 @@
+// helpers_a.doo — one of two local modules that deliberately declare
+// the same public name (for the import-collision fixture).
+pub fn shared_name() -> Int {
+    return 1
+}

@@ -1,0 +1,11 @@
+// NaN keys are rejected at hash time: NaN != NaN means a NaN key
+// could never be found again. The rejection lives inside the Float
+// hashInto (the Hash protocol), so every path that hashes a Float key
+// (set/get/has/index/in) hits it.
+
+fn main() -> Int {
+    let mut m: Map<Float, Int> = Map::new();
+    m.set(1.5, 1);
+    m.set(0.0 / 0.0, 9);
+    return 0;
+}

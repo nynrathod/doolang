@@ -1,0 +1,55 @@
+// helpers.doo — module fixture for the visibility and import tests in
+// tests/lang (imported by the test programs as `use helpers::...`).
+// Everything here is private unless declared `pub`.
+
+pub fn pub_fn(x: Int) -> Int {
+    return x + 1;
+}
+
+fn private_fn(x: Int) -> Int {
+    return x * 2;
+}
+
+// A public function may use the module's private items.
+pub fn pub_via_private(x: Int) -> Int {
+    return private_fn(x) + PRIVATE_OFFSET;
+}
+
+pub struct PubPoint {
+    x: Int,
+    #secret: Int,
+}
+
+struct PrivateThing {
+    v: Int,
+}
+
+pub const ANSWER = 42;
+const PRIVATE_OFFSET = 3;
+
+impl PubPoint {
+    pub fn new(x: Int, secret: Int) -> PubPoint {
+        return PubPoint { x: x, secret: secret };
+    }
+    pub fn get_x(self) -> Int {
+        return self.x;
+    }
+    fn secret(self) -> Int {
+        return self.secret;
+    }
+    // A public method may call a private one of the same module.
+    pub fn reveal(self) -> Int {
+        return self.secret() + private_fn(1);
+    }
+}
+
+pub enum Shape {
+    Circle,
+    Square,
+}
+
+impl Shape {
+    pub fn sides(self) -> Int {
+        return 2;
+    }
+}

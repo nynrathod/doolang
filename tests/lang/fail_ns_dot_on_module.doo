@@ -1,0 +1,6 @@
+// ns_dot_on_module.doo — `.` never separates a module from its function.
+// REJECT: is not valid: `.` is for instance members
+fn main() -> Int {
+    print(ptr.size_of(Int));
+    return 0;
+}

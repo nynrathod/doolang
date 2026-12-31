@@ -1,0 +1,12 @@
+// Build 1M then remove 500k (order-preserving shifts). Rust: map_remove.
+fn main() -> Int {
+    let mut m: Map<Int, Int> = Map::new();
+    for i in 0..1000000 {
+        m.set(i, i * 3);
+    };
+    for i in 0..500000 {
+        m.remove(i);
+    };
+    print(m.len() + m[999999]);
+    return 0;
+}

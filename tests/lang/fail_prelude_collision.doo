@@ -1,0 +1,14 @@
+// A user function whose name collides with a prelude function: the
+// flat module merge cannot host both (every downstream table — call
+// typing, the FFI registry, MIR binding — is keyed by the bare name,
+// so one silently hijacks the other's call sites).
+// REJECT: IMPORT COLLISION
+
+fn grow(x: Int) -> Int {
+    return x + 1
+}
+
+fn main() -> Int {
+    println(grow(1))
+    return 0
+}

@@ -1,0 +1,7 @@
+// vis_private_struct.doo — a struct without `pub` is module-private.
+// REJECT: PRIVATE IMPORT
+use helpers::PrivateThing
+
+fn main() -> Int {
+    return 0;
+}

@@ -1,0 +1,26 @@
+// Collision-heavy: keys whose hashInto collapses 8 keys to one hash
+// (128k entries in 16k hash groups) — the probe machinery under
+// sustained collisions.
+struct WeakKey {
+    v: Int,
+}
+impl WeakKey {
+    fn hash_into(self, seed0: Int, seed1: Int) -> Int {
+        return (self.v / 8).hash_into(seed0, seed1);
+    }
+    fn eq(self, other: WeakKey) -> Bool {
+        return self.v == other.v;
+    }
+}
+fn main() -> Int {
+    let mut m: {WeakKey, Int} = {};
+    for i in 0..128000 {
+        m.set(WeakKey { v: i }, i);
+    };
+    let mut total = 0;
+    for i in 0..128000 {
+        total = total + (m.get(WeakKey { v: i }) ?? -1);
+    };
+    print(m.len() + total);
+    return 0;
+}

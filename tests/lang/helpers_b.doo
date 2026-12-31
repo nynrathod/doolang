@@ -1,0 +1,6 @@
+// helpers_b.doo — the other module with the same public name: the
+// merged program is flat, two different modules cannot both provide
+// `shared_name` (whichever merged first would silently win).
+pub fn shared_name() -> Int {
+    return 2
+}

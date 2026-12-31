@@ -1,0 +1,24 @@
+// use_forms.doo — the import forms: `use module::symbol`,
+// `use module::{a, b}`, `use module::*`, the legacy `import` spelling
+// (still accepted, documented, tested), and duplicate imports.
+//
+// EXPECT output:
+//   path  6
+//   list  9   42
+//   wildcard  8
+//   legacy  1
+use helpers::pub_fn
+use helpers::{pub_via_private, ANSWER}
+use std::ptr::*
+import helpers::PubPoint
+use std::ptr
+use std::ptr
+
+fn main() -> Int {
+    print("path ", pub_fn(5));
+    print("list ", pub_via_private(3), " ", ANSWER);
+    print("wildcard ", ptr::size_of(Int));
+    let p = PubPoint::new(1, 2);
+    print("legacy ", p.get_x());
+    return 0;
+}

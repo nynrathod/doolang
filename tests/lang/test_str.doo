@@ -1,0 +1,45 @@
+// test_str.doo — the Str method surface, end to end. Every method is
+// std::str's public API; the values prove the FFI layer (a Str is
+// its null-terminated C-string pointer at the boundary) and the
+// Doo-built `split` (an Array result cannot cross the boundary).
+use std::str
+//
+// EXPECT output:
+//   len  5
+//   empty  false   true
+//   concat  Hellobar
+//   eq  false   false
+//   trim [ HeLLo ]
+//   upper [   HELLO   ] lower [   hello   ]
+//   sub [ HeL ]
+//   idx  2   -1
+//   has  true   false
+//   pre  true  suf  true
+//   rep [ a-b-c ]
+//   split  3  [ a ] [ c ]
+//   chain [ x ]
+
+fn main() -> Int {
+    let s: Str = "Hello"
+    println("len ", s.len())
+    println("empty ", s.is_empty(), " ", "".is_empty())
+    let j = s.concat("bar")
+    println("concat ", j)
+    println("eq ", j.equals("foobar"), " ", j.equals("nope"))
+    let w: Str = "  HeLLo  "
+    println("trim [", w.trim(), "]")
+    println("upper [", w.to_upper(), "] lower [", w.to_lower(), "]")
+    println("sub [", w.substring(2, 5), "]")
+    println("idx ", s.index_of("l"), " ", s.index_of("z"))
+    println("has ", s.contains("ell"), " ", s.contains("xyz"))
+    println("pre ", s.starts_with("He"), " suf ", s.ends_with("lo"))
+    let t: Str = "a+b+c"
+    println("rep [", t.replace("+", "-"), "]")
+    let parts = t.split("+")
+    println("split ", parts.len(), " [", parts[0], "] [", parts[2], "]")
+    // A method result is typed by its DECLARED return type, so it can
+    // be indexed and iterated directly (this used to crash the MIR
+    // builder with an untyped receiver).
+    println("chain [", "x y z".split(" ")[0], "]")
+    return 0
+}

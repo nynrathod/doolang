@@ -1,0 +1,9 @@
+// COMPILE-FAIL: a ZST without Eq+Hash cannot be a set element / map
+// key — rejected at compile time, never a runtime surprise.
+// (Reported by the Eq+Hash requirement check.)
+struct Unit {}
+fn main() -> Int {
+    let mut s: #{Unit} = #{};
+    println(s.add(Unit {}));
+    return 0;
+}

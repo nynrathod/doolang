@@ -1,0 +1,121 @@
+// test_model_random.doo (§8) — randomized cross-check against a
+// reference model: a seeded LCG drives 2000 mixed operations on a
+// {Int, Int} map while a parallel linear-scan model tracks the
+// expected contents; every lookup, the length after each op, and the
+// final iteration checksum must agree.
+//
+// EXPECT output (every line, in order):
+//   ops  2000
+//   final  312
+//   checksum  1167612
+//   MODEL PASSED
+
+fn next_rand(state: Int) -> Int {
+    // A tiny LCG (Numerical Recipes constants) — deterministic.
+    return (state * 6364136223846793005 + 1442695040888963407);
+}
+
+fn main() -> Int {
+    let mut m: {Int, Int} = {};
+    // The model: a parallel array of (key, value) pairs, linear scan.
+    let mut keys: [Int] = [];
+    let mut vals: [Int] = [];
+    let mut state = 12345;
+    let mut ops = 0;
+    for step in 0..2000 {
+        state = next_rand(state);
+        let r = (state / 65536) % 1000;
+        let k = (r / 4) * 3 + (step / 500);
+        state = next_rand(state);
+        let v = (state / 1024) % 100000;
+        if r % 4 == 0 {
+            // set: insert or replace in both.
+            m.set(k, v);
+            let mut found = -1;
+            for i in 0..keys.len() {
+                if keys[i] == k {
+                    found = i;
+                };
+            };
+            if found < 0 {
+                keys.push(k);
+                vals.push(v);
+            } else {
+                vals[found] = v;
+            };
+        } else if r % 4 == 1 {
+            // get: both must agree.
+            let got = m.get(k) ?? -1;
+            let mut want = -1;
+            for i in 0..keys.len() {
+                if keys[i] == k {
+                    want = vals[i];
+                };
+            };
+            if got != want {
+                println("MISMATCH get at step ", step, ": ", got, " vs ", want);
+                return 1;
+            };
+        } else if r % 4 == 2 {
+            // has: both must agree.
+            let got = m.has(k);
+            let mut want = false;
+            for i in 0..keys.len() {
+                if keys[i] == k {
+                    want = true;
+                };
+            };
+            if got != want {
+                println("MISMATCH has at step ", step);
+                return 1;
+            };
+        } else {
+            // remove: both must agree on presence.
+            let got = m.remove(k) ?? -1;
+            let mut want = -1;
+            let mut found = -1;
+            for i in 0..keys.len() {
+                if keys[i] == k {
+                    found = i;
+                    want = vals[i];
+                };
+            };
+            if got != want {
+                println("MISMATCH remove at step ", step, ": ", got, " vs ", want);
+                return 1;
+            };
+            if found >= 0 {
+                // swap-remove in the model too.
+                let last = keys.len() - 1;
+                keys[found] = keys[last];
+                vals[found] = vals[last];
+                keys.pop();
+                vals.pop();
+            };
+        };
+        if m.len() != keys.len() {
+            println("MISMATCH length at step ", step, ": ", m.len(), " vs ", keys.len());
+            return 1;
+        };
+        ops = ops + 1;
+    };
+    println("ops ", ops);
+    println("final ", m.len());
+    // Iteration checksum over the model: every map value must appear
+    // in the model exactly once (sum of all values matches).
+    let mut sum = 0;
+    for i in 0..vals.len() {
+        sum = sum + vals[i];
+    };
+    let mut msum = 0;
+    for k, v in m {
+        msum = msum + v;
+    };
+    if sum != msum {
+        println("MISMATCH checksum ", msum, " vs ", sum);
+        return 1;
+    };
+    println("checksum ", msum);
+    println("MODEL PASSED");
+    return 0;
+}
