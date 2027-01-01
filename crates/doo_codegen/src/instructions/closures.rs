@@ -344,6 +344,16 @@ impl<'ctx> InstructionHandler<'ctx> for ClosureHandler {
 
                 if let Some(dest_name) = dest {
                     ctx.set_temp(&resolve(*dest_name), result);
+                    // The result temp carries its TYPE (the static
+                    // signature's return): the caller's release
+                    // machinery keys on the temp's type — without it a
+                    // Str-valued closure call result passed as a
+                    // borrowed argument was never freed (one leaked
+                    // allocation per call; tracer-verified in
+                    // test_memory_contracts).
+                    if let Some(sig) = &sig {
+                        ctx.set_variable_type(&resolve(*dest_name), sig.return_type);
+                    }
                 }
 
                 Some(result)

@@ -43,13 +43,23 @@
 //               another (new ownership at the destination).
 //   SizeOf      the element's byte size, a compile-time constant at
 //               each monomorphization.
+//   AlignOf     the element's ABI alignment in bytes, a compile-time
+//               constant at each monomorphization (the value the
+//               allocator must honor for a buffer of this type —
+//               Bool/Char 1, Int16 2, Int32/Float32 4, Int/Float/Str/
+//               pointer-boxed structs and collections 8).
 //
-// Zero-sized element types: Doo 0.5 has none (structs travel as
-// pointers, Bool is 1 byte), so every effect above is defined over
-// size >= 1. If zero-sized types ever arrive, Read must return a
-// default value, and Write/Swap/Shift/Transfer/DropRange/CloneRange
-// must become no-ops at the intrinsic level — that is the required
-// follow-up the Array ZST policy (never allocate) depends on.
+// Zero-sized element types: exactly one exists in Doo 0.5 — the
+// zero-field struct (std's Set value column, `Unit`, is LLVM {}
+// SizeOf 0). The ZST contract, in force:
+//   * Read/Take may return the empty value (never observed — a ZST
+//     has no fields and no bits).
+//   * Write/Swap/Shift/Transfer/CopyBytes/MoveBytes/DropRange/
+//     CloneRange on size-0 elements are byte no-ops; DropRange never
+//     runs user drop glue for a type with no fields to own.
+//   * SizeOf is 0 and AlignOf is 1; std's allocation policy for a
+//     size-0 product is NEVER allocate (the data pointer stays 0).
+// Structs with fields are pointer-boxed (size 8) — they are not ZSTs.
 
 @intrinsic
 pub fn read<T>(ty: T, addr: Int, index: Int) -> T
@@ -114,3 +124,9 @@ pub fn clone_range<T>(ty: T, src: Int, dst: Int, count: Int) -> Void
 
 @intrinsic
 pub fn size_of<T>(ty: T) -> Int
+
+// The element type's ABI alignment in bytes — the guarantee a buffer
+// of this type needs from its allocator. Computed by the compiler's
+// type layout (the single source of truth for alignment).
+@intrinsic
+pub fn align_of<T>(ty: T) -> Int

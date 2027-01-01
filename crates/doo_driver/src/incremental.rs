@@ -153,10 +153,23 @@ impl CompilationCache {
     /// Check if a source file needs recompilation.
     ///
     /// Computes the file's content hash and compares with the cached hash.
-    /// Returns `true` if the file is new or has changed.
+    /// Returns `true` if the file is new or has changed. A file that
+    /// cannot be READ is treated as changed — a transient read failure
+    /// must never let the cache serve a stale binary (the call site
+    /// used to discard the error, and an unread input was silently
+    /// treated as unchanged).
     pub fn needs_rebuild(&mut self, file_path: &Path) -> io::Result<bool> {
         let path_str = file_path.to_string_lossy().to_string();
-        let content = std::fs::read(file_path)?;
+        let content = match std::fs::read(file_path) {
+            Ok(c) => c,
+            Err(e) => {
+                // Unreadable input: force the rebuild path so a stale
+                // cached executable cannot be served for it.
+                self.dirty_files.push(path_str);
+                self.has_changes = true;
+                return Err(e);
+            }
+        };
         let hash = Self::hash_bytes(&content);
 
         self.current.file_hashes.insert(path_str.clone(), hash);
@@ -172,6 +185,28 @@ impl CompilationCache {
         }
 
         Ok(needs_rebuild)
+    }
+
+    /// Mark inputs that were present in the previous build but are
+    /// absent now. Call AFTER the discovery loop has recorded every
+    /// input of THIS build. A source file that was DELETED (or renamed)
+    /// must invalidate the cache exactly like an edit: the cached
+    /// executable still contains the removed file's code, so serving
+    /// it after the deletion is stale. Before this check a vanished
+    /// file simply dropped out of the manifest and a project with no
+    /// other edits kept running the old binary.
+    pub fn note_removed_inputs(&mut self) {
+        let removed: Vec<String> = self
+            .previous
+            .file_hashes
+            .keys()
+            .filter(|k| !self.current.file_hashes.contains_key(*k))
+            .cloned()
+            .collect();
+        if !removed.is_empty() {
+            self.has_changes = true;
+            self.dirty_files.extend(removed);
+        }
     }
 
     /// Check if any files have changed since the last build.
@@ -272,5 +307,60 @@ mod tests {
         let manifest = CacheManifest::default();
         assert_eq!(manifest.version, 1);
         assert!(manifest.file_hashes.is_empty());
+    }
+
+    #[test]
+    fn test_deleted_input_invalidates() {
+        // A file recorded by the previous build that is absent from
+        // the current discovery must mark the cache dirty: the cached
+        // executable still contains the deleted file's code.
+        let dir = std::env::temp_dir().join("doo_inc_test_deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.doo");
+        std::fs::write(&a, b"fn a() {}").unwrap();
+
+        let mut cache = CompilationCache::load(&dir).unwrap();
+        assert!(cache.needs_rebuild(&a).unwrap()); // new file
+        cache.save().unwrap();
+        drop(cache);
+
+        // Second build: same inputs → nothing changed.
+        let mut cache = CompilationCache::load(&dir).unwrap();
+        cache.needs_rebuild(&a).unwrap();
+        assert!(!cache.has_changes());
+        drop(cache);
+
+        // Delete the file: the next load must see the removal as a
+        // change even though no surviving file changed.
+        std::fs::remove_file(&a).unwrap();
+        let mut cache = CompilationCache::load(&dir).unwrap();
+        // (discovery finds nothing now; nothing calls needs_rebuild)
+        cache.note_removed_inputs();
+        assert!(cache.has_changes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unreadable_input_forces_rebuild() {
+        let dir = std::env::temp_dir().join("doo_inc_test_unreadable");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.doo");
+        std::fs::write(&a, b"fn a() {}").unwrap();
+        let mut cache = CompilationCache::load(&dir).unwrap();
+        cache.needs_rebuild(&a).unwrap();
+        cache.save().unwrap();
+        drop(cache);
+
+        // Make the input unreadable (permissions) — needs_rebuild
+        // must report changed (Err), never silently unchanged.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut cache = CompilationCache::load(&dir).unwrap();
+        assert!(cache.needs_rebuild(&a).is_err());
+        assert!(cache.has_changes());
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -50,6 +50,7 @@ pub fn try_emit_intrinsic<'ctx>(
         ("ptr", "drop_range") => emit_drop_range(ctx, args)?,
         ("ptr", "clone_range") => emit_clone_range(ctx, args, dest)?,
         ("ptr", "size_of") => emit_size_of(ctx, args, dest)?,
+        ("ptr", "align_of") => emit_align_of(ctx, args, dest)?,
         ("mem", "grow") => emit_grow(ctx, args, dest)?,
         ("mem", "free") => emit_free(ctx, args)?,
         _ => return None,
@@ -930,6 +931,36 @@ fn emit_size_of<'ctx>(
         ctx.set_temp(&resolve(*d), size.into());
     }
     Some(size.into())
+}
+
+/// The element type's ABI alignment in bytes — the guarantee a buffer
+/// of this type needs from its allocator. The value comes from the
+/// module's own TargetData (LLVMABIAlignmentOfType): the ACTUAL
+/// target layout (Bool/Char/ZST 1, Int16 2, Int32/Float32 4,
+/// Int/Float/Str/pointer-boxed structs and collections 8 on x86-64 —
+/// the largest natural alignment in the language, which malloc's
+/// 16-byte guarantee covers; see mem.doo). The constant-expression
+/// route (LLVMAlignOf / `get_alignment()`) is NOT usable here: it
+/// never folds through inkwell (`get_zero_extended_constant()` is
+/// always None). `None` target data (no target machine ⇒ no
+/// datalayout) falls back to the conservative allocator guarantee —
+/// over-alignment is always safe.
+fn emit_align_of<'ctx>(
+    ctx: &mut CodegenContext<'ctx>,
+    args: &[MirOperand],
+    dest: &Option<Sym>,
+) -> Option<BasicValueEnum<'ctx>> {
+    let ty = witness_type(ctx, args, 0)?;
+    let elem = elem_llvm(ctx, ty)?;
+    let align: u64 = match ctx.target_abi_alignment(&elem) {
+        Some(a) => a as u64,
+        None => 8,
+    };
+    let val = ctx.context.i64_type().const_int(align, false);
+    if let Some(d) = dest {
+        ctx.set_temp(&resolve(*d), val.into());
+    }
+    Some(val.into())
 }
 
 fn emit_grow<'ctx>(

@@ -896,6 +896,22 @@ impl Lower {
                         if let Some(rt) = self.fn_return_types.get(name).cloned() {
                             return Some(self.resolve_type_expr(&rt, registry));
                         }
+                        // A call through a LOCAL closure binding
+                        // (`let f = () -> Str => …; f()`): the binding's
+                        // Function signature — registered when the
+                        // closure literal lowered — types the result.
+                        // Without it the call result was untyped: an
+                        // owning kind in argument or discarded position
+                        // became an unowned temp whose owned heap result
+                        // leaked, one allocation per call.
+                        let key = self.resolve_name(name);
+                        if let Some(tid) = self.var_types.get(&key).copied() {
+                            if let Some(doo_core::types::TypeKind::Function { sig }) =
+                                registry.get(tid).map(|i| i.kind.clone())
+                            {
+                                return Some(sig.return_type);
+                            }
+                        }
                     }
                     // `Type::method(args)` / `module::function(args)`.
                     ast::ExprKind::Path { object, name } => {

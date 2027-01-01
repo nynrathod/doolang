@@ -47,12 +47,26 @@
 // NaN keys are rejected at hash time (NaN != NaN means they could
 // never be found again).
 //
-// Ownership: get()/at() return OWNED snapshots (primitives copy;
-// Str/struct/collection values clone) — a returned value cannot
-// outlive the map or dangle after mutation, removal or destruction.
-// for-in iterates by borrow (keyAt/valueAt views) exactly like array
-// iteration; the loop holds the map borrowed, so the views live as
-// long as the loop.
+// Ownership — THE contract, one rule per shape (the code below is the
+// authority; an earlier revision of this header wrongly claimed
+// owned snapshots):
+//   * get()/at()/get_key() are `@borrow` — BORROWED VIEWS of the
+//     stored value/key. Nothing is cloned; the compiler never drops
+//     a view and proves the map is not mutated, moved or destroyed
+//     while the view lives. `m.get(k)` is Rust's `m.get(&k)`.
+//   * An OWNED copy is always explicit: `m.get(k) ?? ""` on a
+//     primitive, or clone the view (`(m.at(k)).clone()` semantics
+//     per type) — exactly like `a[i]` on Array.
+//   * insert()/insert_if_absent()/set() store OWNED clones of the
+//     incoming key and value (Ptr.Write deep-clones owned kinds);
+//     the incoming argument's ownership stays with the caller and is
+//     released there exactly once.
+//   * remove()/take_key() TRANSFER the stored value/key out (Ptr.
+//     Take — no clone, no leak; the slot is dead afterwards).
+//   * for-in iterates by borrow (keyAt/valueAt views) exactly like
+//     array iteration; the loop holds the map borrowed, so the views
+//     live as long as the loop.
+// No operation ever leaves two owners of one allocation.
 
 pub struct Map<K, V> {
     #entries: Int,

@@ -1255,6 +1255,25 @@ impl<'a> ThirOwnershipAnalyzer<'a> {
             return;
         }
 
+        // Rule 1b — a closure value is READ by its call, never taken
+        // over: the callee loads the fn pointer from the
+        // {fn_ptr, env_ptr} object and calls through it. A liveness
+        // Move at the binding's last use suppressed the drop and the
+        // 16-byte closure object leaked per evaluation (the call's
+        // ClosureCall consumes nothing). The binding keeps ownership;
+        // emit_drop's Function arm releases the object and the
+        // environment at the binding's last use.
+        if let Some(t) = ty {
+            if matches!(
+                self.registry.get(t).map(|i| &i.kind),
+                Some(doo_core::types::TypeKind::Function { .. })
+            ) {
+                self.results
+                    .record(name, use_span, OwnershipDecision::Borrow);
+                return;
+            }
+        }
+
         // Use-after-move: the source was already consumed.
         if let Some(move_span) = self.results.move_span(name) {
             self.errors.push(OwnershipError::new(

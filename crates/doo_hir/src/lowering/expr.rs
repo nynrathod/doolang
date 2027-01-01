@@ -643,6 +643,39 @@ impl Lower {
                         out.type_id = Some(self.resolve_type_expr(&rt, registry));
                         return out;
                     }
+                    // A call through a LOCAL binding whose type is a
+                    // function signature — a closure: `let f = () -> Str =>
+                    // …; let v = f()`. The binding's declared signature
+                    // types the call result exactly like fn_return_types
+                    // does for named functions. Without this the result
+                    // was untyped: the binding left the drop machinery
+                    // (an owned Str result leaked one allocation per
+                    // call, tracer-verified) and downstream type checks
+                    // degraded to ANY.
+                    if let Some(ret) = self
+                        .var_types
+                        .get(fname)
+                        .and_then(|&tid| registry.get(tid).map(|i| (i.kind.clone())))
+                        .and_then(|kind| match kind {
+                            doo_core::types::TypeKind::Function { sig } => {
+                                Some(sig.return_type)
+                            }
+                            _ => None,
+                        })
+                    {
+                        let mut out = HirExpr::new(
+                            HirExprKind::Call {
+                                func: Box::new(self.lower_expr_typed(func, registry)),
+                                args: args
+                                    .iter()
+                                    .map(|a| self.lower_expr_typed(a, registry))
+                                    .collect(),
+                            },
+                            expr.span,
+                        );
+                        out.type_id = Some(ret);
+                        return out;
+                    }
                 }
                 HirExprKind::Call {
                     func: Box::new(self.lower_expr_typed(func, registry)),
@@ -1593,6 +1626,33 @@ impl Lower {
                 self.var_types = saved_var_types;
                 if let Some(ret_type) = return_type {
                     body_hir.type_id = Some(self.resolve_type_expr(ret_type, registry));
+                }
+                // The owned-return contract, enforced for closure BODIES
+                // exactly as the Return arm enforces it for functions: a
+                // Str-typed closure body that materializes a non-heap
+                // value (`() -> Str => "literal"`, a static binding) must
+                // be wrapped as an owned heap buffer. Calls own their
+                // results — every caller of a Str-returning closure frees
+                // the result — so a rodata body handed back as-is was a
+                // wild free / double free at the caller (rc=134 in the
+                // memory-contracts trace).
+                if body_hir.type_id == Some(builtin::STR)
+                    && !self.hir_str_is_heap(&body_hir, registry)
+                {
+                    let span = body_hir.span;
+                    body_hir = HirExpr::with_type(
+                        HirExprKind::BinOp {
+                            op: HirBinOp::Add,
+                            lhs: Box::new(body_hir),
+                            rhs: Box::new(HirExpr::with_type(
+                                HirExprKind::Const(ConstValue::Str(String::new())),
+                                builtin::STR,
+                                span,
+                            )),
+                        },
+                        builtin::STR,
+                        span,
+                    );
                 }
                 let closure_sig = FunctionSig {
                     params: hir_params

@@ -266,6 +266,11 @@ pub fn run_command_with_compiler(
     for f in discover_doo_sources(&stdlib_root(&run_root)) {
         let _ = cache.needs_rebuild(&f);
     }
+    // Inputs the previous build saw but this one does not (deleted or
+    // renamed sources — including a switched stdlib root): the cached
+    // executable still contains the removed file's code, so its
+    // removal is a change exactly like an edit.
+    cache.note_removed_inputs();
 
     let mut used_cache = false;
 

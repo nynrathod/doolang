@@ -8,21 +8,33 @@
 //       bytes. When addr != 0 the block is realloc(addr) — contents
 //       preserved up to the old byte count — else it is malloc.
 //     * Alignment: the C malloc/realloc guarantee (16 bytes on
-//       x86-64 glibc). Doo 0.5 has no over-aligned types, so this
-//       covers every element type (max natural alignment is 8).
-//     * Failure: the runtime returns 0 on OOM; callers in std turn
-//       that into a Panic("allocation failed"). There is no
-//       abort-on-OOM hook yet (Rust's handle_alloc_error) — the
-//       panic path is the contract.
+//       x86-64 glibc). The largest ABI alignment a Doo 0.5 type can
+//       request is 8 (ptr::align_of — Int/Float/Str/pointer-boxed
+//       structs and collections; Bool is 1, Int16 2, Int32/Float32
+//       4), so malloc's guarantee covers every type the compiler
+//       permits today. If an over-aligned type is ever added, Grow
+//       needs an aligned_alloc path — until then the contract holds
+//       by construction, not by accident.
+//     * Failure: the runtime returns 0 on OOM and the EXISTING
+//       allocation (addr's block) is left UNTOUCHED and still owned
+//       by the caller — C realloc semantics: on failure the original
+//       block is not freed. Callers in std turn 0 into
+//       panic("allocation failed") AFTER their own bookkeeping is
+//       unchanged, so a failed grow never leaks or corrupts the
+//       collection that attempted it. There is no abort-on-OOM hook
+//       (Rust's handle_alloc_error) — the panic path is the
+//       contract.
 //     * Byte-count overflow: callers MUST check the product
 //       (count * elemSize against MaxCount) BEFORE calling — Grow
 //       does not re-check. Array.allocElems is the single checked
-//       entry point.
-//     * Zero-sized products: std never calls Grow with
-//       newCount * elemSize == 0. Doo 0.5 has no zero-sized element
-//       types (structs travel as pointers, Bool is 1 byte); the
-//       RawVec-role guard keeps the Rust ZST policy — never
-//       allocate — if one ever arrives.
+//       entry point for element buffers; Map checks its stride
+//       products at the same places.
+//     * Zero-sized products: std NEVER calls Grow with
+//       newCount * elemSize == 0. Zero-sized element types DO exist
+//       (the zero-field struct — Set's Unit value column; LLVM {},
+//       SizeOf 0), and the std policy is the Rust ZST policy: never
+//       allocate, keep the data pointer 0 (see ptr.doo's ZST
+//       contract). elemSize == 0 therefore never reaches Grow.
 //     * oldCount is advisory (the runtime does not read it; it
 //       exists for future in-place growth strategies like
 //       reallocarray).

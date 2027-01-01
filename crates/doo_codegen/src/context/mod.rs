@@ -26,6 +26,7 @@ use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, StructType
 use inkwell::values::{BasicValueEnum, FunctionValue, PointerValue};
 use inkwell::AddressSpace;
 use rustc_hash::FxHashMap;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 // ============================================================================
@@ -245,6 +246,13 @@ pub struct CodegenContext<'ctx> {
 
     /// Fatal codegen gaps — non-empty ⇒ the build fails (Rule 4).
     pub codegen_errors: Vec<String>,
+
+    /// The module's target data — the REAL target layout (the same
+    /// TargetMachine that produced the module's datalayout). Used for
+    /// layout queries that must be actual numbers (ptr::align_of).
+    /// ManuallyDrop: this handle follows the codebase's LLVM-22 leak
+    /// policy (never dispose — see set_data_layout_on_module).
+    target_data: ManuallyDrop<Option<inkwell::targets::TargetData>>,
 }
 
 impl<'ctx> CodegenContext<'ctx> {
@@ -264,10 +272,11 @@ impl<'ctx> CodegenContext<'ctx> {
         let triple = TargetMachine::get_default_triple();
         module.set_triple(&triple);
 
-        // Set the data layout on the module (does NOT return a DataLayout —
-        // the module copies the layout string internally, so we don't need to
-        // keep any LLVM-allocated string alive).
-        Self::set_data_layout_on_module(&triple, &module);
+        // Set the data layout on the module and KEEP a handle to the
+        // target data (for layout queries that need actual numbers —
+        // see target_abi_alignment). The handle never disposes: it
+        // aliases the leaked TargetData (LLVM-22 disposal policy).
+        let target_data = Self::set_data_layout_on_module(&triple, &module);
 
         // Leak the TargetTriple to avoid LLVM 22's LLVMDisposeMessage crash on Windows.
         // The triple string is allocated by LLVM's internal allocator; dropping it
@@ -309,7 +318,23 @@ impl<'ctx> CodegenContext<'ctx> {
             enum_inheritance: FxHashMap::default(),
             static_globals: FxHashMap::default(),
             codegen_errors: Vec::new(),
+            target_data: ManuallyDrop::new(target_data),
         }
+    }
+
+    /// A type's ABI alignment IN BYTES from the module's own target
+    /// data — the actual target layout (LLVMABIAlignmentOfType on the
+    /// same TargetMachine that produced the module's datalayout), not
+    /// a size-derived guess. `None` only if no target machine could be
+    /// built (which also means the module carries no datalayout).
+    ///
+    /// Note: the constant-expression route (`get_alignment()` /
+    /// LLVMAlignOf) does NOT fold through inkwell — its
+    /// `get_zero_extended_constant()` is always `None` — so layout
+    /// answers must come from the TargetData queries, which return
+    /// plain numbers.
+    pub fn target_abi_alignment(&self, ty: &dyn inkwell::types::AnyType<'ctx>) -> Option<u32> {
+        self.target_data.as_ref().map(|td| td.get_abi_alignment(ty))
     }
 
     pub fn get_llvm_type(&self, type_id: TypeId) -> BasicTypeEnum<'ctx> {
@@ -464,22 +489,22 @@ impl<'ctx> CodegenContext<'ctx> {
     /// TargetData are leaked (mem::forget) to avoid LLVM 22's disposal crash on
     /// Windows. The module copies the layout string internally, so we do NOT
     /// return or store any DataLayout — avoiding LLVMDisposeMessage crashes.
-    fn set_data_layout_on_module(triple: &inkwell::targets::TargetTriple, module: &Module<'ctx>) {
-        let target = match Target::from_triple(triple) {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        let tm = match target.create_target_machine(
+    /// Install the target's data layout on the module. Returns a
+    /// NON-OWNING handle to the (leaked) TargetData for layout
+    /// queries — see `target_abi_alignment`.
+    fn set_data_layout_on_module(
+        triple: &inkwell::targets::TargetTriple,
+        module: &Module<'ctx>,
+    ) -> Option<inkwell::targets::TargetData> {
+        let target = Target::from_triple(triple).ok()?;
+        let tm = target.create_target_machine(
             triple,
             "generic",
             "",
             inkwell::OptimizationLevel::None,
             RelocMode::Default,
             CodeModel::Default,
-        ) {
-            Some(tm) => tm,
-            None => return,
-        };
+        )?;
         let td = tm.get_target_data();
         let dl = td.get_data_layout();
         module.set_data_layout(&dl);
@@ -489,9 +514,12 @@ impl<'ctx> CodegenContext<'ctx> {
         // silent exit/crash due to CRT/allocator mismatch on Windows.
         // The module copies the layout string via set_data_layout, so dl does
         // NOT need to outlive this scope.
+        let td_ptr = td.as_mut_ptr();
         std::mem::forget(td);
         std::mem::forget(tm);
         std::mem::forget(dl);
+        // A second, never-disposed handle aliasing the leaked TargetData.
+        Some(unsafe { inkwell::targets::TargetData::new(td_ptr) })
     }
 
     pub fn get_type_kind(&self, type_id: TypeId) -> Option<TypeKind> {

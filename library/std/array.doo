@@ -317,6 +317,15 @@ impl Array<T> {
         };
     }
 
+    // Fill every slot with `val`. CONTRACT: each slot receives an
+    // independent OWNED CLONE of `val` (Ptr.Write deep-clones owned
+    // kinds — the same valid Clone operation `.clone()` performs; PODs
+    // copy bitwise). `val` itself keeps its caller's ownership. An
+    // owned element is therefore never DUPLICATED without a valid
+    // Clone — the clone IS the duplication, one owned copy per slot.
+    // For independently CREATED elements use fill_with (a fresh value
+    // per slot, e.g. distinct Str buffers or distinct collection
+    // handles — fill would give N clones of one prototype).
     pub fn fill(mut self, val: T) -> Void {
         // The old elements are disposed exactly once before their slots
         // are overwritten (each slot stores a fresh owned clone).
@@ -326,12 +335,44 @@ impl Array<T> {
         };
     }
 
+    // Fill with INDEPENDENT values: f runs once per slot and the slot
+    // owns what f returned (Rust's resize_with / fill-with-fn). Use
+    // this when the elements must not be clones of one prototype —
+    // e.g. distinct buffers, counters with distinct state.
+    //
+    // The new elements go through push: a call-result argument of a
+    // method call gets the hoisted-temp treatment (the single
+    // owner), which is the proven-ownership path. Writing f()'s
+    // result directly into the slot via Ptr.Write stored the
+    // deep-clone fine but left the result temp itself without an
+    // owner — one leaked allocation per slot (tracer-verified in
+    // test_memory_contracts).
+    pub fn fill_with(mut self, f: () -> T) -> Void {
+        let n = self.len;
+        ptr::drop_range(T, self.data, 0, n);
+        self.len = 0;
+        for _ in 0..n {
+            // The owned closure result is BOUND first: the binding's
+            // last-use drop releases it (push deep-clones into the
+            // slot). The unbound `push(f())` form left the generic
+            // call's result temp unowned — the closure-result leak.
+            let v = f()
+            self.push(v)
+        };
+    }
+
     // Stable O(n log n) merge sort, the sort_with counterpart. The
     // scratch buffer holds bitwise element moves only — every element
     // is written back before returning, so ownership never duplicates.
     pub fn sort_with(mut self, f: (T, T) -> Bool) -> Void {
         let n = self.len;
         if n < 2 { return; };
+        // ZST policy: a zero-sized element type never allocates a
+        // buffer (alloc_elems returns 0 by contract). Sorting ZSTs is
+        // an ordering no-op — all elements are the empty value — and
+        // the merge moves no bytes, so skip the scratch buffer
+        // entirely instead of mistaking "never allocate" for OOM.
+        if ptr::size_of(T) == 0 { return; };
         let buf = self.alloc_elems(n);
         if buf == 0 {
             panic("allocation failed");
