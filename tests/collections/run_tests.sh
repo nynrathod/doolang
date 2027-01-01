@@ -60,6 +60,11 @@ say "== zero-sized element types; randomized reference model (Map/Set/Array) =="
 check_expect test_zst.doo
 check_expect test_model_collections.doo
 
+say "== memory contracts (align_of, fill/fill_with, exactly-once, tombstones, nested keys) =="
+check_expect test_memory_contracts.doo
+check_trace test_memory_contracts.doo
+check_expect test_align_of.doo
+
 say "== public API matrix (every Array/Map/Set method's value contract) =="
 check_expect test_collections_api.doo
 check_trace test_collections_api.doo

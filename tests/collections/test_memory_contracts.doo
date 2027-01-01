@@ -1,0 +1,169 @@
+// test_memory_contracts.doo — the memory/collection contracts, one
+// regression file:
+// 1. fill: every slot receives an independent OWNED clone; the old
+// elements drop exactly once. fill_with: a fresh value per slot.
+// Both verified through the exact destructor sequence.
+// 2. Exactly-once destruction through duplicate map keys (the
+// incoming value of a replace drops once, the stored one once).
+// 3. ZST value column (Set's Unit): add/contains/remove/union/clone
+// never allocate a value payload.
+// 4. Tombstone reuse: mass removal then re-set of survivors must not
+// duplicate keys (the probe remembers the first tombstone and keeps
+// scanning).
+// 5. Nested generic keys: an Array (which implements the Eq+Hash
+// protocol) as a Map key.
+// 6. Empty and singleton boundaries.
+// (align_of has its own file, test_align_of.doo — it needs a compiler
+// rebuilt with the new intrinsic.)
+//
+// The tracer must see ZERO real leaks and NO double free.
+//
+// EXPECT output (every line, in order):
+//   D
+//   1
+//   D
+//   2
+//   D
+//   3
+//   count  3
+//   D
+//   1
+//   D
+//   2
+//   D
+//   3
+//   D
+//   7
+//   filled  7   7   7
+//   D
+//   7
+//   D
+//   7
+//   D
+//   7
+//   D
+//   9
+//   D
+//   9
+//   D
+//   9
+//   ids  9   9   9
+//   D
+//   9
+//   D
+//   9
+//   D
+//   9
+//   nums  7   7
+//   fresh  new   new
+//   bound  made
+//   D
+//   4
+//   D
+//   4
+//   D
+//   5
+//   dup  1
+//   D
+//   5
+//   arrkey  1   6
+//   set  2   true   false
+//   union  3
+//   tomb  15200   32
+//   empty  0   true
+//   single  1   1
+//   CONTRACTS PASSED
+
+struct Track {
+    id: Int,
+}
+
+impl Track {
+    fn drop(mut self) -> Void {
+        print("D")
+        println(self.id)
+    }
+}
+
+fn main() -> Int {
+    // 1. fill: push-owned elements, then fill with ONE prototype.
+    let mut t: [Track] = []
+    t.push(Track { id: 1 })
+    t.push(Track { id: 2 })
+    t.push(Track { id: 3 })
+    println("count ", t.len())
+    t.fill(Track { id: 7 })
+    println("filled ", t[0].id, " ", t[1].id, " ", t[2].id)
+
+    // fill_with: each slot receives a value INDEPENDENTLY created.
+    t.fill_with(() -> Track => Track { id: 9 })
+    println("ids ", t[0].id, " ", t[1].id, " ", t[2].id)
+
+    // fill_with on primitives and on OWNED kinds (Str closure results
+    // — the closure-result provenance chain: bound result, argument
+    // temp, generic std body; all must own and release exactly once).
+    let mut nums: [Int] = [1, 2]
+    nums.fill_with(() -> Int => 7)
+    println("nums ", nums[0], " ", nums[1])
+
+    let mut words: [Str] = ["a", "b"]
+    words.fill_with(() -> Str => "new")
+    println("fresh ", words[0], " ", words[1])
+
+    let mk = () -> Str => "made"
+    let bound = mk()
+    println("bound ", bound)
+
+    // 2. Duplicate key: the replaced stored value drops exactly once,
+    //    the incoming argument's temp exactly once.
+    let mut tm: {Int, Track} = {}
+    tm.set(1, Track { id: 4 })
+    tm.set(1, Track { id: 5 })
+    println("dup ", tm.len())
+
+    // 5. Nested generic key: an Array key replaces by deep equality.
+    let mut am: {[Int], Int} = {}
+    am.set([1, 2], 5)
+    am.set([1, 2], 6)
+    println("arrkey ", am.len(), " ", am.get([1, 2]) ?? -1)
+
+    // 3. ZST value column: the set's Unit values own nothing.
+    let mut s: #{Int} = #{}
+    s.add(1)
+    let added = s.add(1)
+    s.add(2)
+    println("set ", s.len(), " ", s.contains(1), " ", added)
+    let mut o: #{Int} = #{3}
+    let u = s.union(o)
+    println("union ", u.len())
+
+    // 4. Tombstones: remove half, re-set the survivors — no
+    //    duplicates, every survivor still reachable.
+    let mut big: {Int, Int} = {}
+    for i in 0..64 {
+        big.set(i, i)
+    }
+    for i in 0..32 {
+        big.remove(i)
+    }
+    for i in 32..64 {
+        big.set(i, i * 10)
+    }
+    let mut sum = 0
+    for i in 32..64 {
+        sum = sum + (big.get(i) ?? -1)
+    }
+    println("tomb ", sum, " ", big.len())
+
+    // 6. Empty and singleton boundaries.
+    let e: [Int] = []
+    println("empty ", e.len(), " ", e.is_empty())
+    let mut one: {Int, Int} = {}
+    one.set(41, 1)
+    one.set(42, 1)
+    one.remove(41)
+    println("single ", one.len(), " ", one.get(42) ?? -1)
+
+    println("CONTRACTS PASSED")
+    return 0
+}

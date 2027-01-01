@@ -1,0 +1,64 @@
+// test_align_of.doo — the ABI-alignment intrinsic (ptr::align_of).
+//
+// Alignment is derived from the actual target layout: the compiler
+// queries the module's own TargetData (LLVMABIAlignmentOfType — the
+// same TargetMachine that produced the module's datalayout), never a
+// size-derived guess. Two properties this file pins down:
+// 1. Every answer MATCHES the size answer from the same layout:
+// alignment never exceeds the alloc size; a 1-byte Bool is
+// 1-aligned; a 0-byte ZST is 1-aligned.
+// 2. The scalar ABI is uniform: Int8/16/32, Char and Float32 all
+// TRAVEL as 8-byte i64 scalars (size_of agrees — 8), so their
+// alignment genuinely is 8, not their C namesake's.
+// Collections are descriptor-carrying (pointer-boxed in fields,
+// 8-aligned) and nested struct fields are pointer-boxed, so their
+// alignment is the pointer's — verified through wrapper structs,
+// since collection type literals are not valid witnesses.
+//
+// EXPECT output (every line, in order):
+//   int  8   8
+//   int8  8   8
+//   int16  8   8
+//   int32  8   8
+//   char  8   8
+//   float  8   8
+//   float32  8   8
+//   bool  1   1
+//   str  8   8
+//   packed  16   8
+//   zst  0   1
+//   wraparr  8   8
+//   wrapmap  8   8
+//   wrapset  8   8
+//   wraptrack  8   8
+//   ALIGN PASSED
+
+struct Packed {
+    flag: Bool,
+    word: Int,
+}
+struct Zst {}
+struct WrapArr { arr: [Int] }
+struct WrapMap { m: {Int,Int} }
+struct WrapSet { s: #{Int} }
+struct WrapTrack { t: Packed }
+
+fn main() -> Int {
+    println("int ", ptr::size_of(Int), " ", ptr::align_of(Int))
+    println("int8 ", ptr::size_of(Int8), " ", ptr::align_of(Int8))
+    println("int16 ", ptr::size_of(Int16), " ", ptr::align_of(Int16))
+    println("int32 ", ptr::size_of(Int32), " ", ptr::align_of(Int32))
+    println("char ", ptr::size_of(Char), " ", ptr::align_of(Char))
+    println("float ", ptr::size_of(Float), " ", ptr::align_of(Float))
+    println("float32 ", ptr::size_of(Float32), " ", ptr::align_of(Float32))
+    println("bool ", ptr::size_of(Bool), " ", ptr::align_of(Bool))
+    println("str ", ptr::size_of(Str), " ", ptr::align_of(Str))
+    println("packed ", ptr::size_of(Packed), " ", ptr::align_of(Packed))
+    println("zst ", ptr::size_of(Zst), " ", ptr::align_of(Zst))
+    println("wraparr ", ptr::size_of(WrapArr), " ", ptr::align_of(WrapArr))
+    println("wrapmap ", ptr::size_of(WrapMap), " ", ptr::align_of(WrapMap))
+    println("wrapset ", ptr::size_of(WrapSet), " ", ptr::align_of(WrapSet))
+    println("wraptrack ", ptr::size_of(WrapTrack), " ", ptr::align_of(WrapTrack))
+    println("ALIGN PASSED")
+    return 0
+}

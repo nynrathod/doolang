@@ -9,7 +9,7 @@
 set -u
 cd "$(dirname "$0")"
 ROOT=0
-for suite in array_new map_new set_new collections lang; do
+for suite in array_new map_new set_new collections lang incremental; do
     echo "================================================================"
     echo "== tests/$suite"
     bash "$suite/run_tests.sh" "$@"
