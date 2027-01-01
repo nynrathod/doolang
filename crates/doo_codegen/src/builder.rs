@@ -469,13 +469,15 @@ impl<'ctx> CodegenBuilder<'ctx> {
         Self { context }
     }
 
-    /// Generate LLVM IR module from MIR.
+    /// Generate LLVM IR module from MIR. Returns the module together
+    /// with the fatal codegen gaps recorded during emission (Rule 4:
+    /// the driver fails the build if any).
     pub fn build(
         &self,
         mir: &MirProgram,
         module_name: &str,
         type_registry: Arc<TypeRegistry>,
-    ) -> Module<'ctx> {
+    ) -> (Module<'ctx>, Vec<String>) {
         let mut ctx = CodegenContext::new(self.context, module_name, type_registry);
 
         // Declare FFI runtime functions
@@ -550,12 +552,17 @@ impl<'ctx> CodegenBuilder<'ctx> {
 
         // Builder must not be dropped — its Drop calls LLVMDisposeBuilder which
         // can crash on Windows due to CRT/allocator mismatch between the Rust
-        // binary and LLVM-C.dll (LLVM 22+). The Module is safely returned.
+        // binary and LLVM-C.dll (LLVM 22+). The Module is safely returned,
+        // together with the fatal codegen gaps (Rule 4: the driver fails the
+        // build if any were recorded — they must never be silent).
         let CodegenContext {
-            module, builder, ..
+            module,
+            builder,
+            codegen_errors,
+            ..
         } = ctx;
         std::mem::forget(builder);
-        module
+        (module, codegen_errors)
     }
 
     /// Emit a single LLVM global from a `MirGlobal`.
@@ -1773,7 +1780,19 @@ impl<'ctx> CodegenBuilder<'ctx> {
         output_name: &str,
         extern_libs: Vec<String>,
     ) -> Result<std::path::PathBuf, doo_core::errors::codes::CompilerError> {
-        let module = self.build(mir, module_name, type_registry);
+        let (module, codegen_errors) = self.build(mir, module_name, type_registry);
+        // Rule 4: fatal codegen gaps fail the build.
+        if !codegen_errors.is_empty() {
+            return Err(doo_core::errors::codes::CompilerError::new(
+                doo_core::errors::codes::ErrorCode::CodegenFailed,
+                format!(
+                    "{} codegen gap(s): {}",
+                    codegen_errors.len(),
+                    codegen_errors.join("; ")
+                ),
+                doo_core::Span::default(),
+            ));
+        }
         let linker = crate::linker::BinaryLinker::new(output_name, extern_libs);
         linker.link(&module)
     }

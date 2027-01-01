@@ -798,8 +798,18 @@ pub fn compile_project(opts: CompileOptions) -> Result<CompileResult, String> {
     let context = Context::create();
     let codegen = CodegenBuilder::new(&context);
     let type_registry_arc = Arc::new(session.type_registry.clone());
-    let module = codegen.build(&mir_program, "main_module", type_registry_arc);
+    let (module, codegen_errors) = codegen.build(&mir_program, "main_module", type_registry_arc);
     drop(codegen);
+    // Rule 4: fatal codegen gaps fail the build. Emission continues past
+    // a gap so ALL gaps report in one pass, but a binary is never
+    // produced from layout answers that could not be determined.
+    if !codegen_errors.is_empty() {
+        return Err(format!(
+            "{} codegen gap(s):\n  {}",
+            codegen_errors.len(),
+            codegen_errors.join("\n  ")
+        ));
+    }
     doo_debug!("DEBUG", "LLVM codegen complete");
     timings.push(("LLVM codegen", t.elapsed()));
 

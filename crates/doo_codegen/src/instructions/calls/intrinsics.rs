@@ -936,15 +936,18 @@ fn emit_size_of<'ctx>(
 /// The element type's ABI alignment in bytes — the guarantee a buffer
 /// of this type needs from its allocator. The value comes from the
 /// module's own TargetData (LLVMABIAlignmentOfType): the ACTUAL
-/// target layout (Bool/Char/ZST 1, Int16 2, Int32/Float32 4,
-/// Int/Float/Str/pointer-boxed structs and collections 8 on x86-64 —
-/// the largest natural alignment in the language, which malloc's
-/// 16-byte guarantee covers; see mem.doo). The constant-expression
-/// route (LLVMAlignOf / `get_alignment()`) is NOT usable here: it
-/// never folds through inkwell (`get_zero_extended_constant()` is
-/// always None). `None` target data (no target machine ⇒ no
-/// datalayout) falls back to the conservative allocator guarantee —
-/// over-alignment is always safe.
+/// target layout (Bool/ZST 1, Int/Float/Str/pointer-boxed structs and
+/// collections 8 on x86-64 — the largest natural alignment in the
+/// language, which malloc's 16-byte guarantee covers; see mem.doo).
+/// The constant-expression route (LLVMAlignOf / `get_alignment()`)
+/// is NOT usable here: it never folds through inkwell
+/// (`get_zero_extended_constant()` is always None).
+///
+/// If the target layout is unavailable (no target machine ⇒ no
+/// datalayout), the answer is UNKNOWN, never guessed: a fatal codegen
+/// gap is recorded (Rule 4 — the build fails) and a non-answer (0) is
+/// emitted so the rest of the module can still be scanned for
+/// further gaps in the same pass.
 fn emit_align_of<'ctx>(
     ctx: &mut CodegenContext<'ctx>,
     args: &[MirOperand],
@@ -954,7 +957,15 @@ fn emit_align_of<'ctx>(
     let elem = elem_llvm(ctx, ty)?;
     let align: u64 = match ctx.target_abi_alignment(&elem) {
         Some(a) => a as u64,
-        None => 8,
+        None => {
+            let ty_name = ctx.type_registry.display_name(ty);
+            ctx.record_codegen_error(format!(
+                "ptr::align_of({ty_name}): the target layout is unavailable \
+                 (no target machine for this module) — the alignment cannot \
+                 be determined, refusing to guess"
+            ));
+            0
+        }
     };
     let val = ctx.context.i64_type().const_int(align, false);
     if let Some(d) = dest {
