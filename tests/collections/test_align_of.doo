@@ -3,17 +3,24 @@
 // Alignment is derived from the actual target layout: the compiler
 // queries the module's own TargetData (LLVMABIAlignmentOfType — the
 // same TargetMachine that produced the module's datalayout), never a
-// size-derived guess. Two properties this file pins down:
-// 1. Every answer MATCHES the size answer from the same layout:
-// alignment never exceeds the alloc size; a 1-byte Bool is
-// 1-aligned; a 0-byte ZST is 1-aligned.
-// 2. The scalar ABI is uniform: Int8/16/32, Char and Float32 all
-// TRAVEL as 8-byte i64 scalars (size_of agrees — 8), so their
-// alignment genuinely is 8, not their C namesake's.
-// Collections are descriptor-carrying (pointer-boxed in fields,
-// 8-aligned) and nested struct fields are pointer-boxed, so their
-// alignment is the pointer's — verified through wrapper structs,
-// since collection type literals are not valid witnesses.
+// size-derived guess. If the layout is unavailable the build FAILS
+// with an explicit codegen error — align_of never silently guesses.
+//
+// The ABI invariant this file pins down, in two layers:
+// 1. The exact pinned matrix (EXPECT below).
+// 2. MECHANICAL checks (the `bad` counter): no supported type
+// needs alignment beyond malloc's guarantee (8 here — glibc malloc
+// itself guarantees 16), no type's alignment exceeds its size, and
+// ZSTs are 1-aligned. These hold even if the EXPECT lines are
+// regenerated: a wrong compiler fails the checks.
+// Over-aligned types: Doo 0.5.0 has none — scalars are uniform i64
+// (Bool i1), aggregates are pointer-boxed, there is no i128 and no
+// #[repr(align)] mechanism. Should such a type ever be added, the
+// TargetData answer follows it automatically (the query is never
+// capped) — and mem.doo's allocator must cover it.
+// Collections are descriptor-carrying (pointer-boxed in fields) —
+// verified through wrapper structs, since collection type literals
+// are not valid witnesses.
 //
 // EXPECT output (every line, in order):
 //   int  8   8
@@ -31,6 +38,7 @@
 //   wrapmap  8   8
 //   wrapset  8   8
 //   wraptrack  8   8
+//   invariant  0
 //   ALIGN PASSED
 
 struct Packed {
@@ -59,6 +67,34 @@ fn main() -> Int {
     println("wrapmap ", ptr::size_of(WrapMap), " ", ptr::align_of(WrapMap))
     println("wrapset ", ptr::size_of(WrapSet), " ", ptr::align_of(WrapSet))
     println("wraptrack ", ptr::size_of(WrapTrack), " ", ptr::align_of(WrapTrack))
-    println("ALIGN PASSED")
+
+    // The ABI invariant, checked MECHANICALLY (not just pinned above):
+    // no supported type needs alignment beyond the allocator's
+    // guarantee, alignment never exceeds size, ZSTs are 1-aligned.
+    let mut bad = 0
+    if ptr::align_of(Int) > 8 { bad = bad + 1 }
+    if ptr::align_of(Int8) > 8 { bad = bad + 1 }
+    if ptr::align_of(Int16) > 8 { bad = bad + 1 }
+    if ptr::align_of(Int32) > 8 { bad = bad + 1 }
+    if ptr::align_of(Char) > 8 { bad = bad + 1 }
+    if ptr::align_of(Float) > 8 { bad = bad + 1 }
+    if ptr::align_of(Float32) > 8 { bad = bad + 1 }
+    if ptr::align_of(Bool) > 8 { bad = bad + 1 }
+    if ptr::align_of(Str) > 8 { bad = bad + 1 }
+    if ptr::align_of(Packed) > 8 { bad = bad + 1 }
+    if ptr::align_of(Zst) > 8 { bad = bad + 1 }
+    if ptr::align_of(WrapArr) > 8 { bad = bad + 1 }
+    if ptr::align_of(WrapMap) > 8 { bad = bad + 1 }
+    if ptr::align_of(WrapSet) > 8 { bad = bad + 1 }
+    if ptr::align_of(WrapTrack) > 8 { bad = bad + 1 }
+    if ptr::align_of(Bool) > ptr::size_of(Bool) { bad = bad + 1 }
+    if ptr::align_of(Packed) > ptr::size_of(Packed) { bad = bad + 1 }
+    if ptr::align_of(Zst) != 1 { bad = bad + 1 }
+    println("invariant ", bad)
+    if bad == 0 {
+        println("ALIGN PASSED")
+    } else {
+        println("ALIGN FAILED ", bad)
+    }
     return 0
 }

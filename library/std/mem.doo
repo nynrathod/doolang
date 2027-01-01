@@ -9,12 +9,16 @@
 //       preserved up to the old byte count — else it is malloc.
 //     * Alignment: the C malloc/realloc guarantee (16 bytes on
 //       x86-64 glibc). The largest ABI alignment a Doo 0.5 type can
-//       request is 8 (ptr::align_of — Int/Float/Str/pointer-boxed
-//       structs and collections; Bool is 1, Int16 2, Int32/Float32
-//       4), so malloc's guarantee covers every type the compiler
-//       permits today. If an over-aligned type is ever added, Grow
-//       needs an aligned_alloc path — until then the contract holds
-//       by construction, not by accident.
+//       request is 8 — verified against the TARGET LAYOUT by
+//       ptr::align_of (tests/collections/test_align_of.doo pins
+//       every type and checks the invariant mechanically): scalars
+//       travel as uniform i64 (8; Bool is 1), aggregates are
+//       pointer-boxed (8), ZSTs are 1. Doo 0.5 has no over-aligned
+//       type (no i128, no #[repr(align)]) — should one ever be
+//       added, align_of follows it automatically (the TargetData
+//       query is never capped) and Grow needs an aligned_alloc
+//       path. align_of itself NEVER guesses: without the target
+//       layout the build fails with an explicit codegen error.
 //     * Failure: the runtime returns 0 on OOM and the EXISTING
 //       allocation (addr's block) is left UNTOUCHED and still owned
 //       by the caller — C realloc semantics: on failure the original
