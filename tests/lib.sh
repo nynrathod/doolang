@@ -48,10 +48,9 @@ if [ -z "${DOO:-}" ]; then
     fi
 fi
 export DOO
-# If DOO is a path, put its directory first on PATH so any tool that
-# shells out to plain `doo` (the tracer) resolves to the same binary —
-# without removing or replacing the user's own PATH entries.
-case "$DOO" in */*) [ -x "$DOO" ] && export PATH="${DOO%/*}:$PATH" ;; esac
+# The tracer shells out to `doo` — make sure it resolves to the same
+# binary the suite uses.
+[ -n "${DOO##*/}" ] && command -v "${DOO##*/}" >/dev/null 2>&1 || export PATH="${DOO%/*}:$PATH"
 TRACE="${DOO_TRACE:-$TESTS_DIR/tools/doo_trace.sh}"
 
 PASS=0
